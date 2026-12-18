@@ -112,12 +112,12 @@ for (const relativePath of ['etc/llm-backend.json']) {
 
 const trainingConfig = JSON.parse(fs.readFileSync(path.join(ROOT, 'etc/training.json'), 'utf8'))
 assert.equal(trainingConfig.base_model, CORE_TRAINING_MODEL)
-assert.equal(trainingConfig.load_in_4bit, false)
-assert.equal(trainingConfig.load_in_16bit, true)
+assert.equal(trainingConfig.load_in_4bit, true)
+assert.equal(trainingConfig.load_in_16bit, false)
 assert.equal(trainingConfig.lora_dropout, 0)
 
 const trainerDockerfile = fs.readFileSync(path.join(ROOT, 'docker/runpod-trainer/Dockerfile'), 'utf8')
-assert.match(trainerDockerfile, /trainer-requirements.txt/)
+assert.match(trainerDockerfile, /requirements\.txt/)
 const requirements = fs.readFileSync(path.join(ROOT, 'docker/runpod-trainer/requirements.txt'), 'utf8')
 assert.match(requirements, /^transformers==5\./m)
 assert.match(requirements, /^torchvision==/m)

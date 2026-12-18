@@ -19,6 +19,7 @@ import {
 } from '../durable-execution/runtime-hooks.js';
 import { getNode, materializeNodeProperties } from '../nodes/index.js';
 import { registerEnvironmentToolsWorkHandler } from '../nodes/environment/work-handlers.js';
+import { validateSvelteFlowGraph } from '../cognitive-graph-schema.js';
 import {
   queueEnvironmentBridgeText,
   reconcileEnvironmentDepthDemands,
@@ -35,7 +36,7 @@ export function registerDomainWorkHandlers(): void {
   if (domainHandlersRegistered) return;
   domainHandlersRegistered = true;
 
-  registerNodeContractResolver({ getNode, materializeNodeProperties });
+  registerNodeContractResolver({ getNode, materializeNodeProperties, validateGraph: validateSvelteFlowGraph });
   registerEnvironmentTextStreamSink(queueEnvironmentBridgeText);
   registerVisualReadReconciler(reconcileEnvironmentVisualRead);
   registerEnvironmentBridgeHooks({

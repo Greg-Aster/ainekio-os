@@ -637,7 +637,7 @@ test('response-llm parseBigBrotherResponse matches only trailing json fence, and
   );
   await assert.rejects(
     bigBrotherToolExecutionNode.execute({ request: 'test' }, { username: 'anonymous' }, {}),
-    /authenticated non-guest user/i,
+    /authenticated owner user/i,
   );
   await assert.rejects(
     bigBrotherToolExecutionNode.execute({ request: 'test' }, { username: 'sec-alice', abortSignal: aborted.signal }, {}),
