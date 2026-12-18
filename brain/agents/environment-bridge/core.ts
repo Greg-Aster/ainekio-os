@@ -8,7 +8,6 @@ import {
   transcribeAudio,
 } from '@metahuman/core';
 import {
-  applyRobotStatusToEnvironmentObservation,
   environmentActionHasEnded,
   mergeEnvironmentActionTiming,
   normalizeEnvironmentPerception,
@@ -27,6 +26,7 @@ import {
   createSerialTaskQueue,
   type SerialTaskQueue,
 } from './async-control.js';
+import { createBridgeDiagnostics } from './bridge-diagnostics.js';
 import { attachCorrelatedFeedback } from './feedback-correlation.js';
 import { encodeRobotSpeechMessage } from './speech-transport.js';
 import {
@@ -49,55 +49,12 @@ export {
 const LOG_PREFIX = '[environment-bridge]';
 const PROTOCOL_VERSION = 1;
 const MAX_PENDING_AUDIO_UTTERANCES = 2;
-const DIAGNOSTIC_TELEMETRY_INTERVAL_MS = 1_000;
-const MAX_DIAGNOSTIC_EVENTS_PER_WINDOW = 20;
 const CONTROL_SOCKET_MAX_PAYLOAD = 16 * 1024 * 1024;
 const MAX_PENDING_FEEDBACK = 64;
 const MAX_MOVEMENT_UPDATES = 128;
 const MOVEMENT_UPDATE_RECEIPT_TIMEOUT_MS = 5_000;
 const MOVEMENT_UPDATE_UNKNOWN_TTL_MS = 60_000;
 const SHUTDOWN_CANCEL_FLUSH_TIMEOUT_MS = 250;
-
-interface DiagnosticEvent {
-  timestamp: string;
-  kind: string;
-  bytes?: number;
-  status?: string;
-  message?: string;
-}
-
-interface DiagnosticWindow {
-  startedAt: number;
-  inboundBytes: number;
-  outboundBytes: number;
-  inboundMessages: number;
-  outboundMessages: number;
-  imageFrames: number;
-  imageBytes: number;
-  audioUtterances: number;
-  audioBytes: number;
-  microphoneLevel?: number;
-  robotId?: string;
-  robotStatus?: Record<string, unknown>;
-  transcriptionStatus?: string;
-  transcript?: string;
-  freestyleMovement?: {
-    supported: boolean;
-    enabled: boolean;
-    available: boolean;
-  };
-  movementPlan?: {
-    actionId?: string;
-    sequence?: number;
-    status: string;
-    frameCount?: number;
-    durationMs?: number;
-    activeFrame?: number;
-    message?: string;
-    updatedAt: string;
-  };
-  events: DiagnosticEvent[];
-}
 
 interface ServiceConfig {
   services?: Record<string, Record<string, unknown>>;
@@ -166,10 +123,21 @@ async function connectOnce(
     followRedirects: false,
   });
   const localAbort = new AbortController();
-  let diagnosticTimer: NodeJS.Timeout | undefined;
   let detachHeartbeat: (() => void) | undefined;
   let cancelActiveContinuousMovesOnShutdown: (() => Promise<void>) | undefined;
   let shutdownFlushPromise: Promise<void> | undefined;
+  let latestObservation: EnvironmentObservation | undefined;
+  let pendingAudioUtterances = 0;
+  const bridgeDiagnostics = createBridgeDiagnostics({
+    config,
+    logPrefix: LOG_PREFIX,
+    signal,
+    shutdownSignal,
+    getPendingAudioUtterances: () => pendingAudioUtterances,
+    getLatestObservation: () => latestObservation,
+    setLatestObservation: (observation) => { latestObservation = observation; },
+  });
+  const { window: diagnostics, recordEvent: diagnosticEvent, recordVisual, recordFreestyleMovement } = bridgeDiagnostics;
   const abort = () => {
     localAbort.abort();
     if (shutdownSignal.aborted && websocket.readyState === WebSocket.OPEN && cancelActiveContinuousMovesOnShutdown) {
@@ -204,11 +172,7 @@ async function connectOnce(
     detachHeartbeat = attachSocketHeartbeat(websocket);
     let actionStream: Promise<void> | undefined;
     const pendingFeedbackByAction = new Map<string, EnvironmentFeedback>();
-    let latestObservation: EnvironmentObservation | undefined;
-    let pendingAudioUtterances = 0;
     let audioQueue = Promise.resolve();
-    let diagnosticSessionId = '';
-    let observedTelemetryFlush: Promise<void> | undefined;
     const awaitingAdapterAcceptance = new Set<string>();
     const activeContinuousMoves = new Map<string, { actionId: string; sessionId: string; bodyLease?: unknown }>();
     const mediaUploads = new Set<Promise<void>>();
@@ -221,29 +185,6 @@ async function connectOnce(
         await postJson(config, '/api/environment-bridge/telemetry', current, localAbort.signal);
       }
     });
-    const diagnostics: DiagnosticWindow = {
-      startedAt: Date.now(),
-      inboundBytes: 0,
-      outboundBytes: 0,
-      inboundMessages: 0,
-      outboundMessages: 0,
-      imageFrames: 0,
-      imageBytes: 0,
-      audioUtterances: 0,
-      audioBytes: 0,
-      events: [],
-    };
-
-    const diagnosticEvent = (event: DiagnosticEvent) => {
-      diagnostics.events.push(event);
-      if (diagnostics.events.length > MAX_DIAGNOSTIC_EVENTS_PER_WINDOW) {
-        diagnostics.events.splice(
-          0,
-          diagnostics.events.length - MAX_DIAGNOSTIC_EVENTS_PER_WINDOW,
-        );
-      }
-    };
-
     const sendMessage = (message: Record<string, unknown>, requireOpen = false) => {
       if (websocket.readyState !== WebSocket.OPEN) {
         if (requireOpen) {
@@ -277,7 +218,7 @@ async function connectOnce(
         const payload = {
           type: 'environment.cancel',
           version: PROTOCOL_VERSION,
-          sessionId: move.sessionId || diagnosticSessionId,
+          sessionId: move.sessionId || bridgeDiagnostics.getSessionId(),
           actionId: move.actionId,
           cancellationId: `${move.actionId}:bridge-shutdown:${now}`,
           ...(move.bodyLease !== undefined ? { bodyLease: move.bodyLease } : {}),
@@ -414,7 +355,7 @@ async function connectOnce(
             actionId,
             sessionId: typeof action.sessionId === 'string' && action.sessionId.trim()
               ? action.sessionId.trim()
-              : diagnosticSessionId,
+              : bridgeDiagnostics.getSessionId(),
             bodyLease: action.bodyLease,
           });
         }
@@ -461,7 +402,7 @@ async function connectOnce(
           ? actionMeta.speechText
           : undefined;
         const packet = encodeRobotSpeechMessage({
-          sessionId: diagnosticSessionId || String(action.sessionId || ''),
+          sessionId: bridgeDiagnostics.getSessionId() || String(action.sessionId || ''),
           actionId,
           durationMs,
           artifact,
@@ -489,125 +430,7 @@ async function connectOnce(
       }
     };
 
-    let lastTelemetryError: string | undefined;
-    let lastFlushedTelemetryState: string | undefined;
-    let lastFlushedHadTraffic = false;
-    const flushTelemetry = createCoalescedTaskRunner(async () => {
-      if (!diagnosticSessionId || shutdownSignal.aborted) return;
-      const now = Date.now();
-      const intervalMs = Math.max(1, now - diagnostics.startedAt);
-      const eventsToSend = diagnostics.events.slice();
-      const counters = {
-        inboundBytes: diagnostics.inboundBytes,
-        outboundBytes: diagnostics.outboundBytes,
-        inboundMessages: diagnostics.inboundMessages,
-        outboundMessages: diagnostics.outboundMessages,
-        imageFrames: diagnostics.imageFrames,
-        imageBytes: diagnostics.imageBytes,
-        audioUtterances: diagnostics.audioUtterances,
-        audioBytes: diagnostics.audioBytes,
-      };
-      const hasCounterActivity = Object.values(counters).some(count => count > 0);
-      const mutableStateFingerprint = JSON.stringify({
-        sessionId: diagnosticSessionId,
-        robotId: diagnostics.robotId,
-        microphoneLevel: diagnostics.microphoneLevel,
-        pendingAudioUtterances,
-        transcriptionStatus: diagnostics.transcriptionStatus,
-        transcript: diagnostics.transcript,
-        robotStatus: diagnostics.robotStatus,
-        freestyleMovement: diagnostics.freestyleMovement,
-        movementPlan: diagnostics.movementPlan,
-      });
-      if (
-        !hasCounterActivity
-        && eventsToSend.length === 0
-        && !lastFlushedHadTraffic
-        && mutableStateFingerprint === lastFlushedTelemetryState
-      ) {
-        diagnostics.startedAt = now;
-        return;
-      }
-      await postJson(config, '/api/environment-bridge/telemetry', {
-        sessionId: diagnosticSessionId,
-        timestamp: new Date(now).toISOString(),
-        intervalMs,
-        robotId: diagnostics.robotId,
-        ...counters,
-        microphoneLevel: diagnostics.microphoneLevel,
-        pendingAudioUtterances,
-        transcriptionStatus: diagnostics.transcriptionStatus,
-        transcript: diagnostics.transcript,
-        robotStatus: diagnostics.robotStatus,
-        freestyleMovement: diagnostics.freestyleMovement,
-        movementPlan: diagnostics.movementPlan,
-        events: eventsToSend,
-      }, AbortSignal.any([shutdownSignal, AbortSignal.timeout(4_000)]));
-      lastTelemetryError = undefined;
-      lastFlushedTelemetryState = mutableStateFingerprint;
-      lastFlushedHadTraffic = hasCounterActivity;
-      diagnostics.startedAt = now;
-      diagnostics.inboundBytes -= counters.inboundBytes;
-      diagnostics.outboundBytes -= counters.outboundBytes;
-      diagnostics.inboundMessages -= counters.inboundMessages;
-      diagnostics.outboundMessages -= counters.outboundMessages;
-      diagnostics.imageFrames -= counters.imageFrames;
-      diagnostics.imageBytes -= counters.imageBytes;
-      diagnostics.audioUtterances -= counters.audioUtterances;
-      diagnostics.audioBytes -= counters.audioBytes;
-      if (eventsToSend.length > 0) {
-        const sentEvents = new Set(eventsToSend);
-        diagnostics.events = diagnostics.events.filter(event => !sentEvents.has(event));
-      }
-    });
-
-    const recordVisual = (observation: EnvironmentObservation) => {
-      const visual = observation.visual ?? observation.visuals?.[0];
-      if (!visual) return;
-      const metadataBytes = visual.metadata?.bytes;
-      const bytes = typeof metadataBytes === 'number' && Number.isFinite(metadataBytes)
-        ? Math.max(0, Math.floor(metadataBytes))
-        : typeof visual.dataUrl === 'string'
-          ? Math.max(0, Math.floor((visual.dataUrl.split(',')[1]?.length ?? 0) * 0.75))
-          : 0;
-      diagnostics.imageFrames += 1;
-      diagnostics.imageBytes += bytes;
-      diagnosticEvent({
-        timestamp: visual.timestamp || observation.timestamp,
-        kind: 'image.frame',
-        bytes,
-        message: visual.id,
-      });
-    };
-
-    const recordFreestyleMovement = (observation: EnvironmentObservation) => {
-      const policy = observation.state?.freestyleMovement;
-      if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return;
-      const value = policy as Record<string, unknown>;
-      diagnostics.freestyleMovement = {
-        supported: value.supported === true,
-        enabled: value.enabled === true,
-        available: value.available === true,
-      };
-    };
-
-    diagnosticTimer = setInterval(() => {
-      const flush = flushTelemetry();
-      if (flush === observedTelemetryFlush) return;
-      observedTelemetryFlush = flush;
-      void flush
-        .catch(error => {
-          const message = (error as Error).message;
-          if (!signal.aborted && message !== lastTelemetryError) {
-            lastTelemetryError = message;
-            console.error(`${LOG_PREFIX} diagnostic telemetry failed: ${message}`);
-          }
-        })
-        .finally(() => {
-          if (observedTelemetryFlush === flush) observedTelemetryFlush = undefined;
-        });
-    }, DIAGNOSTIC_TELEMETRY_INTERVAL_MS);
-    diagnosticTimer.unref?.();
+    bridgeDiagnostics.start();
 
     sendMessage({
       type: 'bridge.connect',
@@ -649,7 +472,7 @@ async function connectOnce(
         return;
       }
       const sourceObservation = latestObservation;
-      diagnosticSessionId = sourceObservation.sessionId;
+      bridgeDiagnostics.setSessionId(sourceObservation.sessionId);
       if (pendingAudioUtterances >= MAX_PENDING_AUDIO_UTTERANCES) {
         sendAudioResult(utterance.metadata, 'failed', 'Transcription queue is full');
         return;
@@ -867,7 +690,7 @@ async function connectOnce(
           if (message.type === 'bridge.ready') {
             const sessionId = typeof message.sessionId === 'string' ? message.sessionId : '';
             if (!sessionId) throw new Error('Environment adapter omitted sessionId');
-            diagnosticSessionId = sessionId;
+            bridgeDiagnostics.setSessionId(sessionId);
             const observation = message.observation;
             const connectedObservation = environmentObservation(observation);
             if (connectedObservation) {
@@ -906,7 +729,7 @@ async function connectOnce(
           if (message.type === 'environment.observation') {
             const receivedObservation = correlatedObservation;
             if (receivedObservation) {
-              diagnosticSessionId = receivedObservation.sessionId;
+              bridgeDiagnostics.setSessionId(receivedObservation.sessionId);
               recordVisual(receivedObservation);
               recordFreestyleMovement(receivedObservation);
               const enriched = { ...receivedObservation };
@@ -950,63 +773,7 @@ async function connectOnce(
             return;
           }
           if (message.type === 'environment.telemetry') {
-            const sessionId = typeof message.sessionId === 'string' ? message.sessionId : '';
-            const telemetry = message.telemetry;
-            if (sessionId && telemetry && typeof telemetry === 'object') {
-              diagnosticSessionId = sessionId;
-              const value = telemetry as Record<string, unknown>;
-              if (typeof value.robot_id === 'string') diagnostics.robotId = value.robot_id;
-              if (value.kind === 'audio.level' && typeof value.level === 'number') {
-                diagnostics.microphoneLevel = Math.max(0, Math.min(1, value.level));
-              } else if (value.kind === 'robot.status') {
-                diagnostics.robotStatus = diagnostics.robotStatus?.robot_id === value.robot_id
-                  && diagnostics.robotStatus?.epoch === value.epoch
-                  ? { ...diagnostics.robotStatus, ...value } : { ...value };
-                if (latestObservation) {
-                  latestObservation = applyRobotStatusToEnvironmentObservation(
-                    latestObservation,
-                    value,
-                  );
-                }
-              } else if (value.kind === 'movement.plan') {
-                const status = typeof value.status === 'string' ? value.status : 'unknown';
-                diagnostics.movementPlan = {
-                  actionId: typeof value.actionId === 'string'
-                    ? value.actionId
-                    : diagnostics.movementPlan?.actionId,
-                  sequence: typeof value.sequence === 'number'
-                    ? value.sequence
-                    : diagnostics.movementPlan?.sequence,
-                  status,
-                  frameCount: typeof value.frameCount === 'number'
-                    ? value.frameCount
-                    : diagnostics.movementPlan?.frameCount,
-                  durationMs: typeof value.durationMs === 'number'
-                    ? value.durationMs
-                    : diagnostics.movementPlan?.durationMs,
-                  activeFrame: typeof value.activeFrame === 'number'
-                    ? value.activeFrame
-                    : diagnostics.movementPlan?.activeFrame,
-                  message: typeof value.message === 'string' ? value.message : undefined,
-                  updatedAt: typeof value.timestamp === 'string'
-                    ? value.timestamp
-                    : new Date().toISOString(),
-                };
-                diagnosticEvent({
-                  timestamp: diagnostics.movementPlan.updatedAt,
-                  kind: 'movement.plan',
-                  status,
-                  message: `${diagnostics.movementPlan.actionId || 'unidentified'} frame=${diagnostics.movementPlan.activeFrame || 0}/${diagnostics.movementPlan.frameCount || 0}${diagnostics.movementPlan.message ? ` ${diagnostics.movementPlan.message}` : ''}`,
-                });
-              } else if (value.kind === 'movement.stop') {
-                diagnosticEvent({
-                  timestamp: typeof value.timestamp === 'string' ? value.timestamp : new Date().toISOString(),
-                  kind: 'movement.stop',
-                  status: typeof value.status === 'string' ? value.status : 'requested',
-                  message: typeof value.actionId === 'string' ? value.actionId : undefined,
-                });
-              }
-            }
+            bridgeDiagnostics.handleTelemetryMessage(message);
             return;
           }
           if (message.type === 'environment.feedback') {
@@ -1069,25 +836,15 @@ async function connectOnce(
     for (const pending of pendingUpdates) {
       clearTimeout(pending.evictTimer);
     }
-    if (diagnosticTimer) clearInterval(diagnosticTimer);
+    bridgeDiagnostics.stop();
     await audioQueue;
     await Promise.allSettled(mediaUploads);
-    if (!shutdownSignal.aborted) {
-      const finalTelemetryFlush = flushTelemetry();
-      const finalTelemetryAlreadyObserved = finalTelemetryFlush === observedTelemetryFlush;
-      await finalTelemetryFlush.catch(error => {
-        const message = (error as Error).message;
-        if (!finalTelemetryAlreadyObserved && !shutdownSignal.aborted && message !== lastTelemetryError) {
-          lastTelemetryError = message;
-          console.error(`${LOG_PREFIX} final diagnostic telemetry failed: ${message}`);
-        }
-      });
-    }
+    await bridgeDiagnostics.flushFinal();
     await actionStream;
     if (connectionFailure) throw connectionFailure;
   } finally {
     detachHeartbeat?.();
-    if (diagnosticTimer) clearInterval(diagnosticTimer);
+    bridgeDiagnostics.stop();
     signal.removeEventListener('abort', abort);
     localAbort.abort();
     await shutdownFlushPromise;
