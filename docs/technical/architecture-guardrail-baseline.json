@@ -2427,24 +2427,6 @@
       "message": "file exceeds 600 lines"
     },
     {
-      "id": "max-file-lines:packages/core/src/queue/execution-engine.ts:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/queue/execution-engine.ts",
-      "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/queue/execution-engine.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/queue/execution-engine.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/queue/execution-engine.ts:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/queue/execution-engine.ts",
-      "message": "file exceeds 800 lines"
-    },
-    {
       "id": "max-file-lines:packages/core/src/queue/queue-system.ts:file exceeds 1000 lines",
       "rule": "max-file-lines",
       "file": "packages/core/src/queue/queue-system.ts",
