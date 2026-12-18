@@ -832,7 +832,7 @@ test('authenticated startup follows committed profile selection, including brows
       models: { selected: { provider: 'llama-cpp', model: user.username, roles: [],
         options: { endpoint: 'http://127.0.0.1:8081' } } },
     }))
-    fs.writeFileSync(path.join(profile.persona, 'cognitive-mode.json'), JSON.stringify({ currentMode: 'conversation' }))
+    fs.writeFileSync(path.join(profile.persona, 'cognitive-mode.json'), JSON.stringify({ currentMode: 'dual' }))
   }
   invalidateModelCache()
   const launcher = path.join(root, 'bin/llama-cpp-services')

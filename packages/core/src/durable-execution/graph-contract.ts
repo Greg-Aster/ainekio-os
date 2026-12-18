@@ -1,4 +1,4 @@
-import { validateSvelteFlowGraph, type SvelteFlowGraph } from '../cognitive-graph-schema.js'
+import type { SvelteFlowGraph } from '../cognitive-graph-schema.js'
 import { getNodeContractResolver } from './runtime-hooks.js'
 import type { EnvironmentVisualFrame } from '../types/environment.js'
 import { contentHash, type ExecutionStore } from './store.js'
@@ -69,7 +69,7 @@ export function executionDefinition(graph: SvelteFlowGraph): ExecutionDefinition
 export function resolveExecutionGraph(store: ExecutionStore, executionId: string) {
   const saved = store.entry(executionId)
   // The admission owns its graph; template paths are provenance, not resume inputs.
-  const graph: SvelteFlowGraph = validateSvelteFlowGraph(saved.graph)
+  const graph: SvelteFlowGraph = getNodeContractResolver().validateGraph(saved.graph)
   const definition = executionDefinition(graph)
   store.assertDefinition(executionId, definition)
   return { graph, definition }

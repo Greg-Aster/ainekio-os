@@ -11,6 +11,7 @@
 
 import type { QueuedTask } from '../queue/types.js';
 import type { UnifiedQueueManager } from '../queue/unified-queue-manager.js';
+import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
 
 export interface ExecutableNodeContract {
   id: string;
@@ -31,6 +32,7 @@ export interface NodeContractResolver {
     node: Pick<ExecutableNodeContract, 'properties' | 'propertySchemas'>,
     overrides?: Record<string, any>,
   ): Record<string, any>;
+  validateGraph(graph: unknown): SvelteFlowGraph;
 }
 
 export interface EnvironmentTextStreamRequest {

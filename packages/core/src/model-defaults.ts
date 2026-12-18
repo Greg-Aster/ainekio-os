@@ -7,8 +7,8 @@ export const DEFAULT_ENVIRONMENT_ACTION_SELECTOR_MODEL_ID = 'default.orchestrato
 export const LEGACY_ENVIRONMENT_ACTION_SELECTOR_MODEL_ID = 'ollama.environment-action-selector-0.8b:v1';
 export const LEGACY_ENVIRONMENT_ROUTER_ROLE = 'environmentRouter';
 
-/** Maintained Qwen 3.5 training bases. */
-export const DEFAULT_TRAINING_MODEL = 'unsloth/Qwen3.5-4B';
+/** Maintained local training bases. */
+export const DEFAULT_TRAINING_MODEL = 'unsloth/Qwen4-35B-A3B';
 
 /** Base model for full fine-tuning; exported to GGUF for serving. */
 export const DEFAULT_FULL_TRAINING_MODEL = 'Qwen/Qwen3.5-4B';

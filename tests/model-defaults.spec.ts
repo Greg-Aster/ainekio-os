@@ -32,7 +32,7 @@ function walkFiles(directory: string): string[] {
 }
 
 assert.equal(CORE_OLLAMA_MODEL, 'qwen3.5:9b')
-assert.equal(CORE_TRAINING_MODEL, 'unsloth/Qwen3.5-4B')
+assert.equal(CORE_TRAINING_MODEL, 'unsloth/Qwen4-35B-A3B')
 assert.equal(CORE_FULL_TRAINING_MODEL, 'Qwen/Qwen3.5-4B')
 
 // Verify @metahuman/core/model-defaults stays dependency-free and browser-safe.
