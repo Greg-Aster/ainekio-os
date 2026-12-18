@@ -62,172 +62,184 @@ export interface ImageRelativeTargetSighting {
   boxHeight: number
 }
 
-export class LocomotionStallTracker {
-  private readonly motionSamples: Array<{ atMs: number; forward: number; turn: number }> = []
-  private readonly displacementSamples: Array<{ atMs: number; metres: number }> = []
-  private readonly targetDisplacementSamples: Array<{ atMs: number; metres: number }> = []
-  private readonly visionSightings: ImageRelativeTargetSighting[] = []
-  private lastDisplacementAtMs: number | null = null
-  private lastTargetDisplacementAtMs: number | null = null
-  private lastVisualTarget: string | null = null
-  private lastVisualTargetAtMs: number | null = null
-  private stalledSinceMs: number | null = null
-
-  observeMotion(atMs: number, forward: number, turn: number): void {
-    const sample = { atMs, forward, turn }
-    this.motionSamples.push(sample)
-    const cutoff = atMs - 30_000
-    while (this.motionSamples.length > 2 && this.motionSamples[0].atMs < cutoff) this.motionSamples.shift()
-  }
-
-  observeDisplacement(atMs: number, metres: number): void {
-    this.displacementSamples.push({ atMs, metres })
-    const cutoff = atMs - 30_000
-    while (this.displacementSamples.length > 2 && this.displacementSamples[0].atMs < cutoff) this.displacementSamples.shift()
-  }
-
-  observeTargetDisplacement(atMs: number, metres: number): void {
-    this.targetDisplacementSamples.push({ atMs, metres })
-    const cutoff = atMs - 30_000
-    while (this.targetDisplacementSamples.length > 2 && this.targetDisplacementSamples[0].atMs < cutoff) this.targetDisplacementSamples.shift()
-  }
-
-  observeVisualTarget(atMs: number, target: string, offset: number, boxHeight: number): void {
-    this.visionSightings.push({ observedAtMs: atMs, horizontalOffset: offset, boxHeight })
-    const cutoff = atMs - IMAGE_RELATIVE_REACQUIRE_WINDOW_MS
-    while (this.visionSightings.length > 4 && this.visionSightings[0].observedAtMs < cutoff) this.visionSightings.shift()
-    if (target !== this.lastVisualTarget) {
-      this.lastVisualTarget = target
-      this.lastVisualTargetAtMs = atMs
-    } else if (this.lastVisualTargetAtMs !== null && this.lastVisualTargetAtMs < atMs - IMAGE_RELATIVE_COAST_WINDOW_MS) {
-      this.lastVisualTargetAtMs = null
-    }
-  }
-
-  evaluate(atMs: number, goal: EnvironmentLocomotionGoal, measurement: EnvironmentLocomotionMeasurement | null): 'stalled' | 'image_relative_coast' | 'image_relative_reacquire' | 'visual_target_recently_lost' | null {
-    const window = this.motionSamples.filter(sample => sample.atMs >= atMs - 12_000)
-    if (window.length >= 3) {
-      const travel = window.reduce((sum, sample) => sum + Math.abs(sample.forward) + Math.abs(sample.turn), 0)
-      const span = window.at(-1).atMs - window[0].atMs
-      if (travel < 0.025 && span >= 4_000) {
-        this.stalledSinceMs ??= window[0].atMs
-        if (atMs - this.stalledSinceMs >= 4_000) return 'stalled'
-      } else this.stalledSinceMs = null
-    }
-
-    const displacementWindow = this.displacementSamples.filter(sample => sample.atMs >= atMs - 12_000)
-    const lastDisplacement = displacementWindow.at(-1) ?? null
-    this.lastDisplacementAtMs = lastDisplacement?.atMs ?? null
-    if (lastDisplacement && atMs - lastDisplacement.atMs >= 4_000
-      && displacementWindow.reduce((sum, sample) => sum + Math.abs(sample.metres), 0) < 0.05) return 'stalled'
-
-    const targetWindow = this.targetDisplacementSamples.filter(sample => sample.atMs >= atMs - 12_000)
-    const lastTargetDisplacement = targetWindow.at(-1) ?? null
-    this.lastTargetDisplacementAtMs = lastTargetDisplacement?.atMs ?? null
-    if (goal.kind === 'approach' && goal.proximity.kind === 'metric' && lastTargetDisplacement
-      && atMs - lastTargetDisplacement.atMs >= 4_000
-      && targetWindow.reduce((sum, sample) => sum + Math.abs(sample.metres), 0) < 0.08) return 'stalled'
-
-    const recentVisual = this.visionSightings.some(sample => sample.observedAtMs >= atMs - IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS)
-    const recentVisualTarget = this.lastVisualTargetAtMs !== null && this.lastVisualTargetAtMs >= atMs - IMAGE_RELATIVE_COAST_WINDOW_MS
-    if (goal.kind === 'approach' && goal.proximity.kind === 'imageRelative' && recentVisual && recentVisualTarget
-      && measurement?.depthSpatial?.fresh === true && measurement.depthSpatial.forwardMetres <= goal.proximity.metres * 0.35) return 'image_relative_coast'
-
-    if (goal.kind === 'approach' && goal.proximity.kind === 'imageRelative' && recentVisual && !recentVisualTarget
-      && this.lastVisualTargetAtMs !== null && this.lastVisualTargetAtMs >= atMs - IMAGE_RELATIVE_REACQUIRE_WINDOW_MS) return 'image_relative_reacquire'
-
-    if (goal.kind === 'visual' && this.lastVisualTargetAtMs !== null && this.lastVisualTargetAtMs < atMs - 10_000) return 'visual_target_recently_lost'
-    return null
-  }
-}
-
-export type LocomotionGoalEvaluation = {
-  reached: boolean
-  reason: string
-  forward: number
-  turn: number
-  progress: {
-    metricProximityMetres?: number
-    metricProximityToleranceMetres?: number
-    metricForwardClearanceMetres?: number
-    metricForwardClearanceToleranceMetres?: number
-    metricForwardClearanceSource?: 'depth_spatial' | 'egocentric_ring_hazard'
-    imageRelativeTarget?: ImageRelativeTargetSighting
-    imageRelativeTargetBoxHeight?: number
-    imageRelativeTargetHorizontalOffset?: number
-    imageRelativeTargetObservedAtMs?: number
-    imageRelativeTargetBoxHeightTolerance?: number
-    imageRelativeTargetHorizontalOffsetTolerance?: number
-    imageRelativeTargetObservedAtMsTolerance?: number
-    lastDisplacementAtMs?: number | null
-    lastTargetDisplacementAtMs?: number | null
-    egocentricRingHazard?: ReturnType<typeof summarizeEgocentricRingHazard>
-    depthSpatialClearance?: DepthSpatialClearance
-    depthSpatialClearanceForwardMin?: number
-    depthSpatialClearanceForwardMax?: number
-    depthSpatialClearanceForwardMedian?: number
-    depthSpatialClearanceUncertainMin?: number
-    depthSpatialClearanceUncertainMax?: number
-  }
+export interface LocomotionStallTracker {
+  bestRemaining: number
+  lastSampleKey: string
+  stalledSamples: number
+  startedAtMs: number
 }
 
 export function trackLocomotionProgress(
-  tracker: LocomotionStallTracker,
   goal: EnvironmentLocomotionGoal,
-  measurement: EnvironmentLocomotionMeasurement | null,
-  atMs = Date.now(),
-): 'stalled' | 'image_relative_coast' | 'image_relative_reacquire' | 'visual_target_recently_lost' | null {
-  if (measurement?.depthSpatial?.fresh === true) {
-    const clearance = summarizeDepthSpatialClearance(measurement.depthSpatial, { forward: 1 })
-    const previous = tracker.lastTargetDisplacementAtMs
-    if (previous !== null && atMs - previous >= 2_000 && clearance.forwardMetres <= clearance.forwardUncertainMetres + 0.05) {
-      tracker.observeTargetDisplacement(atMs, Math.max(0, previous - clearance.forwardMetres))
+  progress: Record<string, unknown>,
+  measurement: EnvironmentLocomotionMeasurement,
+  previous: LocomotionStallTracker | undefined,
+  nowMs = Date.now(),
+): { tracker?: LocomotionStallTracker; stalledReason?: string } {
+  let remaining: number
+  let epsilon: number
+  let source: Record<string, any> | undefined
+  if (goal.kind === 'distance') {
+    remaining = Number(progress.remainingMetres)
+    epsilon = 0.025
+    source = measurement.position as Record<string, any> | undefined
+  } else if (goal.kind === 'relativeTurn') {
+    remaining = Math.abs(Number(progress.remainingDegrees))
+    epsilon = 3.0
+    source = measurement.yaw as Record<string, any> | undefined
+  } else if (goal.kind === 'approach') {
+    remaining = goal.proximity.kind === 'metric'
+      ? Math.abs(Number(progress.proximity) - goal.proximity.metres)
+      : Math.abs(goal.proximity.boxHeight - Number(progress.proximity))
+    epsilon = goal.proximity.kind === 'metric' ? 0.025 : 0.02
+    source = measurement.target as Record<string, any> | undefined
+  } else {
+    return {}
+  }
+
+  const sampleKey = String(source?.frameId ?? source?.frameCounter ?? source?.timestampUs ?? source?.observedAt ?? '')
+  if (!sampleKey || !Number.isFinite(remaining)) return { tracker: previous }
+  const parsedSampleMs = Date.parse(String(source?.observedAt ?? ''))
+  const sampleMs = Number.isFinite(parsedSampleMs) ? parsedSampleMs : nowMs
+
+  if (!previous) {
+    return { tracker: { bestRemaining: remaining, lastSampleKey: sampleKey, stalledSamples: 0, startedAtMs: sampleMs } }
+  }
+  if (sampleKey === previous.lastSampleKey) {
+    return { tracker: previous }
+  }
+  if (remaining <= previous.bestRemaining - epsilon) {
+    return { tracker: { bestRemaining: remaining, lastSampleKey: sampleKey, stalledSamples: 0, startedAtMs: sampleMs } }
+  }
+
+  const stalledSamples = previous.stalledSamples + 1
+  const tracker: LocomotionStallTracker = {
+    bestRemaining: Math.min(previous.bestRemaining, remaining),
+    lastSampleKey: sampleKey,
+    stalledSamples,
+    startedAtMs: previous.startedAtMs,
+  }
+  const elapsedMs = Math.max(nowMs, sampleMs) - previous.startedAtMs
+  if (stalledSamples >= 4 && elapsedMs >= 3_500) {
+    const stalledJoints = (measurement.yaw as Record<string, any> | undefined)?.imu?.joint_feedback?.stalled_joints
+    const jointNote = typeof stalledJoints === 'number' && stalledJoints !== 0 ? `; stalledJointsMask=${stalledJoints}` : ''
+    const clearance = progress.clearance as DepthSpatialClearance | undefined
+    const clearanceNote = clearance ? `; suggestedTurn=${clearance.openTurnDirection}` : ''
+    return {
+      tracker,
+      stalledReason: `Locomotion progress stalled (${stalledSamples} consecutive measurements over ${(elapsedMs / 1000).toFixed(1)}s without progress; remaining=${remaining.toFixed(3)}${jointNote}${clearanceNote})`,
     }
   }
-  return tracker.evaluate(atMs, goal, measurement)
+  return { tracker }
 }
 
-export function evaluateLocomotionGoal(
-  goal: EnvironmentLocomotionGoal,
-  measurement: EnvironmentLocomotionMeasurement | null,
-  atMs = Date.now(),
-): LocomotionGoalEvaluation {
-  const progress: LocomotionGoalEvaluation['progress'] = {}
-  const satisfied = (delta: number, tolerance: number) => delta <= tolerance
-
-  if (goal.kind === 'relativeTurn') {
-    const delta = Math.abs(measurement?.turnDegrees ?? 0)
-    progress.lastDisplacementAtMs = null
-    progress.lastTargetDisplacementAtMs = null
-    const reached = satisfied(delta, goal.tolerance)
-    return { reached, reason: reached ? 'Heading within tolerance' : 'Heading outside tolerance',
-      forward: 0, turn: reached ? 0 : Math.sign(goal.degrees), progress }
-  }
+export function evaluateLocomotionGoal(goal: EnvironmentLocomotionGoal, measurement: EnvironmentLocomotionMeasurement,
+  initial: EnvironmentLocomotionMeasurement = measurement, now = Date.now(), gait?: EnvironmentAction['gait']): {
+    reached: boolean; reason?: string; forward?: number; turn?: number; lateral?: number; progress: Record<string, unknown>
+  } {
+  const valid = (value: EnvironmentLocomotionMeasurement['position'] | EnvironmentLocomotionMeasurement['yaw'] | EnvironmentLocomotionMeasurement['target']) =>
+    value?.available === true && Number.isFinite(Date.parse(value.observedAt)) && Date.parse(value.observedAt) <= now
+      && (!value.expiresAt || now < Date.parse(value.expiresAt))
+  const unavailable = (reason: string) => ({ reached: false, reason, progress: { measurement } })
   if (goal.kind === 'distance') {
-    const delta = measurement?.forwardMetres ?? 0
-    progress.lastDisplacementAtMs = null
-    progress.lastTargetDisplacementAtMs = null
-    const reached = satisfied(delta, goal.tolerance)
-    return { reached, reason: reached ? 'Distance within tolerance' : 'Distance outside tolerance',
-      forward: reached ? 0 : Math.sign(goal.metres), turn: 0, progress }
-  }
-  if (goal.kind === 'visual') {
-    progress.lastDisplacementAtMs = null
-    progress.lastTargetDisplacementAtMs = null
-    if (!measurement?.visualTargetMatch?.frameId) return { reached: false, reason: 'No visual target confirmed', forward: 0, turn: 0, progress }
-    return { reached: true, reason: 'Visual target confirmed', forward: 0, turn: 0, progress }
-  }
-
-  if (goal.proximity.kind === 'metric') {
-    const delta = measurement?.forwardMetres ?? 0
-    const reached = satisfied(delta, goal.proximity.tolerance)
-    progress.metricProximityMetres = delta
-    progress.metricProximityToleranceMetres = goal.proximity.tolerance
-    progress.lastDisplacementAtMs = null
-    progress.lastTargetDisplacementAtMs = null
-    const forward = reached ? 0 : Math.sign(goal.proximity.metres)
-    const turn = 0
-    if (!(goal.kind === 'approach' && satisfied) && (forward !== 0 || turn !== 0)) {
+    const p = measurement.position, start = initial.position
+    const earlyClearance = goal.direction === 'forward' && hasFreshDepthSpatial(p, now)
+      ? summarizeDepthSpatialClearance(p)
+      : null
+    if (!valid(p) || !start || ![p?.xMetres, p?.yMetres, p?.headingDegrees, start.xMetres, start.yMetres, start.headingDegrees].every(v => typeof v === 'number' && Number.isFinite(v)) || p!.referenceId !== start.referenceId || p!.robotId !== start.robotId) {
+      const earlyForwardMetres = earlyClearance ? effectiveForwardClearanceMetres(earlyClearance) : null
+      if (earlyClearance && earlyForwardMetres !== null && earlyForwardMetres < MIN_FORWARD_CLEARANCE_METRES) {
+        return {
+          reached: false,
+          reason: `Forward path blocked at ${earlyForwardMetres.toFixed(2)}m (left=${earlyClearance.leftMetres.toFixed(2)}m, right=${earlyClearance.rightMetres.toFixed(2)}m; suggestedTurn=${earlyClearance.openTurnDirection})`,
+          forward: 0,
+          turn: 0,
+          progress: { clearance: earlyClearance, measurement },
+        }
+      }
+      const earlyRingMode: EgocentricRingMotionMode | null = goal.direction === 'forward'
+        ? 'forward'
+        : goal.direction === 'back'
+          ? 'back'
+          : null
+      const ringPositionFresh = !p || (
+        (p as Record<string, any>).frameCurrent !== false
+        && (!p.observedAt || (Number.isFinite(Date.parse(p.observedAt)) && Date.parse(p.observedAt) <= now))
+        && (!p.expiresAt || now < Date.parse(p.expiresAt))
+      )
+      const earlyRingHazard = earlyRingMode && ringPositionFresh
+        ? summarizeEgocentricRingHazard(measurement, earlyRingMode)
+        : null
+      if (earlyRingHazard) {
+        return {
+          reached: false,
+          reason: earlyRingHazard.reason,
+          forward: 0,
+          turn: 0,
+          ...(gait === 'crab' ? { lateral: 0 } : {}),
+          progress: { ...(earlyClearance ? { clearance: earlyClearance } : {}), egocentricRingHazard: earlyRingHazard, measurement },
+        }
+      }
+      return unavailable(p?.reason ?? 'Position evidence unavailable or reference changed')
+    }
+    const angle = (start.headingDegrees + ({ forward: 0, back: 180, left: 90, right: -90 }[goal.direction])) * Math.PI / 180
+    const targetX = start.xMetres + Math.cos(angle) * goal.metres, targetY = start.yMetres + Math.sin(angle) * goal.metres
+    const travelX = p!.xMetres - start.xMetres, travelY = p!.yMetres - start.yMetres
+    const alongTrackMetres = travelX * Math.cos(angle) + travelY * Math.sin(angle)
+    const crossTrackMetres = -travelX * Math.sin(angle) + travelY * Math.cos(angle)
+    const remainingMetres = Math.max(0, goal.metres - alongTrackMetres)
+    const reached = remainingMetres <= goal.tolerance
+    const clearance = summarizeDepthSpatialClearance(p)
+    const progress = { remainingMetres, alongTrackMetres, crossTrackMetres, targetX, targetY, ...(clearance ? { clearance } : {}), measurement }
+    const forwardMetres = clearance ? effectiveForwardClearanceMetres(clearance) : null
+    if (goal.direction === 'forward' && !reached && clearance && forwardMetres !== null && forwardMetres < MIN_FORWARD_CLEARANCE_METRES) {
+      return {
+        reached: false,
+        reason: `Forward path blocked at ${forwardMetres.toFixed(2)}m (left=${clearance.leftMetres.toFixed(2)}m, right=${clearance.rightMetres.toFixed(2)}m; suggestedTurn=${clearance.openTurnDirection})`,
+        forward: 0,
+        turn: 0,
+        progress,
+      }
+    }
+    if (gait === 'crab') {
+      if (reached) {
+        return { reached: true, forward: 0, lateral: 0, turn: 0, progress }
+      }
+      const dxAlong = Math.cos(angle) * remainingMetres
+      const dyAlong = Math.sin(angle) * remainingMetres
+      const heading = p!.headingDegrees * Math.PI / 180
+      const scale = remainingMetres > 0 ? 100 / remainingMetres : 0
+      const forward = Math.max(-100, Math.min(100, (dxAlong * Math.cos(heading) + dyAlong * Math.sin(heading)) * scale))
+      const lateral = Math.max(-100, Math.min(100, (-dxAlong * Math.sin(heading) + dyAlong * Math.cos(heading)) * scale))
+      const ringHazard = summarizeEgocentricRingHazard(measurement, {
+        forward: Math.abs(forward) > 1e-6 ? forward : 0,
+        turn: 0,
+      })
+      if (ringHazard) {
+        return {
+          reached: false,
+          reason: ringHazard.reason,
+          forward: 0,
+          lateral: 0,
+          turn: 0,
+          progress: { ...progress, egocentricRingHazard: ringHazard },
+        }
+      }
+      return {
+        reached: false,
+        forward,
+        lateral,
+        turn: 0,
+        progress,
+      }
+    }
+    const reverse = goal.direction === 'back'
+    const desiredHeading = start.headingDegrees + (goal.direction === 'left' ? 90 : goal.direction === 'right' ? -90 : 0)
+    const headingError = ((((desiredHeading - p!.headingDegrees) % 360) + 540) % 360) - 180
+    const forwardMagnitude = Math.max(35, Math.cos(Math.min(70, Math.abs(headingError)) * Math.PI / 180) * 100)
+    const forward = reached ? 0 : (reverse ? -forwardMagnitude : forwardMagnitude)
+    const turn = reached ? 0 : Math.max(-60, Math.min(60, headingError))
+    if (!reached) {
       const ringHazard = summarizeEgocentricRingHazard(measurement, { forward, turn })
       if (ringHazard) {
         return {
@@ -239,82 +251,78 @@ export function evaluateLocomotionGoal(
         }
       }
     }
-    return { reached: goal.kind === 'approach' && satisfied, forward, turn, progress }
+    return {
+      reached,
+      forward,
+      turn,
+      progress,
+    }
   }
-
-  const depth = measurement?.depthSpatial
-  const depthSummary = summarizeDepthSpatialClearance(depth, { forward: 1 })
-  const depthClearance = hasFreshDepthSpatial(depth) ? depthSummary.forwardMetres : null
-  const depthUncertain = hasFreshDepthSpatial(depth) ? depthSummary.forwardUncertainMetres : null
-  const depthUncertainMax = depthUncertain === null ? null : depthUncertain + 0.05
-  const depthUncertainMin = depthUncertainMax === null ? null : depthUncertainMax - MIN_FORWARD_CLEARANCE_METRES
-  const depthUncertainMedian = depthUncertainMin === null || depthUncertainMax === null ? null : (depthUncertainMin + depthUncertainMax) / 2
-  const depthUncertainForwardMin = depthUncertainMin === null ? null : depthUncertainMin + MIN_FORWARD_CLEARANCE_METRES
-  const depthUncertainForwardMax = depthUncertainMax === null ? null : depthUncertainMax + MIN_FORWARD_CLEARANCE_METRES
-  const depthUncertainForwardMedian = depthUncertainForwardMin === null || depthUncertainForwardMax === null ? null : (depthUncertainForwardMin + depthUncertainForwardMax) / 2
-  const depthUncertainClearance = depthUncertain === null ? null : depthUncertain + MIN_FORWARD_CLEARANCE_METRES
-  const depthUncertainClearanceMedian = depthUncertainForwardMedian === null ? null : depthUncertainForwardMedian + MIN_FORWARD_CLEARANCE_METRES
-  const depthUncertainClearanceMin = depthUncertainForwardMin === null ? null : depthUncertainForwardMin + MIN_FORWARD_CLEARANCE_METRES
-  const depthUncertainClearanceMax = depthUncertainForwardMax === null ? null : depthUncertainForwardMax + MIN_FORWARD_CLEARANCE_METRES
-  const ringHazard = summarizeEgocentricRingHazard(measurement, { forward: 1, turn: 0 })
-  const effectiveDepthClearance = effectiveForwardClearanceMetres(depthSummary, ringHazard)
-  progress.metricForwardClearanceSource = ringHazard ? 'egocentric_ring_hazard' : depthSummary.forwardMetres !== null ? 'depth_spatial' : undefined
-  progress.metricForwardClearanceMetres = effectiveDepthClearance
-  progress.metricForwardClearanceToleranceMetres = goal.proximity.tolerance
-  progress.depthSpatialClearance = depthSummary
-  progress.depthSpatialClearanceForwardMin = depthUncertainMin
-  progress.depthSpatialClearanceForwardMax = depthUncertainMax
-  progress.depthSpatialClearanceForwardMedian = depthUncertainMedian
-  progress.depthSpatialClearanceUncertainMin = depthUncertainClearanceMin
-  progress.depthSpatialClearanceUncertainMax = depthUncertainClearanceMax
-  const target = measurement?.visualTargetMatch?.frameId ? {
-    observedAtMs: measurement.visualTargetMatch.frameTimestampMs,
-    horizontalOffset: measurement.visualTargetMatch.horizontalOffset,
-    boxHeight: measurement.visualTargetMatch.boxHeight,
-  } : null
-  progress.imageRelativeTarget = target ?? undefined
-  progress.imageRelativeTargetBoxHeight = target?.boxHeight
-  progress.imageRelativeTargetHorizontalOffset = target?.horizontalOffset
-  progress.imageRelativeTargetObservedAtMs = target?.observedAtMs
-  progress.imageRelativeTargetBoxHeightTolerance = goal.proximity.boxHeight
-  progress.imageRelativeTargetHorizontalOffsetTolerance = goal.proximity.tolerance
-  progress.imageRelativeTargetObservedAtMsTolerance = goal.proximity.tolerance
-  progress.lastDisplacementAtMs = null
-  progress.lastTargetDisplacementAtMs = null
-
-  if (target && depthClearance !== null && depthClearance <= goal.proximity.metres + goal.proximity.tolerance) {
-    return { reached: true, reason: 'Image-relative target reached metric proximity', forward: 0, turn: 0, progress }
+  if (goal.kind === 'relativeTurn') {
+    const y = measurement.yaw, start = initial.yaw
+    if (!valid(y) || !start || ![y?.degrees, start.degrees].every(v => typeof v === 'number' && Number.isFinite(v)) || y!.referenceId !== start.referenceId || y!.robotId !== start.robotId)
+      return unavailable(y?.reason ?? 'Orientation evidence unavailable or reference changed')
+    const turnedDegrees = y!.degrees - start.degrees, remainingDegrees = goal.degrees - turnedDegrees
+    const reached = Math.abs(remainingDegrees) <= goal.tolerance
+    const turnMagnitude = reached ? 0 : Math.max(25, Math.min(100, Math.round(Math.abs(remainingDegrees) * 1.25)))
+    const turn = Math.sign(remainingDegrees) * turnMagnitude
+    const progress = { turnedDegrees, remainingDegrees, measurement }
+    if (!reached && turn !== 0) {
+      const ringHazard = summarizeEgocentricRingHazard(measurement, { forward: 0, turn })
+      if (ringHazard) {
+        return {
+          reached: false,
+          reason: ringHazard.reason,
+          forward: 0,
+          turn: 0,
+          progress: { ...progress, egocentricRingHazard: ringHazard },
+        }
+      }
+    }
+    return { reached, forward: 0, turn, progress }
   }
-  if (ringHazard) {
-    return { reached: false, reason: ringHazard.reason, forward: 0, turn: 0, progress: { ...progress, egocentricRingHazard: ringHazard } }
+  if (goal.kind === 'visual') return { reached: false, progress: { measurement } }
+  const t = measurement.target
+  if (!valid(t) || !t || (goal.target.trackId ? t.trackId !== goal.target.trackId : (t.frameId !== goal.target.frameId && t.referenceFrameId !== goal.target.frameId))
+    || goal.target.queryId && t.queryId !== goal.target.queryId)
+    return unavailable(t?.reason ?? 'Selected target evidence unavailable')
+  const actual = goal.proximity.kind === 'metric' ? t.rangeMetres : t.boxHeight
+  if (typeof actual !== 'number' || !Number.isFinite(actual)) return unavailable('Selected target proximity is unavailable')
+  const contact = t.referencePoint ?? t.groundContact
+  if (goal.proximity.kind === 'metric' && (!contact || !goal.target.groundContact
+    || contact.x !== goal.target.groundContact.x || contact.y !== goal.target.groundContact.y))
+    return unavailable('Selected ground-contact evidence is unavailable')
+  const error = goal.proximity.kind === 'metric' ? actual - goal.proximity.metres : goal.proximity.boxHeight - actual
+  const satisfied = Math.abs(error) <= goal.proximity.tolerance
+  const clearance = (valid(measurement.position) || hasFreshDepthSpatial(measurement.position, now))
+    ? summarizeDepthSpatialClearance(measurement.position)
+    : null
+  const progress = { proximity: actual, satisfied, ...(clearance ? { clearance } : {}), measurement }
+  const forwardMetres = clearance ? effectiveForwardClearanceMetres(clearance) : null
+  if (!satisfied && error > 0 && clearance && forwardMetres !== null && forwardMetres < MIN_FORWARD_CLEARANCE_METRES) {
+    return {
+      reached: false,
+      reason: `Forward path blocked at ${forwardMetres.toFixed(2)}m (left=${clearance.leftMetres.toFixed(2)}m, right=${clearance.rightMetres.toFixed(2)}m; suggestedTurn=${clearance.openTurnDirection})`,
+      forward: 0,
+      turn: 0,
+      progress,
+    }
   }
-  if (depthClearance !== null && depthClearance <= goal.proximity.metres * 0.35) {
-    return { reached: false, reason: 'Image-relative target is too close to approach', forward: 0, turn: 0, progress }
+  const forward = satisfied ? 0 : Math.sign(error) * 100
+  const turn = typeof t.horizontalOffset === 'number' && Number.isFinite(t.horizontalOffset)
+    ? Math.max(-100, Math.min(100, t.horizontalOffset * 100))
+    : 0
+  if (!(goal.kind === 'approach' && satisfied) && (forward !== 0 || turn !== 0)) {
+    const ringHazard = summarizeEgocentricRingHazard(measurement, { forward, turn })
+    if (ringHazard) {
+      return {
+        reached: false,
+        reason: ringHazard.reason,
+        forward: 0,
+        turn: 0,
+        progress: { ...progress, egocentricRingHazard: ringHazard },
+      }
+    }
   }
-  if (depthUncertainMin !== null && depthUncertainClearanceMin !== null && depthUncertainForwardMin !== null
-    && depthUncertainForwardMin <= goal.proximity.metres + goal.proximity.tolerance) {
-    return { reached: false, reason: 'Depth spatial clearance is uncertain near target proximity', forward: 0, turn: 0, progress }
-  }
-  if (depthClearance !== null && depthClearance <= goal.proximity.metres * 0.65) {
-    return { reached: false, reason: 'Approach is too close for a clean image-relative sighting', forward: 0, turn: 0, progress }
-  }
-  if (depthClearance !== null && depthClearance <= goal.proximity.metres + goal.proximity.tolerance) {
-    return { reached: true, reason: 'Depth spatial clearance reached target proximity', forward: 0, turn: 0, progress }
-  }
-  if (ringHazard) {
-    return { reached: false, reason: ringHazard.reason, forward: 0, turn: 0, progress }
-  }
-  if (!target) {
-    return { reached: false, reason: 'Image-relative target not visible', forward: 0, turn: 0, progress }
-  }
-  if (target.boxHeight < goal.proximity.boxHeight * 0.92) {
-    return { reached: false, reason: 'Target is too far for an image-relative sighting', forward: 1, turn: 0, progress }
-  }
-  if (target.boxHeight > goal.proximity.boxHeight * 1.08) {
-    return { reached: false, reason: 'Target is too close for an image-relative sighting', forward: -1, turn: 0, progress }
-  }
-  if (Math.abs(target.horizontalOffset) > goal.proximity.tolerance) {
-    return { reached: false, reason: 'Target is outside horizontal tolerance', forward: 0, turn: -Math.sign(target.horizontalOffset), progress }
-  }
-  return { reached: true, reason: 'Target within image-relative tolerance', forward: 0, turn: 0, progress }
+  return { reached: goal.kind === 'approach' && satisfied, forward, turn, progress }
 }
