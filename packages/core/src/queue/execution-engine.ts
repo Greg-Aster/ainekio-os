@@ -2,9 +2,6 @@
  * Event-driven executor registry for coordinator work.
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { UnifiedQueueManager, getQueueManager } from './unified-queue-manager.js';
 import {
   getDefaultWorkHandler,
@@ -14,220 +11,33 @@ import {
 } from './work-handler-registry.js';
 import { WorkOutcomeUnknownError, type QueueEvent, type QueuedTask } from './types.js';
 import { audit } from '../audit.js';
-import { ROOT } from '../paths.js';
-import { systemPaths } from '../path-builder.js';
-import { readSystemActivityTimestamp } from '../system-activity.js';
-import { isWithinSleepWindow, loadSleepConfig } from '../sleep-config.js';
-import { getTriggerConfigService } from './trigger-config-service.js';
 import {
   advanceSleepWorkflow,
-  beginSleepWorkflow,
   markSleepStageRunning,
 } from './sleep-workflow.js';
 import { wakeSleepSession } from '../sleep-runtime.js';
+import { AGENT_CATALOG_DEFINITIONS } from '../agent-catalog-definitions.js';
+import { agentHandlerId } from './agent-work-catalog.js';
+import { resolveAgentExecutablePath } from '../agent-executable-resolver.js';
+import { AGENT_ID_PATTERN, isServiceAgent, runAgentProcess } from './execution-engine-agent-runner.js';
 import {
-  beginEnvironmentPerceptionCycle,
-  loadRobotOperatorConfig,
-  parseRobotObserverCycle,
-} from '../robot-operator.js';
-import {
-  AGENT_CATALOG_DEFINITIONS,
-  canonicalAgentIdForSource,
-} from '../agent-catalog-definitions.js';
-import { agentHandlerId, isPersistentService } from './agent-work-catalog.js';
-import {
-  buildAgentNodePath,
-  resolveAgentExecutablePath,
-  resolveAgentRunner,
-} from '../agent-executable-resolver.js';
-import { agentFailureMessage } from '../agent-process-runner.js';
-import { getUserByUsername } from '../users.js';
-import { withUserContext } from '../context.js';
+  executeCancelOwnedWork,
+  executeEnvironmentObservation,
+  executeGraphResume,
+  executeSleepWorkflow,
+  executeVectorAppendEvent,
+  executeVectorSemanticSearch,
+} from './execution-engine-handlers.js';
+export { summarizeEnvironmentGraphEffect } from './execution-engine-handlers.js';
 import { deliverDurableWorkReceipt } from '../durable-execution/work-results.js';
 import { ExecutionBusyError, ExecutionCancelledError, ExecutionConflictError } from '../durable-execution/types.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import { executionWorkInput, reconcileTerminatedExecutionWork } from '../durable-execution/coordinator-outbox.js';
 import { getEnvironmentBridgeHooks } from './runtime-hooks.js';
 import { withTaskUserContext } from './task-user-context.js';
-import { canWriteMemory } from '../cognitive-mode.js';
-import type { GraphExecutionState } from '../graph-executor.js';
 import { GraphConfigurationError } from '../graph-streaming.js';
 
 class MissingWorkHandlerError extends Error {}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function completedNodeOutput(
-  graphState: GraphExecutionState,
-  nodeType: string,
-): Record<string, unknown> | null {
-  const matches = [...graphState.nodes.values()].filter(node => node.definition?.type === nodeType);
-  if (matches.length !== 1 || matches[0].status !== 'completed' || !matches[0].outputs) return null;
-  return matches[0].outputs;
-}
-
-function compactQueuedEnvironmentAction(value: unknown): Record<string, unknown> | null {
-  if (!isRecord(value)) return null;
-  const result: Record<string, unknown> = {};
-  for (const key of ['id', 'type', 'description', 'expression', 'direction', 'target', 'status']) {
-    if (typeof value[key] === 'string' && value[key].trim()) result[key] = value[key].trim();
-  }
-  if (typeof value.units === 'number') result.units = value.units;
-  return Object.keys(result).length > 0 ? result : null;
-}
-
-function compactTaskDecision(value: unknown): Record<string, unknown> | null {
-  if (!isRecord(value)) return null;
-  const result: Record<string, unknown> = {};
-  for (const key of [
-    'outcome',
-    'overallObjectiveState',
-    'reason',
-    'objective',
-    'observationSummary',
-    'completionEvidence',
-    'requiredCompletionBasis',
-  ]) {
-    if (typeof value[key] === 'string' && value[key].trim()) result[key] = value[key].trim();
-  }
-  if (typeof value.objectiveComplete === 'boolean') result.objectiveComplete = value.objectiveComplete;
-  return Object.keys(result).length > 0 ? result : null;
-}
-
-/**
- * Summarize what one Environment graph actually admitted or persisted. This is
- * a receipt for later autonomy context; graph completion itself is not treated
- * as proof that a physical action completed.
- */
-export function summarizeEnvironmentGraphEffect(
-  graphState: GraphExecutionState,
-): Record<string, unknown> {
-  const effect: Record<string, unknown> = {};
-  const toolWait = completedNodeOutput(graphState, 'embodied_tool_wait');
-  const bridge = isRecord(toolWait?.bridgeRecord)
-    ? toolWait.bridgeRecord
-    : completedNodeOutput(graphState, 'environment_send_action');
-  if (bridge) {
-    const commands = Array.isArray(bridge.commands)
-      ? bridge.commands.map(compactQueuedEnvironmentAction).filter(Boolean)
-      : [];
-    effect.actionQueue = {
-      status: typeof bridge.status === 'string' ? bridge.status : 'unknown',
-      reason: typeof bridge.reason === 'string' ? bridge.reason : '',
-      queuedCount: typeof bridge.count === 'number' ? bridge.count : commands.length,
-      rejectedCount: typeof bridge.rejectedCount === 'number' ? bridge.rejectedCount : 0,
-      commands,
-    };
-  }
-
-  const loopDecision = compactTaskDecision(toolWait?.taskDecision);
-  if (loopDecision) effect.objectiveEvaluation = loopDecision;
-  const activeTask = completedNodeOutput(graphState, 'environment_active_task');
-  if (activeTask?.finished) effect.objectiveEvaluation = compactTaskDecision(activeTask.taskDecision);
-
-  const statusOut = completedNodeOutput(graphState, 'robot_status_out');
-  if (statusOut) effect.robotStatusPersisted = statusOut.persisted === true;
-  return effect;
-}
-
-const AGENT_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-
-const SAFE_AGENT_ENV_KEYS = new Set([
-  'PATH',
-  'HOME',
-  'USER',
-  'LOGNAME',
-  'SHELL',
-  'LANG',
-  'LANGUAGE',
-  'TERM',
-  'COLORTERM',
-  'TMPDIR',
-  'TEMP',
-  'TMP',
-  'TZ',
-  'XDG_CONFIG_HOME',
-  'XDG_DATA_HOME',
-  'XDG_CACHE_HOME',
-  'XDG_STATE_HOME',
-  'XDG_RUNTIME_DIR',
-  'NODE_EXTRA_CA_CERTS',
-  'NODE_OPTIONS',
-  'NODE_TLS_REJECT_UNAUTHORIZED',
-  'HTTP_PROXY',
-  'HTTPS_PROXY',
-  'ALL_PROXY',
-  'NO_PROXY',
-  'http_proxy',
-  'https_proxy',
-  'all_proxy',
-  'no_proxy',
-  'METAHUMAN_ROOT',
-  'METAHUMAN_DATA_DIR',
-  'PORT',
-  'HOST',
-  'DEPLOYMENT_MODE',
-  'MH_WORK_COORDINATOR_URL',
-  'MH_SLEEP_RUNTIME_FILE',
-  'MH_ENVIRONMENT_SPEECH_SPOOL',
-  'OLLAMA_MODELS',
-  'DEBUG_GRAPH',
-  'HIGH_SECURITY',
-]);
-
-const SAFE_AGENT_ENV_PREFIXES = ['LC_', 'SSL_'] as const;
-
-function isServiceAgent(agentId: string): boolean {
-  const canonicalId = canonicalAgentIdForSource(agentId);
-  if (isPersistentService(agentId) || isPersistentService(canonicalId)) return true;
-  const servicesPath = path.join(systemPaths.etc, 'services.json');
-  if (!fs.existsSync(servicesPath)) return false;
-  try {
-    const raw = JSON.parse(fs.readFileSync(servicesPath, 'utf8'));
-    const services = raw?.services;
-    if (services && typeof services === 'object' && !Array.isArray(services)) {
-      return agentId in services || canonicalId in services;
-    }
-    return false;
-  } catch {
-    // Fail closed if services.json is unreadable so services cannot be misclassified as finite agents.
-    return true;
-  }
-}
-
-function buildSanitizedAgentEnv(task: QueuedTask, sourceEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(sourceEnv)) {
-    if (value === undefined) continue;
-    if (
-      SAFE_AGENT_ENV_KEYS.has(key)
-      || SAFE_AGENT_ENV_PREFIXES.some(prefix => key.startsWith(prefix))
-    ) {
-      env[key] = value;
-    }
-  }
-  env.NODE_PATH = buildAgentNodePath();
-  env.MH_TRIGGER_USERNAME = task.username;
-  env.MH_TASK_ID = task.id;
-  env.MH_TASK_CREATED_AT = task.createdAt;
-  env.MH_TASK_PAYLOAD = JSON.stringify(task.input);
-  env.MH_GRAPH_WORK = JSON.stringify({
-    id: task.id,
-    username: task.username,
-    handler: task.handler,
-    attempt: task.attempt,
-    maxAttempts: task.maxAttempts,
-    priority: task.priority,
-    durable: task.durable,
-    originatingCognitiveMode: task.originatingCognitiveMode,
-  });
-  if (task.durable) {
-    env.MH_PARENT_EXECUTION = JSON.stringify(task.durable);
-  }
-  return env;
-}
 
 const AGENT_HANDLERS: Record<string, string> = Object.fromEntries(
   Object.values(AGENT_CATALOG_DEFINITIONS)
@@ -235,14 +45,6 @@ const AGENT_HANDLERS: Record<string, string> = Object.fromEntries(
       && (!definition.handler || definition.handler.startsWith('agent.')))
     .map(definition => [definition.handler ?? `agent.${definition.id}`, definition.id]),
 );
-
-function configuredSleepTimezone(): string | undefined {
-  try {
-    return getTriggerConfigService().load().config.globalSettings.timezone;
-  } catch {
-    return undefined;
-  }
-}
 
 export interface WorkHandlerContext {
   signal: AbortSignal;
@@ -343,78 +145,8 @@ export class ExecutionEngine {
     }, context.signal));
     // Deadlines use the existing Coordinator's durable notBefore admission.
     this.registerHandler('environment.active-task-deadline', async task => task.input);
-    this.registerHandler('environment.cancel-owned-work', async task => {
-      if (!task.durable) throw new Error('Active task cleanup requires a durable owner');
-      const owned = this.queueManager.findTask(candidate => candidate.username === task.username
-        && candidate.durable?.executionId === task.durable!.executionId
-        && (typeof task.input.deadlineEffectId === 'string'
-          ? candidate.handler === 'environment.active-task-deadline' && candidate.durable?.effectId === task.input.deadlineEffectId
-          : typeof task.input.actionId === 'string' && candidate.type === 'environment_command'
-            && candidate.input.id === task.input.actionId && candidate.input.sessionId === task.input.sessionId));
-      if (!owned) return { requested: false };
-      const reason = String(task.input.reason ?? 'Active task deadline superseded');
-      const { deliverDurableWorkReceipt } = await import('../durable-execution/work-results.js');
-      if (typeof task.input.actionId === 'string') {
-        for (const childUpdate of this.queueManager.getAllTasks()) {
-          if (childUpdate.type === 'environment_command'
-            && childUpdate.state === 'queued'
-            && childUpdate.username === task.username
-            && childUpdate.durable?.executionId === task.durable!.executionId
-            && childUpdate.input.sessionId === task.input.sessionId
-            && childUpdate.input.movementUpdate?.actionId === task.input.actionId) {
-            this.queueManager.cancel(childUpdate.id, 'Parent motion cancellation requested before steering update was sent');
-            await deliverDurableWorkReceipt(childUpdate, this.queueManager);
-          }
-        }
-      }
-      this.queueManager.cancel(owned.id, reason);
-      if (owned.handler === 'environment.active-task-deadline' || owned.state === 'cancelled') {
-        await deliverDurableWorkReceipt(owned, this.queueManager);
-      }
-      // A request receipt never claims that the body action has terminated.
-      return { requested: true };
-    });
-    this.registerHandler('graph.resume', async (task, context) => {
-      const { openExecutionStore } = await import('../durable-execution/storage.js');
-      const { runGraph } = await import('../graph-runtime.js');
-      const { emitConversationLoopActivity } = await import('../infrastructure/conversation-activity.js');
-      const executionId = String(task.input.executionId || '');
-      const store = openExecutionStore(task.username);
-      let entry;
-      try { entry = store.entry(executionId); } finally { store.close(); }
-      const chatSessionId = typeof entry?.context?.sessionId === 'string' && entry.context.sessionId
-        ? entry.context.sessionId
-        : undefined;
-      return withTaskUserContext(task, async () => {
-        try {
-          const state = await runGraph({
-            graph: entry.graph, context: entry.context, executionId,
-            resumeEventId: typeof task.input.eventId === 'string' ? task.input.eventId : undefined,
-            signal: context.signal,
-          });
-          if (state.status === 'failed') {
-            emitConversationLoopActivity(task.username, {
-              executionId,
-              ...(chatSessionId ? { chatSessionId } : {}),
-              active: false,
-              phase: 'terminal',
-              status: 'failed',
-            });
-            throw state.error ?? new Error('Resumed workflow failed');
-          }
-          return { executionId, status: state.status, effect: summarizeEnvironmentGraphEffect(state) };
-        } catch (error) {
-          emitConversationLoopActivity(task.username, {
-            executionId,
-            ...(chatSessionId ? { chatSessionId } : {}),
-            active: false,
-            phase: 'terminal',
-            status: context.signal.aborted ? 'cancelled' : 'failed',
-          });
-          throw error;
-        }
-      }, context.signal);
-    });
+    this.registerHandler('environment.cancel-owned-work', (task) => executeCancelOwnedWork(task, this.queueManager));
+    this.registerHandler('graph.resume', (task, context) => executeGraphResume(task, context.signal));
     this.registerHandler('vector.index-build', async (task) => {
       const { refreshMemoryIndex } = await import('../vector-index.js');
       return withTaskUserContext(task, () => refreshMemoryIndex({
@@ -425,188 +157,15 @@ export class ExecutionEngine {
       }));
     });
 
-    this.registerHandler('vector.append-event', async (task) => {
-      const {
-        appendEventToIndex,
-        MemoryIndexIncompatibleError,
-        MemoryIndexUnavailableError,
-      } = await import('../vector-index.js');
-      try {
-        const indexed = await withTaskUserContext(task, () => appendEventToIndex({
-          id: task.input.id,
-          timestamp: task.input.timestamp,
-          content: task.input.content,
-          type: task.input.type,
-          tags: task.input.tags,
-          entities: task.input.entities,
-          metadata: task.input.metadata,
-          path: task.input.path,
-        }, { username: task.username }));
-        return { eventId: task.input.id, indexed };
-      } catch (error) {
-        if (!(error instanceof MemoryIndexUnavailableError)
-            && !(error instanceof MemoryIndexIncompatibleError)) {
-          throw error;
-        }
-        const { submitMemoryIndexRefresh } = await import('./work-submission.js');
-        const reconciliation = await submitMemoryIndexRefresh({
-          username: task.username,
-          source: 'system',
-          force: error instanceof MemoryIndexIncompatibleError,
-          metadata: { producer: 'vector-append-event', reason: error.code },
-        });
-        return {
-          eventId: task.input.id,
-          indexed: false,
-          reconciliationQueued: true,
-          reconciliationTaskId: reconciliation.id,
-          reason: error.message,
-        };
-      }
-    });
+    this.registerHandler('vector.append-event', (task) => executeVectorAppendEvent(task));
 
-    this.registerHandler('vector.semantic-search', async (task) => {
-      const { queryIndexWithReconciliation } = await import('../vector-index.js');
-      if (task.input.memorySleepCycle === 'latest' && !task.input.sleepSessionId) return [];
-      return withTaskUserContext(task, () => queryIndexWithReconciliation(
-        task.input.query,
-        {
-          topK: task.input.limit || 10,
-          memoryTypes: task.input.memoryTypes,
-          memoryOrder: task.input.memoryOrder,
-          memoryTimeRange: task.input.memoryTimeRange,
-          currentMemoryId: task.input.currentMemoryId,
-          sleepSessionId: task.input.sleepSessionId,
-          username: task.username,
-          reconciliationSource: task.metadata?.producer || 'vector-semantic-search',
-        },
-      ));
-    });
+    this.registerHandler('vector.semantic-search', (task) => executeVectorSemanticSearch(task));
 
     for (const [handlerId, agentId] of Object.entries(AGENT_HANDLERS)) {
       this.registerHandler(handlerId, (task, context) => this.runAgent(task, agentId, context.signal));
     }
 
-    this.registerHandler('environment.observation', async (task, context) => {
-      const observation = task.input.observation ?? task.input;
-      const actionContext = isRecord(task.input.actionContext)
-        ? task.input.actionContext
-        : null;
-      const suppliedRobotOperatorContext = isRecord(task.input.robotOperatorContext)
-        ? task.input.robotOperatorContext
-        : null;
-      let robotObserver = parseRobotObserverCycle(
-        suppliedRobotOperatorContext?.robotObserver ?? actionContext?.robotObserver,
-      );
-      if (
-        !robotObserver
-        && observation?.metadata?.perceptionEvent === 'audio_utterance'
-        && typeof observation.metadata.correlationId === 'string'
-      ) {
-        const config = loadRobotOperatorConfig();
-        robotObserver = beginEnvironmentPerceptionCycle(
-          observation.metadata.correlationId,
-          typeof task.input.graph === 'string'
-            ? task.input.graph
-            : config.environmentGraph,
-        );
-      }
-      // Autonomous stimulus agents carry the shared Robot Operator graph owner
-      // and their runtime instruction with the returned observation.
-      const graphName = robotObserver?.graph || task.input.graph;
-      if (!graphName || task.username === 'system') {
-        return { recorded: true, sessionId: observation.sessionId, graphExecuted: false };
-      }
-
-      const [{ loadGraphForMode }, { runGraph }, {
-        isHumanVoiceObservationTask,
-        isPhysicalDisruptionBodyEventTask,
-        supersedeActiveEnvironmentExecutionsInQueue,
-      }] = await Promise.all([
-        import('../graph-streaming.js'),
-        import('../graph-runtime.js'),
-        import('./queue-system.js'),
-      ]);
-      const user = getUserByUsername(task.username);
-      if (!user) throw new Error(`Environment bridge user not found: ${task.username}`);
-      const voiceTurn = isHumanVoiceObservationTask(task);
-      const disruption = voiceTurn.isHumanVoice
-        ? { isPhysicalDisruption: false, kind: '', sessionId: '' }
-        : isPhysicalDisruptionBodyEventTask(task);
-      if (voiceTurn.isHumanVoice && user.role !== 'guest') {
-        const supersedeOptions = {
-          sessionId: voiceTurn.sessionId,
-          reason: 'Superseded by newer human voice turn on robot session',
-          excludeExecutionIds: task.graphExecutions,
-        };
-        if (this.options.supersedeActiveEnvironmentExecutions) {
-          this.options.supersedeActiveEnvironmentExecutions(user.username, supersedeOptions);
-        } else {
-          supersedeActiveEnvironmentExecutionsInQueue(this.queueManager, user.username, supersedeOptions);
-        }
-      } else if (disruption.isPhysicalDisruption && user.role !== 'guest') {
-        const supersedeOptions = {
-          sessionId: disruption.sessionId || undefined,
-          reason: `Interrupted by physical body event (${disruption.kind})`,
-          excludeExecutionIds: task.graphExecutions,
-        };
-        if (this.options.supersedeActiveEnvironmentExecutions) {
-          this.options.supersedeActiveEnvironmentExecutions(user.username, supersedeOptions);
-        } else {
-          supersedeActiveEnvironmentExecutionsInQueue(this.queueManager, user.username, supersedeOptions);
-        }
-      }
-      const loaded = await loadGraphForMode(graphName, user.username);
-      const conversationInput = (observation.text ?? [])
-        .filter((event: any) => event?.source === 'player')
-        .map((event: any) => typeof event?.text === 'string' ? event.text.trim() : '')
-        .filter(Boolean)
-        .join('\n');
-      const hasAutonomousOrBodyStimulus = Boolean(robotObserver) || Boolean(observation?.state?.bodyEvent);
-      const graphState = await withUserContext(
-        { userId: user.id, username: user.username, role: user.role },
-        () => runGraph({
-          graph: loaded.graph,
-          signal: context.signal,
-          context: {
-            sessionId: observation.sessionId,
-            userMessage: conversationInput,
-            userId: user.id,
-            username: user.username,
-            cognitiveMode: 'environment',
-            mode: 'conversation',
-            dialogueType: 'conversation',
-            allowMemoryWrites: (Boolean(conversationInput) || hasAutonomousOrBodyStimulus)
-              && canWriteMemory('environment'),
-            environment: 'server',
-            environmentObservation: observation,
-            environmentObservationCurrent: task.input.observationCurrent === true,
-            environmentActionContext: actionContext,
-            robotOperatorContext: robotObserver
-              ? {
-                  ...(suppliedRobotOperatorContext ?? {}),
-                  robotObserver,
-                }
-              : null,
-            abortSignal: context.signal,
-            ttsGeneration: typeof task.input.ttsGeneration === 'number'
-              ? task.input.ttsGeneration
-              : undefined,
-          },
-        }),
-      );
-      if (graphState.status === 'failed') throw graphState.error ?? new Error('Environment graph execution failed');
-      return {
-        recorded: true,
-        sessionId: observation.sessionId,
-        graphExecuted: true,
-        executionId: graphState.executionId,
-        executionStatus: graphState.status,
-        graph: graphName,
-        robotObserver,
-        effect: summarizeEnvironmentGraphEffect(graphState),
-      };
-    });
+    this.registerHandler('environment.observation', (task, context) => executeEnvironmentObservation(task, context.signal, this.queueManager, this.options.supersedeActiveEnvironmentExecutions));
 
     this.registerHandler('training.personalization', async (task, context) => {
       const { runAutomaticTrainingForSleep } = await import('../training-automation.js');
@@ -623,22 +182,7 @@ export class ExecutionEngine {
       return runAutomaticCodingConsolidationForSleep(task.username, String(task.input.sleepWorkflow?.sessionId ?? ''), context.signal);
     });
 
-    this.registerHandler('workflow.sleep', async (task, context) => {
-      const config = loadSleepConfig(task.username);
-      if (!config.enabled) return { skipped: true, reason: 'sleep_disabled' };
-
-      const manuallyRequested = task.source === 'user' || task.input.force === true;
-      if (!manuallyRequested && !isWithinSleepWindow(config.window, configuredSleepTimezone())) {
-        return { skipped: true, reason: 'outside_sleep_window' };
-      }
-      const lastActivity = readSystemActivityTimestamp();
-      const idleMs = lastActivity ? Date.now() - lastActivity : Number.POSITIVE_INFINITY;
-      if (!manuallyRequested && idleMs < Math.max(0, config.minIdleMins || 0) * 60_000) {
-        return { skipped: true, reason: 'system_active' };
-      }
-
-      return beginSleepWorkflow(task, context.enqueue);
-    });
+    this.registerHandler('workflow.sleep', (task, context) => executeSleepWorkflow(task, context.enqueue));
 
     this.registerHandler('generic', async (task) => ({ accepted: true, input: task.input }));
   }
@@ -1051,83 +595,8 @@ export class ExecutionEngine {
   }
 
   private runAgent(task: QueuedTask, agentId: string, signal: AbortSignal): Promise<Record<string, any>> {
-    if (!AGENT_ID_PATTERN.test(agentId) || isServiceAgent(agentId)) {
-      return Promise.reject(new Error(`Agent ${agentId} cannot be executed as finite coordinator work`));
-    }
-    const fullPath = resolveAgentExecutablePath(agentId, { allowService: false });
-    if (!fullPath) return Promise.reject(new Error(`No maintained executable for agent: ${agentId}`));
-    if (signal.aborted) {
-      return Promise.reject(new DOMException('Work cancelled', 'AbortError'));
-    }
-    return new Promise((resolve, reject) => {
-      const args = Array.isArray(task.input.args)
-        ? task.input.args.filter((value): value is string => typeof value === 'string')
-        : [];
-      const child = spawn(resolveAgentRunner(fullPath), [fullPath, ...args], {
-        cwd: ROOT,
-        env: buildSanitizedAgentEnv(task),
-        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      });
-      const graphAttachments = new Map<string, () => void>();
-      let graphAttachmentError: Error | undefined;
-      let agentOutcome: Record<string, unknown> | undefined;
-      let settled = false;
-      child.on('message', (message: any) => {
-        try {
-          if (message?.type === 'mh:graph-release') {
-            graphAttachments.get(message.requestId)?.();
-            graphAttachments.delete(message.requestId);
-          } else if (message?.type === 'mh:graph-attach') {
-            graphAttachments.set(message.requestId, this.attachGraphExecution(task, message.executionId));
-          } else if (message?.type === 'mh:agent-result' && isRecord(message.outcome)) {
-            agentOutcome = message.outcome;
-          }
-        } catch (error) {
-          graphAttachmentError = error instanceof Error ? error : new Error(String(error));
-        }
-      });
-      let stdout = '';
-      let stderr = '';
-      const abort = () => {
-        try { child.kill('SIGTERM'); } catch {}
-      };
-      const cleanup = (): Error | undefined => {
-        signal.removeEventListener('abort', abort);
-        for (const release of graphAttachments.values()) {
-          try { release(); }
-          catch (error) { graphAttachmentError = error instanceof Error ? error : new Error(String(error)); }
-        }
-        graphAttachments.clear();
-        return graphAttachmentError;
-      };
-      signal.addEventListener('abort', abort, { once: true });
-      if (signal.aborted) abort();
-      child.stdout?.setEncoding('utf8');
-      child.stderr?.setEncoding('utf8');
-      child.stdout?.on('data', data => { stdout += data.toString(); });
-      child.stderr?.on('data', data => { stderr += data.toString(); });
-      child.on('error', error => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(error);
-      });
-      child.on('close', (code, exitSignal) => {
-        if (settled) return;
-        settled = true;
-        const attachmentError = cleanup();
-        if (signal.aborted) {
-          reject(new DOMException('Work cancelled', 'AbortError'));
-        } else if (attachmentError) {
-          reject(attachmentError);
-        } else if (code === 0) {
-          resolve({ stdout, stderr, ...(agentOutcome ? { outcome: agentOutcome } : {}) });
-        } else if (exitSignal) {
-          reject(new WorkOutcomeUnknownError(`Agent ${agentId} exited on ${exitSignal} without a terminal result`));
-        } else {
-          reject(new Error(agentFailureMessage(agentId, code, stderr || stdout)));
-        }
-      });
-    });
+    return runAgentProcess(task, agentId, signal, (work, executionId) =>
+      this.attachGraphExecution(work, executionId),
+    );
   }
 }
