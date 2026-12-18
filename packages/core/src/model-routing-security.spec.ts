@@ -629,7 +629,7 @@ test('response-llm parseBigBrotherResponse matches only trailing json fence, and
   // Big Brother tool nodes reject guest/anonymous/missing username, missing graphExecution, and aborted signal
   await assert.rejects(
     bigBrotherToolRequestNode.execute({ request: 'test' }, { username: 'guest' }, {}),
-    /authenticated non-guest user/i,
+    /authenticated owner user/i,
   );
   await assert.rejects(
     bigBrotherToolRequestNode.execute({ request: 'test' }, { username: 'sec-alice' }, {}),
