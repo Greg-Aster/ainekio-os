@@ -309,6 +309,11 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
     if (mergedOptions.toolAccess !== undefined && mergedOptions.toolAccess !== 'read-only') {
       throw new Error(`Unsupported toolAccess mode: ${String(mergedOptions.toolAccess)}`);
     }
+    const nativeToolNames = Array.isArray(mergedOptions.tools)
+      ? mergedOptions.tools
+          .map(tool => tool?.function?.name)
+          .filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
+      : [];
     const hasNativeTools = Array.isArray(mergedOptions.tools) && mergedOptions.tools.length > 0;
     const normalizedLora = composeRequestLoraAdapters({
       resolved,
@@ -316,8 +321,16 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
       cognitiveMode: effectiveCognitiveMode,
       role: callOptions.role,
       hasNativeTools,
+      ...(nativeToolNames.length > 0 ? { toolNames: nativeToolNames } : {}),
       explicitCallLora: callOptions.options?.lora,
     });
+    const rawIdSlot = callOptions.options?.idSlot
+      ?? (callOptions.options as Record<string, unknown> | undefined)?.id_slot
+      ?? resolved.options?.idSlot
+      ?? (resolved.options as Record<string, unknown> | undefined)?.id_slot;
+    const normalizedIdSlot = typeof rawIdSlot === 'number' && Number.isInteger(rawIdSlot)
+      ? rawIdSlot
+      : undefined;
     const rawReasoningEffort = mergedOptions.reasoningEffort ?? resolved.metadata?.reasoningEffort;
     const reasoningEffort = typeof rawReasoningEffort === 'string' && rawReasoningEffort.trim()
       ? rawReasoningEffort
@@ -351,7 +364,7 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
       toolChoice: mergedOptions.toolChoice,
       parallelToolCalls: mergedOptions.parallelToolCalls,
       cachePrompt: mergedOptions.cachePrompt,
-      idSlot: mergedOptions.idSlot,
+      idSlot: normalizedIdSlot,
       endpointTier: typeof resolved.metadata?.endpointTier === 'string'
         ? resolved.metadata.endpointTier
         : undefined,

@@ -536,11 +536,44 @@ function isToolLoopAdapterEntry(
   return true;
 }
 
+export const CANONICAL_TOOL_LOOP_TOOL_NAMES = [
+  'sense_environment',
+  'move_body',
+  'control_posture_or_expression',
+  'speak_aloud',
+  'delegate_operator',
+  'complete_or_park_objective',
+] as const;
+
+const CANONICAL_TOOL_LOOP_TOOL_SET = new Set<string>(CANONICAL_TOOL_LOOP_TOOL_NAMES);
+
+/**
+ * Returns true iff the supplied native tool names match the exact 6-tool
+ * embodied `tool-loop` specialist contract (both V1 with `head_pan_tilt`
+ * and V2 without `head_pan_tilt` expose these exact 6 top-level tools).
+ */
+export function matchesToolLoopToolContract(toolNames: readonly string[]): boolean {
+  if (!Array.isArray(toolNames) || toolNames.length !== CANONICAL_TOOL_LOOP_TOOL_NAMES.length) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const raw of toolNames) {
+    const name = nonEmptyString(raw);
+    if (!name || !CANONICAL_TOOL_LOOP_TOOL_SET.has(name) || seen.has(name)) {
+      return false;
+    }
+    seen.add(name);
+  }
+  return seen.size === CANONICAL_TOOL_LOOP_TOOL_NAMES.length;
+}
+
 /**
  * Composes the request-local `lora` list for a model call:
  * 1. Explicit `callOptions.options.lora` is normalized and returned unchanged.
  * 2. For `llama-cpp`:
- *    - On `specialist === 'tool-loop'` without native tools (`!hasNativeTools`),
+ *    - On `specialist === 'tool-loop'` when native tools are absent (`!hasNativeTools`)
+ *      OR the supplied toolset does not match the 6-tool embodied contract
+ *      (`matchesToolLoopContract === false` or non-matching `toolNames`),
  *      sets `scale: 0` ONLY on the `tool-loop` specialist adapter entry —
  *      never zeroing out any co-loaded Persona LoRA.
  *    - When `role === 'persona' || role === 'autonomy'` and the profile has an
@@ -554,6 +587,8 @@ export function composeRequestLoraAdapters(params: {
   cognitiveMode?: string | null;
   role: ModelRole;
   hasNativeTools: boolean;
+  matchesToolLoopContract?: boolean;
+  toolNames?: readonly string[];
   explicitCallLora?: ProviderOptions['lora'];
 }): ProviderOptions['lora'] {
   if (params.explicitCallLora !== undefined) {
@@ -567,7 +602,15 @@ export function composeRequestLoraAdapters(params: {
 
   let entries = baseLora ? baseLora.map(entry => ({ ...entry })) : undefined;
 
-  if (params.resolved.metadata?.specialist === 'tool-loop' && !params.hasNativeTools && entries) {
+  const toolLoopContractCompatible = params.hasNativeTools && (
+    params.matchesToolLoopContract !== undefined
+      ? params.matchesToolLoopContract
+      : params.toolNames !== undefined
+        ? matchesToolLoopToolContract(params.toolNames)
+        : true
+  );
+
+  if (params.resolved.metadata?.specialist === 'tool-loop' && !toolLoopContractCompatible && entries) {
     entries = entries.map(entry => (
       isToolLoopAdapterEntry(entry, params.resolved)
         ? { ...entry, scale: 0 }

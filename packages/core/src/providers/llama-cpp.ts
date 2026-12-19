@@ -1,5 +1,5 @@
 /** Transport for an externally managed llama-server. Process ownership stays with its launcher. */
-import { request as requestHttp } from 'node:http'
+import { Agent as HttpAgent, request as requestHttp } from 'node:http'
 import { request as requestHttps } from 'node:https'
 import { assertResolvedRemoteHostSafe, validateRemoteServerUrl } from '../network-url-guard.js'
 import {
@@ -15,9 +15,30 @@ import {
 } from './types.js'
 
 const LLAMA_CPP_ALIAS_CACHE_TTL_MS = 5 * 60_000
-const LLAMA_CPP_ADAPTER_CACHE_TTL_MS = 10_000
+export const LLAMA_CPP_ADAPTER_CACHE_TTL_MS = 5 * 60_000
 const adapterCache = new Map<string, { adapters: Array<{ id: number; path: string; scale: number }>; cachedAt: number }>()
 const verifiedAliasCache = new Map<string, number>()
+const loopbackKeepAliveAgent = new HttpAgent({
+  keepAlive: true,
+  maxSockets: 16,
+  keepAliveMsecs: 30_000,
+})
+type LlamaCppCacheInvalidationListener = (scope: { endpoint?: string; model?: string }) => void
+const cacheInvalidationListeners = new Set<LlamaCppCacheInvalidationListener>()
+
+/** Subscribe to synchronous llama.cpp cache invalidation events (e.g. approval cache). */
+export function registerLlamaCppCacheInvalidationListener(
+  listener: LlamaCppCacheInvalidationListener,
+): () => void {
+  cacheInvalidationListeners.add(listener)
+  return () => { cacheInvalidationListeners.delete(listener) }
+}
+
+function notifyCacheInvalidation(scope: { endpoint?: string; model?: string }): void {
+  for (const listener of cacheInvalidationListeners) {
+    try { listener(scope) } catch { /* listeners must not break transport cleanup */ }
+  }
+}
 
 function normalizeEndpoint(endpoint: string): string {
   return endpoint.replace(/\/$/, '')
@@ -36,6 +57,8 @@ export function clearLlamaCppCaches(endpoint?: string): void {
   if (!endpoint) {
     adapterCache.clear()
     verifiedAliasCache.clear()
+    loopbackKeepAliveAgent.destroy()
+    notifyCacheInvalidation({})
     return
   }
   const prefix = `${normalizeEndpoint(endpoint)}\0`
@@ -45,6 +68,7 @@ export function clearLlamaCppCaches(endpoint?: string): void {
   for (const key of verifiedAliasCache.keys()) {
     if (key.startsWith(prefix)) verifiedAliasCache.delete(key)
   }
+  notifyCacheInvalidation({ endpoint })
 }
 
 function invalidateEndpointModelCaches(endpoint: string, model: string): void {
@@ -54,6 +78,7 @@ function invalidateEndpointModelCaches(endpoint: string, model: string): void {
   for (const key of verifiedAliasCache.keys()) {
     if (key.startsWith(prefix) && key.endsWith(suffix)) verifiedAliasCache.delete(key)
   }
+  notifyCacheInvalidation({ endpoint, model })
 }
 
 function normalizeLlamaCppToolCalls(raw: unknown): ProviderToolCall[] {
@@ -190,36 +215,108 @@ export function validateLlamaCppConfig(config: LlamaCppConfig): void {
   }
 }
 
+function isLiteralLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase()
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized === '[::1]'
+}
+
+function isLoopbackHttpUrl(url: URL): boolean {
+  if (url.protocol !== 'http:') return false
+  const host = url.hostname.trim().toLowerCase()
+  return host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === 'localhost'
+}
+
+function hasActiveHttpProxyEnv(): boolean {
+  return Boolean(process.env.HTTP_PROXY?.trim() || process.env.http_proxy?.trim())
+}
+
+async function resolveSafeLlamaCppEndpoint(endpoint: string): Promise<string> {
+  const validated = validateRemoteServerUrl(endpoint, { allowPath: false, label: 'llama.cpp endpoint' })
+  if (validated.ok) {
+    const parsed = new URL(validated.origin)
+    if (isLiteralLoopbackHostname(parsed.hostname)) {
+      return validated.normalizedUrl
+    }
+  }
+  return assertResolvedRemoteHostSafe(endpoint, undefined, { allowPath: false, label: 'llama.cpp endpoint' })
+}
+
+function isRetryableReusedSocketError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const code = (error as NodeJS.ErrnoException).code
+  if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNABORTED') return true
+  return /socket hang up/i.test(error.message)
+}
+
+async function executeHttpJsonRequest(
+  url: URL,
+  route: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string },
+  signal: AbortSignal | undefined,
+  agent: HttpAgent | false,
+): Promise<{ text: string; reusedSocket: boolean }> {
+  return new Promise<{ text: string; reusedSocket: boolean }>((resolve, reject) => {
+    let responseStarted = false
+    const request = (url.protocol === 'https:' ? requestHttps : requestHttp)(url, {
+      method: init.method,
+      headers: init.headers,
+      signal,
+      agent,
+    }, response => {
+      responseStarted = true
+      response.setEncoding('utf8')
+      void (async () => {
+        let body = ''
+        for await (const chunk of response) body += chunk
+        if ((response.statusCode ?? 0) < 200 || (response.statusCode ?? 0) >= 300) {
+          throw new Error(`llama.cpp ${route} returned HTTP ${response.statusCode}: ${body.slice(0, 512)}`)
+        }
+        resolve({ text: body, reusedSocket: Boolean(request.reusedSocket) })
+      })().catch(reject)
+    })
+    request.on('error', error => {
+      const wrapped = error as Error & { _reusedBeforeResponse?: boolean }
+      if (!responseStarted && request.reusedSocket) {
+        wrapped._reusedBeforeResponse = true
+      }
+      reject(wrapped)
+    })
+    request.end(init.body)
+  })
+}
+
 async function requestJson(endpoint: string, route: string, init: {
   signal?: AbortSignal | null; method?: string; headers?: Record<string, string>; body?: string
 }, timeoutMs?: number): Promise<any> {
   // Inference lifetime belongs to its caller. Health/discovery retain their own deadlines.
   // Native HTTP avoids fetch's independent response-header deadline during long prefill.
-  const safeBase = await assertResolvedRemoteHostSafe(endpoint, undefined, { allowPath: false, label: 'llama.cpp endpoint' })
+  const safeBase = await resolveSafeLlamaCppEndpoint(endpoint)
   const deadline = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs)
   const signal = deadline && init.signal ? AbortSignal.any([init.signal, deadline]) : deadline ?? init.signal ?? undefined
   try {
     signal?.throwIfAborted()
     const url = new URL(`${safeBase}${route}`)
-    const text = await new Promise<string>((resolve, reject) => {
-      const request = (url.protocol === 'https:' ? requestHttps : requestHttp)(url, {
-        // Native router responses finish a proxied connection. Use a dedicated
-        // socket so Node cannot reuse it before the peer's close event arrives.
-        method: init.method, headers: init.headers, signal, agent: false,
-      }, response => {
-        response.setEncoding('utf8')
-        void (async () => {
-          let body = ''
-          for await (const chunk of response) body += chunk
-          if ((response.statusCode ?? 0) < 200 || (response.statusCode ?? 0) >= 300) {
-            throw new Error(`llama.cpp ${route} returned HTTP ${response.statusCode}: ${body.slice(0, 512)}`)
-          }
-          resolve(body)
-        })().catch(reject)
-      })
-      request.on('error', reject)
-      request.end(init.body)
-    })
+    const method = (init.method ?? 'GET').toUpperCase()
+    // Keep dedicated sockets (agent: false) for POST inference/embeddings so Node
+    // never reuses a proxied router socket before the peer's close arrives.
+    // Reuse a bounded keep-alive pool for idempotent loopback GET metadata/discovery
+    // requests when no HTTP proxy is active, with 1x fresh-socket retry on stale reuse.
+    const useLoopbackKeepAlive = method === 'GET' && isLoopbackHttpUrl(url) && !hasActiveHttpProxyEnv()
+    let text: string
+    if (useLoopbackKeepAlive) {
+      try {
+        text = (await executeHttpJsonRequest(url, route, init, signal, loopbackKeepAliveAgent)).text
+      } catch (error) {
+        const reusedBeforeResponse = Boolean((error as { _reusedBeforeResponse?: boolean })?._reusedBeforeResponse)
+        if (!signal?.aborted && reusedBeforeResponse && isRetryableReusedSocketError(error)) {
+          text = (await executeHttpJsonRequest(url, route, init, signal, false)).text
+        } else {
+          throw error
+        }
+      }
+    } else {
+      text = (await executeHttpJsonRequest(url, route, init, signal, false)).text
+    }
     try { return JSON.parse(text) } catch { throw new Error(`llama.cpp ${route} returned invalid JSON`) }
   } catch (error) {
     init.signal?.throwIfAborted()
@@ -363,7 +460,7 @@ export async function callLlamaCpp(
         }
         adapterCache.set(key, { adapters: loadedAdapters, cachedAt: Date.now() })
       } catch (error) {
-        adapterCache.delete(key)
+        invalidateEndpointModelCaches(config.endpoint, config.model)
         throw error
       }
     }
@@ -371,7 +468,7 @@ export async function callLlamaCpp(
   const lora = options.lora?.map(adapter => {
     const id = adapter.path ? loadedAdapters.find(loaded => loaded.path === adapter.path)?.id : adapter.id
     if (id === undefined) {
-      adapterCache.delete(adapterCacheKey(config.endpoint, config.model))
+      invalidateEndpointModelCaches(config.endpoint, config.model)
       throw new Error(`llama.cpp adapter is not loaded: ${adapter.path}`)
     }
     return { id, scale: adapter.scale }

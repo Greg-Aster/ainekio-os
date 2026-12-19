@@ -255,6 +255,7 @@ test('llama.cpp review compares the exact loaded adapter against its unadapted b
     { endpoint, model: 'fixture-base', lora: [] }))
   assert.equal(baseAnswer.content, 'base: Base fixture')
   for (const route of ['/props?', '/lora-adapters?']) {
+    adapters.invalidateTrainingApprovalCache()
     heldRoute = route
     const reached = new Promise<void>(resolve => { onHeld = resolve })
     const controller = new AbortController()
@@ -509,4 +510,169 @@ test('persona role assignment syncs includePersonaSummary, co-loaded tool-loop p
     },
   )
   assert.equal(offlineApproved?.runLabel, run.runLabel)
+})
+
+test('approval cache cuts 10 consecutive checks to 1 directory scan and invalidates immediately on tampering, mtime change, reopen, or llama.cpp error', async t => {
+  adapters.invalidateTrainingApprovalCache()
+  const run = fixture('approval-cache-owner', 'llama-cpp')
+  const adapterPath = path.join(run.artifact, 'adapter.gguf')
+  let failCompletions = false
+  let propsCalls = 0
+  let adapterCalls = 0
+
+  const server = createServer((request, response) => {
+    void (async () => {
+      let text = ''
+      for await (const chunk of request) text += chunk
+      response.setHeader('Content-Type', 'application/json')
+      if (request.url?.startsWith('/props?model=')) {
+        propsCalls++
+        response.end(JSON.stringify({
+          model_path: '/fixture/base.gguf',
+          model_alias: 'qwen4-35b-a3b',
+          chat_template: 'fixture-template',
+          default_generation_settings: { n_ctx: 8192 },
+        }))
+      } else if (request.url?.startsWith('/lora-adapters?model=')) {
+        adapterCalls++
+        response.end(JSON.stringify([{ id: 5, path: adapterPath, scale: 0 }]))
+      } else if (request.url === '/v1/chat/completions') {
+        if (failCompletions) {
+          response.writeHead(500)
+          response.end('backend error')
+          return
+        }
+        const body = text ? JSON.parse(text) : {}
+        response.end(JSON.stringify({
+          model: 'qwen4-35b-a3b',
+          choices: [{ message: { content: 'ok: ' + body.messages.at(-1).content } }],
+        }))
+      } else {
+        response.writeHead(404)
+        response.end('{}')
+      }
+    })().catch(error => {
+      response.writeHead(500)
+      response.end(JSON.stringify({ error: error.message }))
+    })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()) }))
+  const endpoint = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`
+
+  const etc = getProfilePaths(run.username).etc
+  fs.mkdirSync(etc, { recursive: true })
+  fs.writeFileSync(path.join(etc, 'models.json'), JSON.stringify(migrateModelRegistry({
+    version: '1.0.0',
+    description: 'Approval cache fixture',
+    defaults: { persona: 'base' },
+    models: {
+      base: {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Base',
+        roles: ['persona'],
+        capabilities: ['text'],
+        adapters: [],
+        options: { endpoint },
+      },
+    },
+  } as any).registry))
+
+  const review = await adapters.testTrainingCandidate(run.username, run.runLabel, {
+    baselineProvider: 'llama-cpp',
+    baselineModel: 'qwen4-35b-a3b',
+    prompts: ['One', 'Two', 'Three'],
+  })
+  await adapters.decideTrainingCandidate(run.username, run.runLabel, {
+    reviewId: review.id,
+    decision: 'accepted',
+    notes: 'Approved for cache benchmark',
+    checks: [true, true, true],
+  })
+
+  // (a) 10 consecutive approved calls perform 1 candidate directory scan instead of 20
+  adapters.invalidateTrainingApprovalCache()
+  propsCalls = 0
+  adapterCalls = 0
+  const adaptersRootReal = fs.realpathSync(path.join(getProfilePaths(run.username).out, 'adapters'))
+  let rootScans = 0
+  const originalReaddirSync = fs.readdirSync.bind(fs)
+  t.mock.method(fs, 'readdirSync', ((targetPath: fs.PathLike, options?: any) => {
+    if (String(targetPath) === adaptersRootReal) rootScans++
+    return originalReaddirSync(targetPath, options)
+  }) as typeof fs.readdirSync)
+
+  const checkOptions = { endpoint, lora: [{ path: adapterPath, scale: 1 }] }
+  for (let i = 0; i < 10; i++) {
+    const approved = await adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'qwen4-35b-a3b', checkOptions)
+    assert.equal(approved?.runLabel, run.runLabel)
+  }
+  assert.equal(rootScans, 1, '10 consecutive approved calls must perform exactly 1 candidate directory scan')
+  assert.equal(propsCalls, 1, '10 consecutive approved calls within TTL must perform 1 /props serving check')
+  assert.equal(adapterCalls, 1, '10 consecutive approved calls within TTL must perform 1 /lora-adapters serving check')
+
+  // (b1) Changing file mtime on adapter.gguf invalidates the cache immediately
+  const beforeMtimeScans = rootScans
+  const future = new Date(Date.now() + 60_000)
+  fs.utimesSync(adapterPath, future, future)
+  await adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'qwen4-35b-a3b', checkOptions)
+  assert.equal(rootScans, beforeMtimeScans + 1, 'mtime change on adapter.gguf must invalidate approval cache')
+
+  // (b2) llama.cpp request error clears approval cache via registered invalidation hook
+  const { callLlamaCpp } = await import('./providers/llama-cpp.js')
+  const beforeErrorScans = rootScans
+  failCompletions = true
+  await assert.rejects(
+    callLlamaCpp(
+      { endpoint, model: 'qwen4-35b-a3b', contextWindow: 8192, maxTokens: -1, temperature: 0.7, topP: 0.9, enableThinking: false, capabilities: ['text'] },
+      [{ role: 'user', content: 'trigger error' }],
+      { lora: [{ path: adapterPath, scale: 1 }] },
+    ),
+    /HTTP 500/,
+  )
+  failCompletions = false
+  await adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'qwen4-35b-a3b', checkOptions)
+  assert.equal(rootScans, beforeErrorScans + 1, 'llama.cpp transport error must invalidate approval cache')
+
+  // (b3) Modifying review.json (even same byte-length "accepted" -> "rejected") invalidates and throws
+  const reviewPath = path.join(run.directory, 'review.json')
+  const acceptedJson = fs.readFileSync(reviewPath, 'utf8')
+  const rejectedJson = acceptedJson.replace('"decision": "accepted"', '"decision": "rejected"')
+  assert.equal(Buffer.byteLength(acceptedJson), Buffer.byteLength(rejectedJson))
+  fs.writeFileSync(reviewPath, rejectedJson)
+  await assert.rejects(
+    adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'qwen4-35b-a3b', checkOptions),
+    /Review and accept/,
+  )
+  // Restore accepted review and re-populate cache
+  fs.writeFileSync(reviewPath, acceptedJson)
+  await adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'qwen4-35b-a3b', checkOptions)
+
+  // (b4) Reopening review immediately invalidates cache and throws
+  await adapters.reopenTrainingCandidateReview(run.username, run.runLabel)
+  await assert.rejects(
+    adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'qwen4-35b-a3b', checkOptions),
+    /Review and accept/,
+  )
+
+  // Re-accept via fresh review, warm cache, then tamper adapter.gguf contents/size
+  const freshReview = await adapters.testTrainingCandidate(run.username, run.runLabel, {
+    baselineProvider: 'llama-cpp',
+    baselineModel: 'qwen4-35b-a3b',
+    prompts: ['One', 'Two', 'Three'],
+  })
+  await adapters.decideTrainingCandidate(run.username, run.runLabel, {
+    reviewId: freshReview.id,
+    decision: 'accepted',
+    notes: 'Re-accepted before tamper test',
+    checks: [true, true, true],
+  })
+  await adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'qwen4-35b-a3b', checkOptions)
+  fs.writeFileSync(adapterPath, 'tampered-gguf-bytes')
+  await assert.rejects(
+    adapters.assertTrainingModelApproved(run.username, 'llama-cpp', 'qwen4-35b-a3b', checkOptions),
+    /checksum mismatch/,
+  )
 })

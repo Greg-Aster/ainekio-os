@@ -8,6 +8,14 @@ import { acquireLock } from './locks.js';
 import { loadModelRegistry, resolveModel, resolveModelForCognitiveMode } from './model-resolver.js';
 import { storageClient } from './storage-client.js';
 import type { ProviderOptions } from './providers/types.js';
+import {
+  invalidateTrainingApprovalCache,
+  normalizeApprovalEndpoint,
+  readCachedTrainingApproval,
+  storeCachedTrainingApproval,
+} from './providers/training-approval-cache.js';
+
+export { invalidateTrainingApprovalCache };
 
 
 /** Shared receipt validation for local/remote training and candidate review. */
@@ -274,6 +282,7 @@ function writeCandidateReview(
   if (!writeResult.success) {
     throw new Error(writeResult.error || `Failed to save candidate review for ${runLabel}`);
   }
+  invalidateTrainingApprovalCache({ username });
 }
 
 function hashJSON(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
@@ -333,9 +342,9 @@ export function listTrainingCandidates(username: string): TrainingCandidateSumma
   return candidates.sort((a, b) => b.runLabel.localeCompare(a.runLabel));
 }
 
-async function candidateForReview(username: string, runLabel: string) {
+async function candidateForReview(username: string, runLabel: string, preloadedSummary?: TrainingCandidateSummary) {
   const root = candidateRoot(username, runLabel);
-  const summary = listTrainingCandidates(username).find(candidate => candidate.runLabel === runLabel);
+  const summary = preloadedSummary ?? listTrainingCandidates(username).find(candidate => candidate.runLabel === runLabel);
   if (!summary || summary.status !== 'candidate') throw new Error('This run has no passing candidate to review');
   if (!isTrainingTarget(summary.target)) throw new Error('This historical candidate uses a retired serving provider: ' + summary.target);
   const manifest = readContainedJSON(root, 'dataset-manifest.json', 'Candidate dataset manifest');
@@ -529,6 +538,7 @@ export async function decideTrainingCandidate(username: string, runLabel: string
         || review.servingIdentity !== (await inspectCandidateServing(username, candidate, signal)).identity) throw new Error('Artifact or serving identity changed after review');
     const decided = { ...review, decision: input.decision, notes: input.notes.trim(), reviewedAt: new Date().toISOString() };
     writeCandidateReview(username, runLabel, candidate.root, decided);
+    invalidateTrainingApprovalCache({ username });
     return decided;
   } finally { lock.release(); }
 }
@@ -536,6 +546,7 @@ export async function decideTrainingCandidate(username: string, runLabel: string
 /** Reopening suspends approval until a fresh serving comparison is accepted. */
 export async function reopenTrainingCandidateReview(username: string, runLabel: string): Promise<TrainingCandidateReview> {
   candidateRoot(username, runLabel, { requireWritable: true });
+  invalidateTrainingApprovalCache({ username });
   const lock = acquireLock(trainingReviewLockName(username, runLabel), { exitOnSignal: false });
   try {
     const candidate = await candidateForReview(username, runLabel);
@@ -543,6 +554,7 @@ export async function reopenTrainingCandidateReview(username: string, runLabel: 
     const review: TrainingCandidateReview = { ...candidate.summary.review, decision: 'rejected',
       notes: 'Serving review reopened by the owner; approval is suspended until a fresh comparison is accepted.', reopenedAt: new Date().toISOString(), reviewedAt: new Date().toISOString() };
     writeCandidateReview(username, runLabel, candidate.root, review);
+    invalidateTrainingApprovalCache({ username });
     return review;
   } finally { lock.release(); }
 }
@@ -594,10 +606,12 @@ export async function assertTrainingModelApproved(username: string | undefined, 
     }
   }
 
-  const candidates = username ? listTrainingCandidates(username) : [];
-  if (username && provider === 'llama-cpp' && loraEntries.length > 0) {
-    const { realProfileRoot } = resolveAdaptersRoot(username);
-    if (realProfileRoot) {
+  options.signal?.throwIfAborted();
+
+  let realProfileRoot: string | null = null;
+  if (username) {
+    realProfileRoot = resolveAdaptersRoot(username).realProfileRoot;
+    if (provider === 'llama-cpp' && loraEntries.length > 0 && realProfileRoot) {
       for (const canonicalPath of canonicalAdapterPaths) {
         if (referencesAdaptersDirectory(canonicalPath) && !isStrictPathWithin(canonicalPath, realProfileRoot)) {
           throw new Error('Training model approval error: LoRA path escapes profile directory');
@@ -605,6 +619,22 @@ export async function assertTrainingModelApproved(username: string | undefined, 
       }
     }
   }
+
+  const { loadBackendConfig } = await import('./llm-backend.js');
+  const backend = loadBackendConfig();
+  const effectiveEndpoint = options.endpoint ?? (provider === 'llama-cpp' ? backend.llamaCpp.endpoint : backend.ollama.endpoint);
+  const normalizedModelKey = provider === 'ollama' ? normalizedOllamaModel : trimmedModel;
+  const canonicalLoraKey = JSON.stringify(canonicalAdapterPaths.map((adapterPath, index) => [adapterPath, loraEntries[index]!.scale]));
+  const approvalCacheKey = username
+    ? JSON.stringify([username, provider, normalizedModelKey, normalizeApprovalEndpoint(effectiveEndpoint), canonicalLoraKey, phase])
+    : null;
+
+  if (approvalCacheKey) {
+    const cachedCandidate = readCachedTrainingApproval(approvalCacheKey);
+    if (cachedCandidate) return cachedCandidate;
+  }
+
+  const candidates = username ? listTrainingCandidates(username) : [];
   const candidate = candidates.find(item => item.target === provider && (
     item.target === 'llama-cpp' && item.method !== 'fine-tune'
       ? canonicalAdapterPaths.includes(canonicalizePath(path.join(item.candidateDirectory, 'adapter.gguf')))
@@ -623,9 +653,7 @@ export async function assertTrainingModelApproved(username: string | undefined, 
     throw new Error('This personalization artifact has no review owned by your profile');
   }
   if (candidate.review?.decision !== 'accepted') throw new Error('Review and accept this candidate in Training History before assigning a model role');
-  const verified = await candidateForReview(username, candidate.runLabel);
-  const { loadBackendConfig } = await import('./llm-backend.js');
-  const backend = loadBackendConfig();
+  const verified = await candidateForReview(username, candidate.runLabel, candidate);
   const candidateAdapterPath = candidate.target === 'llama-cpp' && candidate.method !== 'fine-tune'
     ? canonicalizePath(path.join(candidate.candidateDirectory, 'adapter.gguf'))
     : null;
@@ -639,8 +667,8 @@ export async function assertTrainingModelApproved(username: string | undefined, 
         )
     : [];
   const requested = {
-    endpoint: options.endpoint ?? (provider === 'llama-cpp' ? backend.llamaCpp.endpoint : backend.ollama.endpoint),
-    model: provider === 'ollama' ? normalizeOllamaModelRef(trimmedModel) : trimmedModel,
+    endpoint: effectiveEndpoint,
+    model: normalizedModelKey,
     lora: requestedLora,
   };
   const recorded = candidate.review.servingConfiguration;
@@ -662,13 +690,32 @@ export async function assertTrainingModelApproved(username: string | undefined, 
   if (candidate.review.artifactReceiptHash !== await trainingArtifactHash(receiptPath)) {
     throw new Error('Accepted training artifact changed');
   }
-  if (phase === 'assignment') return candidate;
-  const reviewAutoApprovedBy = (candidate.review as TrainingCandidateReview & { autoApprovedBy?: unknown }).autoApprovedBy;
-  if (reviewAutoApprovedBy === 'sleep-workflow' && candidate.review.servingIdentity === 'sleep-offline-verified') {
-    return candidate;
+
+  let liveServingVerified = false;
+  if (phase !== 'assignment') {
+    const reviewAutoApprovedBy = (candidate.review as TrainingCandidateReview & { autoApprovedBy?: unknown }).autoApprovedBy;
+    if (!(reviewAutoApprovedBy === 'sleep-workflow' && candidate.review.servingIdentity === 'sleep-offline-verified')) {
+      const serving = await inspectCandidateServing(username, verified, options.signal, recorded);
+      if (candidate.review.servingIdentity !== serving.identity) throw new Error('Accepted training artifact or serving configuration changed');
+      liveServingVerified = true;
+    }
   }
-  const serving = await inspectCandidateServing(username, verified, options.signal, recorded);
-  if (candidate.review.servingIdentity !== serving.identity) throw new Error('Accepted training artifact or serving configuration changed');
+
+  if (approvalCacheKey) {
+    await storeCachedTrainingApproval({
+      cacheKey: approvalCacheKey,
+      username,
+      provider,
+      endpoint: effectiveEndpoint,
+      model: normalizedModelKey,
+      candidate,
+      runDir: verified.root,
+      candidateDir: verified.summary.candidateDirectory,
+      artifactNames: Object.keys(verified.result.artifacts),
+      liveServingVerified,
+    });
+  }
+
   return candidate;
 }
 

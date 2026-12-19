@@ -14,6 +14,8 @@ const { setAuditEnabled } = await import('./audit.js');
 setAuditEnabled(false);
 
 const {
+  CANONICAL_TOOL_LOOP_TOOL_NAMES,
+  matchesToolLoopToolContract,
   resolvePersonaLoraLifecycleStage,
   isPersonaLoraModelDefinition,
   resolveActivePersonaLoraDescriptor,
@@ -331,6 +333,165 @@ test('composeRequestLoraAdapters co-loads Persona LoRA with tool-loop and never 
       cognitiveMode: 'environment',
       role: 'persona',
       hasNativeTools: false,
+    }),
+    [
+      { path: personaAdapterPath, scale: 1 },
+      { path: toolLoopAdapterPath, scale: 0 },
+    ],
+  );
+});
+
+test('composeRequestLoraAdapters gates tool-loop specialist by toolset contract while preserving Persona LoRA', () => {
+  const username = 'tool-contract-owner';
+  const personaAdapterPath = path.join(
+    getProfilePaths(username).out,
+    'adapters',
+    '2026-12-10',
+    '2026-12-10T03-00-00-000Z',
+    'adapter',
+    'adapter.gguf',
+  );
+  const toolLoopAdapterPath = path.join(root, 'out', 'environment-action-selector', 'tool-loop-v2', 'adapter.F16.gguf');
+
+  writeProfileModels(username, {
+    version: '1.0.0',
+    description: 'Toolset contract gate fixture',
+    globalSettings: { includePersonaSummary: false },
+    defaults: { persona: 'llama-cpp-lora.persona-v1' },
+    models: {
+      'llama-cpp-lora.persona-v1': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        baseModel: 'unsloth/Qwen4-35B-A3B',
+        adapters: [personaAdapterPath],
+        roles: ['persona', 'autonomy'],
+        capabilities: ['text', 'image'],
+        description: 'Persona LoRA v1',
+        options: { endpoint: 'http://127.0.0.1:8080', lora: [{ path: personaAdapterPath, scale: 1 }] },
+        metadata: { trainingRunLabel: '2026-12-10T03-00-00-000Z' },
+      },
+      'llama-cpp-lora.tool-loop': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        adapters: [toolLoopAdapterPath],
+        roles: ['persona', 'autonomy'],
+        capabilities: ['text', 'image'],
+        description: 'Tool loop specialist',
+        options: { endpoint: 'http://127.0.0.1:8080', lora: [{ path: toolLoopAdapterPath, scale: 1 }] },
+        metadata: { specialist: 'tool-loop', artifactPath: toolLoopAdapterPath },
+      },
+    },
+    cognitiveModeMappings: {
+      dual: { persona: 'llama-cpp-lora.persona-v1' },
+      environment: { persona: 'llama-cpp-lora.tool-loop', autonomy: 'llama-cpp-lora.tool-loop' },
+    },
+  });
+
+  const resolvedToolLoop: ResolvedModel = {
+    id: 'llama-cpp-lora.tool-loop',
+    provider: 'llama-cpp',
+    model: 'qwen4-35b-a3b',
+    adapters: [toolLoopAdapterPath],
+    roles: ['persona', 'autonomy'],
+    capabilities: ['text', 'image'],
+    options: { endpoint: 'http://127.0.0.1:8080', lora: [{ path: toolLoopAdapterPath, scale: 1 }] },
+    metadata: { specialist: 'tool-loop', artifactPath: toolLoopAdapterPath },
+  };
+
+  // Helper check: exact 6 canonical embodied tools match regardless of order; subsets/extras do not.
+  assert.equal(matchesToolLoopToolContract(CANONICAL_TOOL_LOOP_TOOL_NAMES), true);
+  assert.equal(matchesToolLoopToolContract([...CANONICAL_TOOL_LOOP_TOOL_NAMES].reverse()), true);
+  assert.equal(matchesToolLoopToolContract(['delegate_operator', 'complete_or_park_objective']), false);
+  assert.equal(matchesToolLoopToolContract([...CANONICAL_TOOL_LOOP_TOOL_NAMES, 'extra_tool']), false);
+  assert.equal(matchesToolLoopToolContract([]), false);
+
+  // (a) 0 tools => tool-loop scale 0, Persona LoRA preserved at scale 1
+  assert.deepEqual(
+    composeRequestLoraAdapters({
+      resolved: resolvedToolLoop,
+      username,
+      cognitiveMode: 'environment',
+      role: 'persona',
+      hasNativeTools: false,
+    }),
+    [
+      { path: personaAdapterPath, scale: 1 },
+      { path: toolLoopAdapterPath, scale: 0 },
+    ],
+  );
+
+  // (b1) 6 embodied tools with matchesToolLoopContract: true => both active
+  assert.deepEqual(
+    composeRequestLoraAdapters({
+      resolved: resolvedToolLoop,
+      username,
+      cognitiveMode: 'environment',
+      role: 'persona',
+      hasNativeTools: true,
+      matchesToolLoopContract: true,
+    }),
+    [
+      { path: personaAdapterPath, scale: 1 },
+      { path: toolLoopAdapterPath, scale: 1 },
+    ],
+  );
+
+  // (b2) 6 embodied tools with matchesToolLoopContract omitted (backwards compatibility) => both active
+  assert.deepEqual(
+    composeRequestLoraAdapters({
+      resolved: resolvedToolLoop,
+      username,
+      cognitiveMode: 'environment',
+      role: 'persona',
+      hasNativeTools: true,
+    }),
+    [
+      { path: personaAdapterPath, scale: 1 },
+      { path: toolLoopAdapterPath, scale: 1 },
+    ],
+  );
+
+  // (b3) 6 embodied tools passed via toolNames => both active
+  assert.deepEqual(
+    composeRequestLoraAdapters({
+      resolved: resolvedToolLoop,
+      username,
+      cognitiveMode: 'environment',
+      role: 'persona',
+      hasNativeTools: true,
+      toolNames: CANONICAL_TOOL_LOOP_TOOL_NAMES,
+    }),
+    [
+      { path: personaAdapterPath, scale: 1 },
+      { path: toolLoopAdapterPath, scale: 1 },
+    ],
+  );
+
+  // (c1) 2-tool desktop subset with matchesToolLoopContract: false => tool-loop scale 0, Persona LoRA active
+  assert.deepEqual(
+    composeRequestLoraAdapters({
+      resolved: resolvedToolLoop,
+      username,
+      cognitiveMode: 'environment',
+      role: 'persona',
+      hasNativeTools: true,
+      matchesToolLoopContract: false,
+    }),
+    [
+      { path: personaAdapterPath, scale: 1 },
+      { path: toolLoopAdapterPath, scale: 0 },
+    ],
+  );
+
+  // (c2) 2-tool desktop subset passed via toolNames => tool-loop scale 0, Persona LoRA active
+  assert.deepEqual(
+    composeRequestLoraAdapters({
+      resolved: resolvedToolLoop,
+      username,
+      cognitiveMode: 'environment',
+      role: 'persona',
+      hasNativeTools: true,
+      toolNames: ['delegate_operator', 'complete_or_park_objective'],
     }),
     [
       { path: personaAdapterPath, scale: 1 },
