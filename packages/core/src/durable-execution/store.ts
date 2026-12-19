@@ -2,8 +2,7 @@ import type { Priority } from '../queue/types.js'
 import type { SvelteFlowGraph } from '../cognitive-graph-schema.js'
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
-import { validateVisualObservation, type ObservationHistoryQuery, type VisualObservationRecord } from '../visual-observation.js'
-import { immutableEnvironmentVisualFrame } from '../infrastructure/environment-timing.js'
+import { type ObservationHistoryQuery, type VisualObservationRecord } from '../visual-observation.js'
 import type { EnvironmentVisualFrame } from '../types/environment.js'
 import {
   ExecutionCancelledError, ExecutionConflictError, ExecutionBusyError,
@@ -39,6 +38,23 @@ import {
   readStoreObservationHistory,
   type StoreProjectionContext,
 } from './store-projections.js'
+import {
+  cancel,
+  commitTransition,
+  finishedEffectDelivery,
+  findDispatchForEvent,
+  flushDeferredResume,
+  isDisplayDispatch,
+  isSpeechDispatch,
+  isUnawaitedDisplayDispatch,
+  requestRecovery,
+  scheduleResume,
+  settle,
+  settleEffectDelivery,
+  settleFinishedDispatches,
+  settleObsoleteRecoveryDispatches,
+  type StoreSettlementContext,
+} from './store-resume-settlement.js'
 export { canonicalJSON, contentHash } from './store-codec.js'
 
 type ClaimedActionReceipt = Pick<import('../queue/types.js').QueuedTask,
@@ -118,6 +134,29 @@ export class ExecutionStore {
       executionRecord: row => this.executionRecord(row),
       get: executionId => this.get(executionId),
       dispatch: effectId => this.dispatch(effectId),
+    }
+  }
+
+  private settlementContext(): StoreSettlementContext {
+    return {
+      db: this.db,
+      stmt: sql => this.stmt(sql),
+      decodeDocument: (value, fieldPath) => this.decodeDocument(value, fieldPath),
+      encodeDocument: (executionId, value) => this.encodeDocument(executionId, value),
+      get: executionId => this.get(executionId),
+      assertLease: lease => this.assertLease(lease),
+      hasLiveWriter: executionId => this.hasLiveWriter(executionId),
+      hasPendingInput: executionId => this.hasPendingInput(executionId),
+      frame: (executionId, frameId) => this.frame(executionId, frameId),
+      event: (executionId, eventId) => this.event(executionId, eventId),
+      findEvent: (executionId, eventId) => this.findEvent(executionId, eventId),
+      events: (executionId, afterSequence) => this.events(executionId, afterSequence),
+      readEvent: row => this.readEvent(row),
+      insertEvent: (executionId, event) => this.insertEvent(executionId, event),
+      dispatch: effectId => this.dispatch(effectId),
+      dispatches: executionId => this.dispatches(executionId),
+      insertDispatch: (executionId, checkpointId, intent) => this.insertDispatch(executionId, checkpointId, intent),
+      noteWaitStateChange: () => this.noteWaitStateChange(),
     }
   }
 
@@ -286,35 +325,8 @@ export class ExecutionStore {
     return readStoreObservationHistory(this.projectionContext(), executionId, query)
   }
 
-  /** Run status is a projection of the committed root checkpoint, not an objective decision. */
   settle(lease: ExecutionLease, status: 'completed' | 'waiting' | 'failed', waitingReason?: string): void {
-    this.db.transaction(() => {
-      this.assertLease(lease)
-      const record = this.get(lease.executionId)
-      if (record.cancelledAt !== null) return
-      if (['completed', 'failed'].includes(record.status)) {
-        if (record.status !== status) throw new ExecutionConflictError('A terminal execution cannot be revived')
-        return
-      }
-      const pendingForCompleted = this.hasPendingEffectDelivery(lease.executionId, false)
-      const pendingForIdle = this.hasPendingEffectDelivery(lease.executionId, true)
-      const pendingInput = this.hasPendingInput(lease.executionId)
-      const hasDeferredResume = this.hasDeferredResume(lease.executionId)
-      const nextStatus = status === 'completed' && (pendingForCompleted || pendingInput) ? 'waiting'
-        : status === 'waiting' && waitingReason === 'user_or_autonomy' && !pendingForIdle && !pendingInput && !hasDeferredResume ? 'idle' : status
-      this.stmt('UPDATE executions SET status = ?, updated_at = ? WHERE execution_id = ?')
-        .run(nextStatus, Date.now(), lease.executionId)
-      if (['waiting', 'idle'].includes(nextStatus)) {
-        this.stmt('INSERT INTO execution_waits VALUES (?, ?) ON CONFLICT(execution_id) DO UPDATE SET reason=excluded.reason')
-          .run(lease.executionId, waitingReason ?? (pendingInput ? 'pending_input' : 'effect_delivery'))
-        this.flushDeferredResume(lease.executionId)
-      } else {
-        this.stmt('DELETE FROM execution_waits WHERE execution_id=?').run(lease.executionId)
-        this.clearDeferredResume(lease.executionId)
-      }
-      this.noteWaitStateChange()
-      this.settleFinishedDispatches(lease.executionId)
-    }).immediate()
+    return settle(this.settlementContext(), lease, status, waitingReason)
   }
 
   create(username: string, definition: ExecutionDefinition, executionId = randomUUID(), priority?: Priority): ExecutionRecord {
@@ -527,7 +539,7 @@ export class ExecutionStore {
       this.stmt(`UPDATE ${writer.table} SET owner=NULL, lease_until=NULL
         WHERE ${writer.where} AND owner=? AND owner_generation=?`)
         .run(...writer.keys, lease.owner, lease.generation)
-      if (!lease.invocationId) this.flushDeferredResume(lease.executionId)
+      if (!lease.invocationId) flushDeferredResume(this.settlementContext(), lease.executionId)
       this.settleEffectDelivery(lease.executionId)
     }).immediate()
   }
@@ -600,88 +612,8 @@ export class ExecutionStore {
     ) ORDER BY sequence`).all(executionId, executionId, executionId, actionId ?? null) as any[]).map(row => this.readEvent(row))
   }
 
-  /** Called only inside the saver's checkpoint transaction. */
   commitTransition(executionId: string, checkpointId: string, transition: CheckpointTransition): void {
-    if (!this.db.inTransaction) throw new Error('Checkpoint transition requires the checkpoint transaction')
-    const identity = contentHash(transition)
-    const previous = this.stmt('SELECT identity FROM execution_transitions WHERE execution_id = ? AND transition_id = ?')
-      .get(executionId, transition.transitionId) as any
-    if (previous) {
-      if (previous.identity !== identity) throw new ExecutionConflictError('Transition ID reused with different content')
-      return
-    }
-    const state = this.get(executionId)
-    if (['completed', 'failed', 'cancelled'].includes(state.status)
-      && ((transition.status && transition.status !== state.status) || transition.dispatches?.length)) {
-      throw new ExecutionConflictError('A terminal execution cannot be revived')
-    }
-    const sequence = (transition.processedEventIds ?? []).reduce((last, eventId) =>
-      Math.max(last, this.event(executionId, eventId).sequence), state.lastProcessedSequence)
-    // Only a contiguous prefix can be acknowledged. Never skip an unconsumed event.
-    const processed = new Set(transition.processedEventIds ?? [])
-    if (this.events(executionId, state.lastProcessedSequence)
-      .some(event => event.sequence <= sequence && !processed.has(event.eventId))) {
-      throw new ExecutionConflictError('Transition skipped an unprocessed execution event')
-    }
-    for (const event of transition.events ?? []) this.insertEvent(executionId, event)
-    if (transition.task) {
-      if (transition.task.executionId !== executionId || !transition.task.objectiveId) throw new ExecutionConflictError('Task belongs to another execution')
-      this.db.prepare(`INSERT INTO execution_task VALUES (?, ?, ?)
-        ON CONFLICT(execution_id) DO UPDATE SET checkpoint_id = excluded.checkpoint_id, task = excluded.task`)
-        .run(executionId, checkpointId, this.encodeDocument(executionId, transition.task))
-    }
-    for (const supplied of transition.frames ?? []) {
-      const frame = immutableEnvironmentVisualFrame(supplied)
-      if (!frame.id) throw new ExecutionConflictError('Evidence frame has no identity')
-      const previous = this.frame(executionId, frame.id)
-      // Older checkpoints retained delivery diagnostics. Compare the same
-      // immutable evidence contract without rewriting their committed bytes.
-      if (previous && contentHash(immutableEnvironmentVisualFrame(previous)) !== contentHash(frame)) throw new ExecutionConflictError('Frame identity reused with different evidence')
-      if (!previous) this.db.prepare('INSERT INTO execution_frames VALUES (?, ?, ?, ?)')
-        .run(executionId, frame.id, contentHash(frame), this.encodeDocument(executionId, frame))
-    }
-    if (state.cancelledAt === null) {
-      const observations = [
-        ...(transition.observations ?? []).map(observation => ({ observation, retained: false })),
-        ...(transition.retainedObservations ?? []).map(observation => ({ observation, retained: true })),
-      ]
-      for (const { observation, retained } of observations) {
-        const previous = this.db.prepare('SELECT username, identity FROM execution_observations WHERE observation_id=?')
-          .get(observation.observationId) as { username: string; identity: string } | undefined
-        if (previous && (previous.username !== state.username || previous.identity !== contentHash(observation))) {
-          throw new ExecutionConflictError('Observation identity reused with different evidence or profile')
-        }
-        if (!previous && ((!retained && observation.executionId !== executionId) || !observation.occurrenceId
-          || observation.observationId !== `${observation.occurrenceId}:visual-observation`
-          || !observation.environmentId || !observation.adapter || !observation.sessionId
-          || !Number.isFinite(Date.parse(observation.interpretedAt)))) {
-          throw new ExecutionConflictError('Observation has an invalid producing execution or source identity')
-        }
-        const frames = observation.frameIds.map(id => this.frame(executionId, id))
-        if (frames.some(frame => !frame)) throw new ExecutionConflictError('Observation has no retained source image')
-        const validated = validateVisualObservation({ summary: observation.summary, frameIds: observation.frameIds,
-          uncertainties: observation.uncertainties, ...(observation.changes !== undefined ? { changes: observation.changes } : {}) }, frames as NonNullable<typeof frames[number]>[])
-        if (validated.error || contentHash(observation.frames) !== contentHash(frames.map(frame => ({
-          id: frame!.id, timestamp: frame!.timestamp,
-          ...(typeof frame!.metadata?.actionId === 'string' ? { actionId: frame!.metadata.actionId } : {}),
-        })))) throw new ExecutionConflictError(validated.error ?? 'Observation frame references do not match retained evidence')
-        const encoded = this.encodeDocument(executionId, observation)
-        if (!previous) this.db.prepare('INSERT INTO execution_observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(observation.observationId, state.username, observation.environmentId, observation.adapter,
-            observation.robotId ?? '', observation.sessionId, observation.interpretedAt, contentHash(observation), encoded)
-        this.db.prepare('INSERT INTO execution_observation_refs VALUES (?, ?) ON CONFLICT DO NOTHING')
-          .run(executionId, observation.observationId)
-      }
-      for (const dispatch of transition.dispatches ?? []) this.insertDispatch(executionId, checkpointId, dispatch)
-    } else if (transition.dispatches?.length) throw new ExecutionCancelledError(executionId)
-    this.stmt(`UPDATE executions SET processed_sequence = ?, status = ?, updated_at = ?,
-      deferred_resume_sequence = CASE WHEN deferred_resume_sequence <= ? THEN 0 ELSE deferred_resume_sequence END,
-      deferred_resume_event_id = CASE WHEN deferred_resume_sequence <= ? THEN NULL ELSE deferred_resume_event_id END
-      WHERE execution_id = ?`)
-      .run(sequence, state.cancelledAt !== null ? 'cancelled' : transition.status ?? state.status, Date.now(), sequence, sequence, executionId)
-    this.noteWaitStateChange()
-    this.settleFinishedDispatches(executionId)
-    this.stmt('INSERT INTO execution_transitions VALUES (?, ?, ?)').run(executionId, transition.transitionId, identity)
+    return commitTransition(this.settlementContext(), executionId, checkpointId, transition)
   }
 
   private insertDispatch(executionId: string, checkpointId: string, intent: DispatchIntent): void {
@@ -746,7 +678,7 @@ export class ExecutionStore {
         || effect.kind !== 'coordinator_work' || !['pending', 'admitted', 'cancelled'].includes(effect.status)) {
         throw new ExecutionConflictError('Execution intent is not eligible for non-dispatch confirmation')
       }
-      const reason = this.isDisplayDispatch(effect)
+      const reason = isDisplayDispatch(effect)
         ? 'Display delivery cancelled before work started'
         : speech
           ? 'Speech delivery cancelled before work started'
@@ -810,7 +742,7 @@ export class ExecutionStore {
         // A queued wake may outlive the event or execution it referred to.
         // Refresh legacy admission receipts at the accepting owner as well as
         // at checkpoint commit; this never admits a new physical action.
-        this.settleFinishedDispatches(previous.executionId)
+        settleFinishedDispatches(this.settlementContext(), previous.executionId)
         const current = this.dispatch(effectId)
         if (current.status === 'completed') return current
         if (execution.owner && (execution.leaseUntil ?? 0) > Date.now()) throw new ExecutionBusyError(execution.leaseUntil!)
@@ -885,7 +817,7 @@ export class ExecutionStore {
           throw new ExecutionConflictError('Physical reconciliation does not match the current delivery conclusion')
         }
       }
-      const firstDisplayReceipt = receipt && this.isDisplayDispatch(dispatch) && dispatch.status === 'completed'
+      const firstDisplayReceipt = receipt && isDisplayDispatch(dispatch) && dispatch.status === 'completed'
         && !uncertain && event.kind === 'physical_result'
         && !this.events(executionId).some(previous => previous.actionId === actionId && previous.kind === 'physical_result')
       if (!['accepted', 'outcome_unknown'].includes(dispatch.status)
@@ -897,7 +829,7 @@ export class ExecutionStore {
       const result = this.insertEvent(executionId, event)
       this.db.prepare('UPDATE execution_outbox SET status = ? WHERE effect_id = ?')
         .run(
-          uncertain && !evidence?.executionEnded && !this.isDisplayDispatch(dispatch) && !this.isSpeechDispatch(dispatch)
+          uncertain && !evidence?.executionEnded && !isDisplayDispatch(dispatch) && !isSpeechDispatch(dispatch)
             ? 'outcome_unknown'
             : 'completed',
           row.effect_id,
@@ -915,9 +847,9 @@ export class ExecutionStore {
       const row = this.stmt('SELECT effect_id FROM execution_outbox WHERE execution_id = ? AND action_id = ?')
         .get(executionId, actionId) as { effect_id: string } | undefined
       const dispatch = row ? this.dispatch(row.effect_id) : null
-      if (result.kind !== 'delivery_result' && !this.finishedEffectDelivery(executionId)
-        && !(dispatch && this.isUnawaitedDisplayDispatch(dispatch))) {
-        this.scheduleResume(result)
+      if (result.kind !== 'delivery_result' && !finishedEffectDelivery(this.settlementContext(), executionId)
+        && !(dispatch && isUnawaitedDisplayDispatch(dispatch))) {
+        scheduleResume(this.settlementContext(), result)
       }
       this.settleEffectDelivery(executionId)
       return result
@@ -932,12 +864,12 @@ export class ExecutionStore {
       }
       const result = this.insertEvent(executionId, event)
       if (event.kind === 'action_accepted' || event.kind === 'observation_received') {
-        const dispatch = this.findDispatchForEvent(executionId, result)
-        if (!this.finishedEffectDelivery(executionId) && !(dispatch && this.isUnawaitedDisplayDispatch(dispatch))) {
-          this.scheduleResume(result)
+        const dispatch = findDispatchForEvent(this.settlementContext(), executionId, result)
+        if (!finishedEffectDelivery(this.settlementContext(), executionId) && !(dispatch && isUnawaitedDisplayDispatch(dispatch))) {
+          scheduleResume(this.settlementContext(), result)
         }
       } else {
-        this.scheduleResume(result)
+        scheduleResume(this.settlementContext(), result)
       }
       return result
     }).immediate()
@@ -1002,240 +934,17 @@ export class ExecutionStore {
     }).immediate()
   }
 
-  private isDisplayDispatch(effect: DispatchRecord): boolean {
-    const payload = effect.payload as { type?: string; input?: { type?: string } }
-    return effect.kind === 'coordinator_work' && payload.type === 'environment_command'
-      && payload.input?.type === 'faceExpression'
-  }
-
-  private isSpeechDispatch(effect: DispatchRecord): boolean {
-    const payload = effect.payload as { type?: string; input?: { type?: string } }
-    return effect.kind === 'coordinator_work' && payload.type === 'environment_command'
-      && payload.input?.type === 'speak'
-  }
-
-  private isUnawaitedDisplayDispatch(effect: DispatchRecord): boolean {
-    if (!this.isDisplayDispatch(effect)) return false
-    const input = (effect.payload as { input?: { displayBackground?: unknown; displayRelease?: unknown } }).input
-    return input?.displayBackground === true || input?.displayRelease === true
-  }
-
-  private hasPendingEffectDelivery(executionId: string, allowAdmittedUnawaitedDisplay = false): boolean {
-    return this.dispatches(executionId).some(effect => effect.kind !== 'graph_resume'
-      && ['pending', 'admitted', 'accepted', 'outcome_unknown'].includes(effect.status)
-      && !(effect.kind === 'coordinator_work' && effect.status !== 'pending'
-        && ((effect.payload as { executionScope?: string }).executionScope === 'independent'
-          || (allowAdmittedUnawaitedDisplay && this.isUnawaitedDisplayDispatch(effect)))))
-  }
-
-  private hasActiveGraphResume(executionId: string): boolean {
-    return this.dispatches(executionId).some(effect => effect.kind === 'graph_resume'
-      && ['pending', 'admitted', 'accepted'].includes(effect.status))
-  }
-
-  private findDispatchForEvent(executionId: string, event: { workItemId?: string | null; actionId?: string | null }): DispatchRecord | null {
-    const row = event.workItemId
-      ? this.stmt('SELECT effect_id FROM execution_outbox WHERE execution_id = ? AND work_item_id = ?').get(executionId, event.workItemId) as { effect_id: string } | undefined
-      : event.actionId
-        ? this.stmt('SELECT effect_id FROM execution_outbox WHERE execution_id = ? AND action_id = ?').get(executionId, event.actionId) as { effect_id: string } | undefined
-        : undefined
-    return row ? this.dispatch(row.effect_id) : null
-  }
-
-  private finishedEffectDelivery(executionId: string): boolean {
-    const record = this.get(executionId)
-    if (record.status !== 'waiting' || record.waitingReason !== 'effect_delivery') return false
-    const head = this.db.prepare(`SELECT c.checkpoint FROM execution_heads h JOIN checkpoints c
-      ON c.thread_id=h.execution_id AND c.checkpoint_ns=h.namespace AND c.checkpoint_id=h.checkpoint_id
-      WHERE h.execution_id=? AND h.namespace=''`).get(executionId) as { checkpoint: Uint8Array } | undefined
-    if (!head) return false
-    const queue = this.decodeDocument(Buffer.from(head.checkpoint).toString('utf8'), ['json', 'channel_values', 'queue'])
-    return Array.isArray(queue) && queue.length === 0
-  }
-
   /** Finish delivery of an already-exhausted or input-parked graph without re-running its executable. */
   settleEffectDelivery(executionId: string): boolean {
-    return this.db.transaction(() => {
-      const record = this.get(executionId)
-      if (record.status !== 'waiting' || (record.waitingReason !== 'effect_delivery' && record.waitingReason !== 'user_or_autonomy')) {
-        return false
-      }
-      if (this.hasPendingInput(executionId) || (record.owner && (record.leaseUntil ?? 0) > Date.now())) return false
-      if (this.finishedEffectDelivery(executionId)) {
-        if (this.hasPendingEffectDelivery(executionId, false)) return false
-        this.db.prepare("UPDATE executions SET status='completed', updated_at=? WHERE execution_id=?")
-          .run(Date.now(), executionId)
-        this.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(executionId)
-        this.noteWaitStateChange()
-        this.settleFinishedDispatches(executionId)
-        return true
-      }
-      if (record.status === 'waiting' && record.waitingReason === 'user_or_autonomy') {
-        this.settleFinishedDispatches(executionId)
-        if (this.hasPendingEffectDelivery(executionId, true) || this.hasActiveGraphResume(executionId)) return false
-        this.db.prepare("UPDATE executions SET status='idle', updated_at=? WHERE execution_id=?")
-          .run(Date.now(), executionId)
-        this.noteWaitStateChange()
-        return true
-      }
-      return false
-    }).immediate()
+    return settleEffectDelivery(this.settlementContext(), executionId)
   }
 
-  private isRunningWithActiveLease(execution: ExecutionRecord, now = Date.now()): boolean {
-    return execution.status === 'running' && Boolean(execution.owner) && (execution.leaseUntil ?? 0) > now
-  }
-
-  private hasDeferredResume(executionId: string): boolean {
-    const row = this.stmt('SELECT deferred_resume_sequence, processed_sequence FROM executions WHERE execution_id=?')
-      .get(executionId) as { deferred_resume_sequence: number; processed_sequence: number } | undefined
-    return Boolean(row && row.deferred_resume_sequence > row.processed_sequence)
-  }
-
-  private clearDeferredResume(executionId: string): void {
-    this.stmt('UPDATE executions SET deferred_resume_sequence = 0, deferred_resume_event_id = NULL WHERE execution_id = ?')
-      .run(executionId)
-  }
-
-  private flushDeferredResume(executionId: string): void {
-    const row = this.stmt(`SELECT status, cancelled_at, owner, lease_until, processed_sequence,
-      deferred_resume_sequence, deferred_resume_event_id FROM executions WHERE execution_id = ?`)
-      .get(executionId) as {
-        status: ExecutionRecord['status']
-        cancelled_at: number | null
-        owner: string | null
-        lease_until: number | null
-        processed_sequence: number
-        deferred_resume_sequence: number
-        deferred_resume_event_id: string | null
-      } | undefined
-    if (!row || row.deferred_resume_sequence === 0) return
-    if (row.status === 'running' && row.owner && (row.lease_until ?? 0) > Date.now()) return
-    this.clearDeferredResume(executionId)
-    if (row.cancelled_at !== null || ['completed', 'failed'].includes(row.status)) return
-    if (row.deferred_resume_sequence <= row.processed_sequence) return
-    if (this.finishedEffectDelivery(executionId)) {
-      if (!this.hasPendingInput(executionId)) return
-      const inputRow = this.stmt(`SELECT * FROM execution_events
-        WHERE execution_id = ? AND sequence > ? AND kind IN ('user_steering', 'autonomy_trigger')
-        ORDER BY sequence DESC LIMIT 1`).get(executionId, row.processed_sequence) as any
-      if (inputRow) this.scheduleResume(this.readEvent(inputRow))
-      return
-    }
-    const deferredEvent = row.deferred_resume_event_id
-      ? this.findEvent(executionId, row.deferred_resume_event_id)
-      : null
-    if (deferredEvent) {
-      this.scheduleResume(deferredEvent)
-      return
-    }
-    const fallbackRow = this.stmt(`SELECT * FROM execution_events
-      WHERE execution_id = ? AND sequence = ? LIMIT 1`).get(executionId, row.deferred_resume_sequence) as any
-    if (fallbackRow) this.scheduleResume(this.readEvent(fallbackRow))
-  }
-
-  private scheduleResume(event: ExecutionEvent): void {
-    const execution = this.get(event.executionId)
-    if (execution.cancelledAt !== null || ['completed', 'failed'].includes(execution.status)
-      || event.sequence <= execution.lastProcessedSequence) return
-    // Do not enqueue redundant graph_resume outbox rows while a live writer holds
-    // an active lease on a running execution; defer until settle()/release() if
-    // unconsumed events remain.
-    if (this.isRunningWithActiveLease(execution)) {
-      this.stmt(`UPDATE executions
-        SET deferred_resume_event_id = CASE WHEN ? >= deferred_resume_sequence THEN ? ELSE deferred_resume_event_id END,
-            deferred_resume_sequence = MAX(deferred_resume_sequence, ?)
-        WHERE execution_id = ?`).run(event.sequence, event.eventId, event.sequence, event.executionId)
-      return
-    }
-    if (execution.status === 'idle') {
-      this.db.prepare("UPDATE executions SET status='running', updated_at=? WHERE execution_id=?")
-        .run(Date.now(), event.executionId)
-      this.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(event.executionId)
-      this.noteWaitStateChange()
-    }
-    if (this.coalescePendingEventResumes(event.executionId, event.sequence)) return
-    const effectId = `${event.executionId}:resume:${event.eventId}`
-    const previous = this.db.prepare('SELECT payload FROM execution_outbox WHERE effect_id=?').get(effectId) as { payload: string } | undefined
-    this.insertDispatch(event.executionId, `event:${event.sequence}`, {
-      effectId, kind: 'graph_resume',
-      payload: previous ? this.decodeDocument(previous.payload) : { executionId: event.executionId, eventId: event.eventId },
-    })
-  }
-
-  /** One unstarted wake covers the pending event range; the event log retains every input. */
-  private coalescePendingEventResumes(executionId: string, throughSequence = 0): boolean {
-    const pending = this.stmt(`SELECT effect_id, checkpoint_id FROM execution_outbox
-      WHERE execution_id=? AND kind='graph_resume' AND status IN ('pending','admitted')
-        AND checkpoint_id LIKE 'event:%' ORDER BY rowid`)
-      .all(executionId) as { effect_id: string; checkpoint_id: string }[]
-    if (!pending.length) return false
-    // event:N is the wake's processed-sequence boundary, not its immutable
-    // admission payload. Extending it never changes an admitted work identity.
-    const through = Math.max(throughSequence, ...pending.map(row => Number(row.checkpoint_id.slice(6))))
-    this.db.prepare('UPDATE execution_outbox SET checkpoint_id=? WHERE effect_id=?')
-      .run(`event:${through}`, pending[0].effect_id)
-    // Older runtimes admitted one wake per event. Their unstarted deliveries
-    // are covered by the retained wake and settle through normal receipt recovery.
-    for (const row of pending.slice(1)) {
-      this.db.prepare("UPDATE execution_outbox SET status='completed' WHERE effect_id=?").run(row.effect_id)
-    }
-    return true
-  }
-
-  private settleFinishedDispatches(executionId: string): void {
-    const execution = this.get(executionId)
-    this.coalescePendingEventResumes(executionId)
-    if (execution.status === 'failed') {
-      // A terminal graph cannot deliver its remaining local projections. Keep
-      // Coordinator intents: a pending receipt may conceal enqueue-before-ack,
-      // and accepted/unknown effects still need their external outcome.
-      this.db.prepare(`UPDATE execution_outbox SET status = 'cancelled' WHERE execution_id = ?
-        AND status = 'pending' AND kind IN ('buffer_entry', 'conversation_feed', 'conversation_image', 'environment_text_stream', 'robot_status', 'local_tts', 'execution_event')`)
-        .run(executionId)
-    }
-    const rows = this.stmt(`SELECT effect_id FROM execution_outbox WHERE execution_id = ?
-      AND kind = 'graph_resume' AND status IN ('pending', 'admitted', 'accepted')`).all(executionId) as { effect_id: string }[]
-    for (const row of rows) {
-      const effect = this.dispatch(row.effect_id)
-      const payload = effect.payload as { eventId?: string }
-      const throughSequence = effect.checkpointId.startsWith('event:')
-        ? Number(effect.checkpointId.slice(6))
-        : payload.eventId ? this.event(executionId, payload.eventId).sequence : undefined
-      const consumed = throughSequence !== undefined && throughSequence <= execution.lastProcessedSequence
-      const recoveryVersion = effect.checkpointId.startsWith('recovery:')
-        ? Number(effect.checkpointId.slice('recovery:'.length))
-        : Number.NaN
-      const staleRecovery = Number.isInteger(recoveryVersion) && recoveryVersion < execution.checkpointVersion
-      // An accepted wake owns an invocation that may still be reviewing the
-      // consumed input. Its terminal work receipt settles that invocation;
-      // only unstarted wakes are redundant merely because input was consumed
-      // or checkpointVersion advanced.
-      if (((consumed || staleRecovery) && effect.status !== 'accepted')
-        || ['completed', 'failed', 'cancelled'].includes(execution.status)) {
-        this.db.prepare("UPDATE execution_outbox SET status = 'completed' WHERE effect_id = ?").run(effect.effectId)
-      }
-    }
-  }
-
-  /** Called inside a checkpoint commit transaction once checkpoint_version advances. */
   settleObsoleteRecoveryDispatches(executionId: string): void {
-    if (!this.db.inTransaction) throw new Error('Obsolete recovery settlement requires the owning transaction')
-    this.settleFinishedDispatches(executionId)
+    return settleObsoleteRecoveryDispatches(this.settlementContext(), executionId)
   }
 
   requestRecovery(executionId: string, interruptedWorkId?: string): void {
-    this.db.transaction(() => {
-      const record = this.get(executionId)
-      if ((record.status !== 'running' && record.waitingReason !== 'interrupted') || record.cancelledAt !== null) return
-      if (this.hasLiveWriter(executionId)) return
-      this.settleFinishedDispatches(executionId)
-      if (this.hasActiveGraphResume(executionId)) return
-      this.insertDispatch(executionId, `recovery:${record.checkpointVersion}`, {
-        effectId: `${executionId}:recovery:${record.checkpointVersion}${interruptedWorkId ? `:${interruptedWorkId}` : ''}`, kind: 'graph_resume',
-        payload: { executionId },
-      })
-    }).immediate()
+    return requestRecovery(this.settlementContext(), executionId, interruptedWorkId)
   }
 
   /** Physical delivery remains owned by correlated body evidence, not a worker's return. */
@@ -1259,7 +968,7 @@ export class ExecutionStore {
     return this.db.transaction(() => {
       const effect = this.dispatch(effectId)
       if (effect.workItemId !== workItemId) throw new ExecutionConflictError('Result has a different Coordinator receipt')
-      if (effect.actionId && !this.isDisplayDispatch(effect)) throw new ExecutionConflictError('Physical actions require a correlated physical result')
+      if (effect.actionId && !isDisplayDispatch(effect)) throw new ExecutionConflictError('Physical actions require a correlated physical result')
       if (effect.kind === 'graph_resume') {
         const alreadyRecorded = this.findEvent(effect.executionId, `work:${workItemId}:terminal`)
         const result = this.insertEvent(effect.executionId, {
@@ -1290,7 +999,7 @@ export class ExecutionStore {
               .run(Date.now(), effect.executionId)
             this.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(effect.executionId)
             this.noteWaitStateChange()
-            this.settleFinishedDispatches(effect.executionId)
+            settleFinishedDispatches(this.settlementContext(), effect.executionId)
           } else if ((effect.attemptGeneration === record.ownerGeneration && receipt.state === 'cancelled')
             || (effect.attemptGeneration === undefined && ['failed', 'expired', 'cancelled'].includes(receipt.state))) {
             // Worker interruption is not a user cancellation of the objective.
@@ -1335,8 +1044,8 @@ export class ExecutionStore {
         work_result_identity = ? WHERE effect_id = ?
         AND (status NOT IN ('cancelled', 'completed') OR work_result_identity IS NOT ?)`)
         .run(contentHash(payload), effectId, contentHash(payload))
-      if (!this.finishedEffectDelivery(effect.executionId) && !this.isUnawaitedDisplayDispatch(effect)) {
-        this.scheduleResume(result)
+      if (!finishedEffectDelivery(this.settlementContext(), effect.executionId) && !isUnawaitedDisplayDispatch(effect)) {
+        scheduleResume(this.settlementContext(), result)
       }
       this.settleEffectDelivery(effect.executionId)
       return result
@@ -1353,18 +1062,7 @@ export class ExecutionStore {
   }
 
   cancel(executionId: string, event: NewExecutionEvent): ExecutionEvent {
-    return this.db.transaction(() => {
-      const result = this.insertEvent(executionId, event)
-      if (['completed', 'failed'].includes(this.get(executionId).status)) return result
-      this.db.prepare(`UPDATE executions SET cancelled_at = COALESCE(cancelled_at, ?), status = 'cancelled', updated_at = ?
-        WHERE execution_id = ?`).run(Date.now(), Date.now(), executionId)
-      this.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(executionId)
-      this.clearDeferredResume(executionId)
-      this.noteWaitStateChange()
-      this.db.prepare(`UPDATE execution_outbox SET status = 'cancelled'
-        WHERE execution_id = ? AND status IN ('pending', 'admitted')`).run(executionId)
-      return result
-    }).immediate()
+    return cancel(this.settlementContext(), executionId, event)
   }
 
 
