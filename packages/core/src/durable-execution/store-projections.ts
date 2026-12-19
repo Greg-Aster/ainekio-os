@@ -22,7 +22,10 @@ export interface StoreProjectionContext {
 /** Read projection only: idle and parked goals are retained without claiming current work. */
 export function queryProjectedTasks(ctx: StoreProjectionContext, username: string): { currentTask: ExecutionObjective | null; parkedGoals: ExecutionObjective[] } {
   const rows = ctx.db.prepare(`SELECT e.execution_id, e.status,
-    EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait') AS has_embodied_tool_wait,
+    (
+      e.execution_kind IN ('reasoning_turn', 'embodied_loop')
+      OR EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait')
+    ) AS has_embodied_tool_wait,
     t.task
     FROM executions e
     JOIN execution_task t USING(execution_id)
@@ -38,7 +41,8 @@ export function queryProjectedTasks(ctx: StoreProjectionContext, username: strin
               AND json_extract(t.task, '$.decision.objectiveComplete') = 0
               AND json_extract(t.task, '$.decision.outcome') IN ('wait', 'request_user')
               AND (
-                EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait')
+                e.execution_kind IN ('reasoning_turn', 'embodied_loop')
+                OR EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait')
                 OR json_extract(t.task, '$.decision.outcome') = 'request_user'
                 OR IFNULL(json_extract(t.task, '$.actionStatus'), '') != ''
                 OR json_extract(t.task, '$.decision.nextInstruction') IS NOT NULL
@@ -71,7 +75,10 @@ export function queryProjectedTasks(ctx: StoreProjectionContext, username: strin
         OR (
           NOT (json_valid(t.task) = 1 AND json_type(t.task) = 'object')
           AND e.status IN ('completed', 'cancelled', 'failed')
-          AND EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait')
+          AND (
+            e.execution_kind IN ('reasoning_turn', 'embodied_loop')
+            OR EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait')
+          )
         )
       )
     ORDER BY e.created_at, e.rowid`)

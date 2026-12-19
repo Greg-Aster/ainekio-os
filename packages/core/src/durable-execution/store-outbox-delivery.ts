@@ -272,7 +272,9 @@ export function deliverExecutionInput(ctx: StoreOutboxDeliveryContext, effectId:
     const target = ctx.find(input.executionId)
     if (!target) throw new ExecutionConflictError(`Target execution ${input.executionId} no longer exists`)
     if (target.username !== ctx.get(effect.executionId).username) throw new Error('Execution input belongs to a different profile')
-    if (['user_steering', 'autonomy_trigger'].includes(input.kind) && !ctx.entry(input.executionId).graph?.scheduler?.eventInputNodeId) {
+    if (['user_steering', 'autonomy_trigger'].includes(input.kind)
+      && target.steerable !== true
+      && !ctx.entry(input.executionId).graph?.scheduler?.eventInputNodeId) {
       throw new ExecutionConflictError('Selected execution has no input route')
     }
     const event = { eventId: effectId, kind: input.kind, payload: input.context }

@@ -5,7 +5,7 @@ import type { ExecutionDefinition } from './types.js'
 import type { StoreDocumentCodec } from './store-codec.js'
 
 // Bump when the owned schema or migrations change. Publish only after migration commits.
-export const EXECUTION_SCHEMA_VERSION = 3
+export const EXECUTION_SCHEMA_VERSION = 4
 
 export function prepareExecutionStoreDirectory(filename: string): void {
   if (filename !== ':memory:') fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 })
@@ -65,7 +65,16 @@ export function initializeExecutionStoreDatabase(
       last_sequence INTEGER NOT NULL DEFAULT 0, processed_sequence INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, cancelled_at INTEGER,
       owner TEXT, owner_generation INTEGER NOT NULL DEFAULT 0, lease_until INTEGER, origin_runtime_id TEXT,
-      deferred_resume_sequence INTEGER NOT NULL DEFAULT 0, deferred_resume_event_id TEXT
+      deferred_resume_sequence INTEGER NOT NULL DEFAULT 0, deferred_resume_event_id TEXT,
+      cursor_phase TEXT, execution_kind TEXT, steerable INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS execution_step_state (
+      execution_id TEXT PRIMARY KEY REFERENCES executions(execution_id) ON DELETE CASCADE,
+      step_id TEXT NOT NULL,
+      state_version INTEGER NOT NULL,
+      cursor_phase TEXT NOT NULL,
+      state_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS execution_events (
       execution_id TEXT NOT NULL REFERENCES executions(execution_id) ON DELETE CASCADE,
@@ -195,6 +204,13 @@ export function initializeExecutionStoreDatabase(
     if (!(db.pragma('table_info(executions)') as { name: string }[]).some(column => column.name === 'deferred_resume_event_id')) {
       db.exec('ALTER TABLE executions ADD COLUMN deferred_resume_event_id TEXT')
     }
+    const executionColumns = db.pragma('table_info(executions)') as { name: string }[]
+    for (const [name, type] of [['cursor_phase', 'TEXT'], ['execution_kind', 'TEXT'], ['steerable', 'INTEGER']]) {
+      if (!executionColumns.some(column => column.name === name)) {
+        db.exec(`ALTER TABLE executions ADD COLUMN ${name} ${type}`)
+      }
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS execution_kind_status ON executions(username, execution_kind, status)')
     if (!(db.pragma('table_info(execution_outbox)') as { name: string }[]).some(column => column.name === 'attempt_generation')) {
       db.exec('ALTER TABLE execution_outbox ADD COLUMN attempt_generation INTEGER')
     }

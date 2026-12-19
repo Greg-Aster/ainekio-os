@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
+import type { SvelteFlowGraph } from '../cognitive-graph-schema.js'
 import { loadedGraphSource } from '../graph-streaming.js'
 import { getUserContext } from '../context.js'
 import { executeGraph, type GraphExecutionState } from '../graph-executor.js'
@@ -9,12 +10,17 @@ import { executionAbortError, executionDefinition, graphContextSnapshot, resolve
 import { ExecutionStore } from './store.js'
 import type { QueuedTask, TaskInput } from '../queue/types.js'
 import { relayExecutionOutbox } from './coordinator-outbox.js'
-import { ExecutionDeliveryError } from './types.js'
+import {
+  ExecutionDeliveryError,
+  type ExecutionDefinition,
+  type ExecutionLease,
+  type ExecutionRecord,
+} from './types.js'
 import { openExecutionStore } from './storage.js'
 import { assertProfileMemoryAvailable } from '../locks.js'
 
 /** Finite-work identity is transport context; the checkpoint owns the reasoning state. */
-interface GraphWorkScope {
+export interface GraphWorkScope {
   task: Pick<QueuedTask, 'id' | 'username' | 'handler' | 'attempt' | 'maxAttempts' | 'durable' | 'originatingCognitiveMode' | 'priority'>
   graphIndex: number
   attach(executionId: string): void | (() => void)
@@ -41,8 +47,12 @@ function subprocessWorkScope(): GraphWorkScope | undefined {
   return processWorkScope
 }
 
+export function getActiveGraphWorkScope(): GraphWorkScope | undefined {
+  return workScope.getStore() ?? subprocessWorkScope()
+}
+
 export function hasActiveGraphWorkScope(): boolean {
-  return Boolean(workScope.getStore() ?? subprocessWorkScope())
+  return Boolean(getActiveGraphWorkScope())
 }
 
 export function withGraphWork<T>(task: QueuedTask, attach: (executionId: string) => void | (() => void), run: () => Promise<T>,
@@ -100,10 +110,42 @@ export async function admitDurableChildDispatch(
   }
 }
 
-export async function runDurableGraph(params: GraphRunParams): Promise<GraphExecutionState> {
-  const parent = params.context.graphExecution
-  if (parent?.callGraph) return parent.callGraph(params.graph, params.context)
-  const scope = workScope.getStore() ?? subprocessWorkScope()
+export interface DurableExecutionSession {
+  store: ExecutionStore
+  lease: ExecutionLease
+  record: ExecutionRecord
+  rootGraph: SvelteFlowGraph
+  invocationGraph: SvelteFlowGraph
+  invocationId?: string
+  definition: ExecutionDefinition
+  context: Record<string, any>
+  signal: AbortSignal
+  scope?: GraphWorkScope
+  delegated: boolean
+  checkInterruption(): void
+  relay(): Promise<void>
+}
+
+export interface DurableExecutionSessionHandlers {
+  onCompleted(
+    store: ExecutionStore,
+    record: ExecutionRecord,
+    rootGraph: SvelteFlowGraph,
+    invocationId?: string,
+  ): Promise<GraphExecutionState> | GraphExecutionState
+  run(session: DurableExecutionSession): Promise<GraphExecutionState>
+}
+
+/**
+ * Shared Plane-1 durable execution session lifecycle: admission, monotonic
+ * ExecutionLease claim + 10s heartbeat, interruption parking, outbox relay,
+ * settlement, and safe release/cleanup.
+ */
+export async function withDurableExecutionSession(
+  params: GraphRunParams,
+  handlers: DurableExecutionSessionHandlers,
+): Promise<GraphExecutionState> {
+  const scope = getActiveGraphWorkScope()
   const originatingWork = !params.executionId && scope?.task.handler !== 'graph.resume'
     ? scope?.task.durable ?? (process.env.MH_PARENT_EXECUTION ? JSON.parse(process.env.MH_PARENT_EXECUTION) : null)
     : null
@@ -144,16 +186,11 @@ export async function runDurableGraph(params: GraphRunParams): Promise<GraphExec
     releaseWorkExecution = scope?.attach(record.executionId)
     const invocationId = delegated ? `work:${delegated.effectId}:graph:${scope ? scope.graphIndex++ : externalGraphIndex++}` : undefined
     const invocationGraph = invocationId ? store.graphSnapshot(record.executionId, invocationId) ?? params.graph : rootGraph
-    const checkpointConfig = { configurable: { thread_id: record.executionId } }
     if (record.status === 'cancelled') throw new DOMException('Execution cancelled', 'AbortError')
     if (record.status === 'failed') throw new Error('Execution has a terminal failure')
-    // A completed graph may be read again after the Coordinator lost its acknowledgement.
+    // A completed execution may be read again after the Coordinator lost its acknowledgement.
     if (record.status === 'completed') {
-      const reader = new ExecutionCheckpointer(store, { executionId: record.executionId, generation: 0, owner: 'read-only' }, undefined, invocationId)
-      const saved = await reader.getTuple(checkpointConfig)
-      if (!saved) throw new Error('Completed execution has no checkpoint')
-      const values = saved.checkpoint.channel_values
-      return { nodes: new Map(values.nodeEntries as any), startTime: Number(values.startedAt), status: 'completed', executionId: record.executionId, checkpointId: saved.checkpoint.id }
+      return await handlers.onCompleted(store, record, rootGraph, invocationId)
     }
     lease = invocationId && delegated?.scope === 'invocation'
       ? store.claimGraph(record.executionId, invocationId, executionDefinition(invocationGraph), undefined, undefined, invocationGraph)
@@ -185,15 +222,24 @@ export async function runDurableGraph(params: GraphRunParams): Promise<GraphExec
     const saved = delegated
       ? { context: graphContextSnapshot({ ...admittedContext, username }) }
       : store.entry(record.executionId)
-    const reader = new ExecutionCheckpointer(store, lease, undefined, invocationId)
-    const previousCheckpoint = await reader.getTuple(checkpointConfig)
-    const result = await executeGraph(invocationGraph, {
+    const mergedContext = {
       ...saved.context,
       ...Object.fromEntries(Object.entries(params.context).filter(([, value]) => typeof value === 'function')),
-    }, params.eventHandler, signal, {
-      store, lease, resume: Boolean(previousCheckpoint), resumeEventId: params.resumeEventId,
-      ...(invocationId ? { invocationId, checkpointNamespace: invocationId, externalChild: true } : {}),
-      afterCheckpoint: relay,
+    }
+    const result = await handlers.run({
+      store,
+      lease,
+      record,
+      rootGraph,
+      invocationGraph,
+      invocationId,
+      definition,
+      context: mergedContext,
+      signal,
+      scope,
+      delegated: Boolean(delegated),
+      checkInterruption,
+      relay,
     })
     checkInterruption()
     if (result.error instanceof ExecutionDeliveryError) {
@@ -231,4 +277,32 @@ export async function runDurableGraph(params: GraphRunParams): Promise<GraphExec
     }
     if (releaseError !== undefined) throw releaseError
   }
+}
+
+export async function runDurableGraph(params: GraphRunParams): Promise<GraphExecutionState> {
+  const parent = params.context.graphExecution
+  if (parent?.callGraph) return parent.callGraph(params.graph, params.context)
+  return withDurableExecutionSession(params, {
+    async onCompleted(store, record, _rootGraph, invocationId) {
+      const checkpointConfig = { configurable: { thread_id: record.executionId } }
+      const reader = new ExecutionCheckpointer(store, { executionId: record.executionId, generation: 0, owner: 'read-only' }, undefined, invocationId)
+      const saved = await reader.getTuple(checkpointConfig)
+      if (!saved) throw new Error('Completed execution has no checkpoint')
+      const values = saved.checkpoint.channel_values
+      return { nodes: new Map(values.nodeEntries as any), startTime: Number(values.startedAt), status: 'completed', executionId: record.executionId, checkpointId: saved.checkpoint.id }
+    },
+    async run(session) {
+      const checkpointConfig = { configurable: { thread_id: session.record.executionId } }
+      const reader = new ExecutionCheckpointer(session.store, session.lease, undefined, session.invocationId)
+      const previousCheckpoint = await reader.getTuple(checkpointConfig)
+      return executeGraph(session.invocationGraph, session.context, params.eventHandler, session.signal, {
+        store: session.store,
+        lease: session.lease,
+        resume: Boolean(previousCheckpoint),
+        resumeEventId: params.resumeEventId,
+        ...(session.invocationId ? { invocationId: session.invocationId, checkpointNamespace: session.invocationId, externalChild: true } : {}),
+        afterCheckpoint: session.relay,
+      })
+    },
+  })
 }

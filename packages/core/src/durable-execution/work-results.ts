@@ -4,6 +4,53 @@ import { openExecutionStore } from './storage.js'
 import { relayExecutionOutbox, executionWorkInput } from './coordinator-outbox.js'
 import type { ExecutionStore } from './store.js'
 import { ExecutionCheckpointer } from './checkpointer.js'
+import type { StepExecutionSnapshot } from './types.js'
+
+export interface WorkGraphResultEntry {
+  invocationId: string
+  graph: string
+  status: string
+  output: unknown
+  error?: unknown
+}
+
+/** Resolve child execution results from step state first, falling back to LangGraph checkpoints. */
+export async function resolveWorkGraphResults(
+  store: ExecutionStore,
+  effectId: string,
+  task: Pick<QueuedTask, 'id' | 'username' | 'state' | 'error' | 'durable'>,
+): Promise<WorkGraphResultEntry[]> {
+  const childExecutions = store.workExecutions(task.username, task.id)
+  const stepResults: WorkGraphResultEntry[] = []
+  for (let i = 0; i < childExecutions.length; i++) {
+    const child = childExecutions[i]
+    const step = store.readStepState<StepExecutionSnapshot>(child.executionId)
+    if (!step) continue
+    const snapshot = step.state
+    const status = child.status === 'completed' || step.cursorPhase === 'completed'
+      ? 'completed'
+      : child.status === 'failed' || child.status === 'cancelled'
+        ? child.status
+        : ['failed', 'cancelled', 'expired'].includes(task.state) ? task.state : 'waiting'
+    const output = status === 'completed'
+      ? (snapshot.result ?? snapshot.turnOutcome ?? snapshot)
+      : null
+    const error = status !== 'completed' ? task.error : undefined
+    stepResults.push({
+      invocationId: `work:${effectId}:graph:${i}`,
+      graph: child.definition.graphId,
+      status,
+      output,
+      ...(error ? { error } : {}),
+    })
+  }
+  if (stepResults.length > 0) return stepResults
+  const executionId = task.durable?.executionId ?? store.dispatch(effectId).executionId
+  const reader = new ExecutionCheckpointer(store, {
+    executionId, owner: 'receipt-reader', generation: 0,
+  })
+  return reader.workGraphResults(effectId, task)
+}
 
 export function requiresDurableWorkReceipt(task: QueuedTask): boolean {
   return Boolean(task.durable && !task.resultDelivered
@@ -72,12 +119,9 @@ export async function deliverDurableWorkReceipt(task: QueuedTask, manager: Pick<
         store.confirmUndispatched(effect.effectId, task)
       }
     }
-    const reader = new ExecutionCheckpointer(store, {
-      executionId: task.durable.executionId, owner: 'receipt-reader', generation: 0,
-    })
     const graphResults = !effect.actionId && effect.kind === 'coordinator_work'
       && !store.findEvent(task.durable.executionId, `work:${task.id}:terminal`)
-      ? await reader.workGraphResults(task.durable.effectId, task) : []
+      ? await resolveWorkGraphResults(store, task.durable.effectId, task) : []
     store.deliverWorkResult(task.durable.effectId, task.id, {
       state: task.state, result: task.result ?? null, error: task.error ?? null,
     }, graphResults)

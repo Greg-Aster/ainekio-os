@@ -13,6 +13,33 @@ export interface ExecutionDefinition {
 
 export type ExecutionStatus = 'running' | 'waiting' | 'idle' | 'completed' | 'failed' | 'cancelled'
 
+export type StepCursorPhase = 'init' | 'running' | 'waiting_event' | 'draining' | 'completed'
+
+/** Engine-layer snapshot convention for direct state-machine executions. */
+export interface StepExecutionSnapshot {
+  messages?: unknown[]
+  tools?: unknown[]
+  modelOutput?: unknown
+  turnOutcome?: {
+    userInput?: unknown
+    finalReply?: unknown
+    speechText?: string
+    responseEntry?: { mode: 'conversation' | 'inner'; id: string }
+    completedAt?: string
+    taskDecision?: unknown
+    bridgeRecord?: unknown
+    terminalFeedback?: unknown
+    done?: boolean
+    objectiveCommitted?: boolean
+    terminalStatus?: string
+  }
+  activeBehavior?: unknown
+  autonomyAssessment?: unknown
+  result?: unknown
+  enableThinking?: boolean
+  [key: string]: unknown
+}
+
 export interface ExecutionObjective extends RobotStatusTask {
   objectiveId: string
   executionId: string
@@ -42,6 +69,9 @@ export interface ExecutionRecord {
   definition: ExecutionDefinition
   status: ExecutionStatus
   waitingReason?: string
+  cursorPhase?: StepCursorPhase
+  executionKind?: string
+  steerable?: boolean
   checkpointVersion: number
   lastSequence: number
   lastProcessedSequence: number
@@ -112,6 +142,8 @@ export interface CheckpointTransition {
   /** History read by this node, retained with its output even if its source is pruned meanwhile. */
   retainedObservations?: import('../visual-observation.js').VisualObservationRecord[]
 }
+
+export type ExecutionTransition = CheckpointTransition
 
 export class ExecutionConflictError extends Error {
   constructor(message: string) {

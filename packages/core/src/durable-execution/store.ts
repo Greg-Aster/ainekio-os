@@ -8,7 +8,7 @@ import {
   ExecutionConflictError,
   type CheckpointTransition, type DispatchRecord,
   type ExecutionDefinition, type ExecutionEvent, type ExecutionLease,
-  type ExecutionRecord, type NewExecutionEvent,
+  type ExecutionRecord, type NewExecutionEvent, type StepCursorPhase,
 } from './types.js'
 import {
   canonicalJSON,
@@ -27,7 +27,9 @@ import * as projections from './store-projections.js'
 import * as settlement from './store-resume-settlement.js'
 import * as outbox from './store-outbox-delivery.js'
 import * as leases from './store-leases.js'
+import * as stepState from './store-step-state.js'
 export { canonicalJSON, contentHash } from './store-codec.js'
+export type { CommitStepParams, CommitStepResult, StepStateRecord } from './store-step-state.js'
 
 /**
  * The graph checkpointer's database, not a second job queue. SQLite owns event
@@ -144,6 +146,23 @@ export class ExecutionStore {
         this.indexExecutionNodes(executionId, username, definition, createdAt),
       noteWaitStateChange: () => this.noteWaitStateChange(),
       settlementContext: () => this.settlementContext(),
+    }
+  }
+
+  private stepStateContext(): stepState.StoreStepStateContext {
+    return {
+      db: this.db,
+      stmt: sql => this.stmt(sql),
+      decodeDocument: (value, fieldPath, stagedBlobs) => this.decodeDocument(value, fieldPath, stagedBlobs),
+      stageDocument: value => this.stageDocument(value),
+      commitDocument: (executionId, document) => this.commitDocument(executionId, document),
+      get: executionId => this.get(executionId),
+      list: username => this.list(username),
+      assertLease: lease => this.assertLease(lease),
+      hasLiveWriter: executionId => this.hasLiveWriter(executionId),
+      dispatches: executionId => this.dispatches(executionId),
+      commitTransition: (executionId, checkpointId, transition) => this.commitTransition(executionId, checkpointId, transition),
+      settleObsoleteRecoveryDispatches: executionId => this.settleObsoleteRecoveryDispatches(executionId),
     }
   }
 
@@ -272,6 +291,9 @@ export class ExecutionStore {
       executionId: row.execution_id, username: row.username, definition: definition!,
       originRuntimeId: row.origin_runtime_id ?? undefined,
       ...(row.priority ? { priority: row.priority as Priority } : {}),
+      ...(row.cursor_phase ? { cursorPhase: row.cursor_phase as StepCursorPhase } : {}),
+      ...(row.execution_kind ? { executionKind: row.execution_kind as string } : {}),
+      ...(row.steerable !== null && row.steerable !== undefined ? { steerable: Boolean(row.steerable) } : {}),
       status: row.status, waitingReason: row.waiting_reason ?? undefined, checkpointVersion: row.checkpoint_version, lastSequence: row.last_sequence,
       lastProcessedSequence: row.processed_sequence, createdAt: row.created_at, updatedAt: row.updated_at,
       cancelledAt: row.cancelled_at, owner: row.owner, ownerGeneration: row.owner_generation,
@@ -391,6 +413,30 @@ export class ExecutionStore {
    * Full ordered evidence remains available through events/execution context. */
   activityResults(executionId: string, actionId?: string): ExecutionEvent[] {
     return leases.activityResults(this.leaseContext(), executionId, actionId)
+  }
+
+  commitStep<TState>(lease: ExecutionLease, params: stepState.CommitStepParams<TState>): stepState.CommitStepResult {
+    return stepState.commitStep(this.stepStateContext(), lease, params)
+  }
+
+  readStepState<TState = Record<string, unknown>>(executionId: string): stepState.StepStateRecord<TState> | null {
+    return stepState.readStepState<TState>(this.stepStateContext(), executionId)
+  }
+
+  deleteTerminalExecution(executionId: string, allowIdle = false): void {
+    stepState.deleteTerminalExecution(this.stepStateContext(), executionId, allowIdle)
+  }
+
+  assertProfileHistoryCanBeReset(username: string): void {
+    stepState.assertProfileHistoryCanBeReset(this.stepStateContext(), username)
+  }
+
+  resetProfileHistory(username: string): number {
+    return stepState.resetProfileHistory(this.stepStateContext(), username)
+  }
+
+  pruneTerminal(before: number, unfinishedWork = new Set<string>()): number {
+    return stepState.pruneTerminal(this.stepStateContext(), before, unfinishedWork)
   }
 
   commitTransition(executionId: string, checkpointId: string, transition: CheckpointTransition): void {

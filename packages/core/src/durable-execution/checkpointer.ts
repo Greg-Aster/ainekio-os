@@ -555,88 +555,19 @@ export class ExecutionCheckpointer extends SqliteSaver {
   }
 
   override async deleteThread(threadId: string): Promise<void> {
-    this.deleteTerminalThread(threadId)
-  }
-
-  private deleteTerminalThread(threadId: string, allowIdle = false): void {
-    this.store.db.transaction(() => {
-      const state = this.store.get(threadId)
-      const allowedStatuses = allowIdle
-        ? ['completed', 'failed', 'cancelled', 'idle']
-        : ['completed', 'failed', 'cancelled']
-      // An abandoned owner ID is not a live writer after assertLease rejects it.
-      if (!allowedStatuses.includes(state.status)
-        || this.store.hasLiveWriter(state.executionId)) {
-        throw new ExecutionConflictError('Cannot prune an active execution')
-      }
-      if (this.store.db.prepare(`SELECT 1 FROM execution_outbox WHERE execution_id = ?
-        AND status IN ('pending', 'admitted', 'accepted', 'outcome_unknown') LIMIT 1`).get(threadId)) {
-        throw new ExecutionConflictError('Cannot prune an unresolved dispatch')
-      }
-      const observationIds = (this.store.db.prepare('SELECT observation_id FROM execution_observation_refs WHERE execution_id = ?')
-        .all(threadId) as { observation_id: string }[]).map(row => row.observation_id)
-      const blobHashes = (this.store.db.prepare('SELECT hash FROM execution_blob_refs WHERE execution_id = ?')
-        .all(threadId) as { hash: string }[]).map(row => row.hash)
-      this.store.db.prepare('DELETE FROM writes WHERE thread_id = ?').run(threadId)
-      this.store.db.prepare('INSERT OR REPLACE INTO execution_retirements VALUES (?, ?)').run(threadId, Date.now())
-      this.store.db.prepare('DELETE FROM checkpoints WHERE thread_id = ?').run(threadId)
-      this.store.db.prepare('DELETE FROM executions WHERE execution_id = ?').run(threadId)
-      if (observationIds.length) {
-        const deleteObservation = this.store.db.prepare(
-          'DELETE FROM execution_observations WHERE observation_id = ? AND NOT EXISTS (SELECT 1 FROM execution_observation_refs WHERE observation_id = ?)'
-        )
-        for (const id of observationIds) deleteObservation.run(id, id)
-      }
-      if (blobHashes.length) {
-        const deleteBlob = this.store.db.prepare(
-          'DELETE FROM execution_blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM execution_blob_refs WHERE hash = ?)'
-        )
-        for (const hash of blobHashes) deleteBlob.run(hash, hash)
-      }
-    }).immediate()
+    this.store.deleteTerminalExecution(threadId)
   }
 
   /** Reset may end inactive workflows; a live writer or unresolved effect must finish first. */
   assertProfileHistoryCanBeReset(username: string): void {
-    for (const state of this.store.list()) {
-      if (state.username !== username) throw new ExecutionConflictError('Execution storage contains another profile')
-      if (this.store.hasLiveWriter(state.executionId)) {
-        throw new ExecutionConflictError(`${state.definition.graphId} has an active worker. Finish or cancel it in Queue before resetting memory`)
-      }
-      if (this.store.dispatches(state.executionId).some(effect =>
-        ['pending', 'admitted', 'accepted', 'outcome_unknown'].includes(effect.status))) {
-        throw new ExecutionConflictError(`${state.definition.graphId} has pending execution results. Resolve them in Queue before resetting memory`)
-      }
-    }
+    this.store.assertProfileHistoryCanBeReset(username)
   }
 
   resetProfileHistory(username: string): number {
-    return this.store.db.transaction(() => {
-      this.assertProfileHistoryCanBeReset(username)
-      const records = this.store.list()
-      let count = 0
-      for (const record of records) {
-        if (!this.store.db.prepare('SELECT 1 FROM executions WHERE execution_id = ?').get(record.executionId)) continue
-        this.deleteTerminalThread(record.executionId, true)
-        count++
-      }
-      return count
-    }).immediate()
+    return this.store.resetProfileHistory(username)
   }
 
   async pruneTerminal(before: number, unfinishedWork = new Set<string>()): Promise<number> {
-    const candidates = this.store.db.prepare(`SELECT execution_id FROM executions e
-      WHERE e.status IN ('completed', 'failed', 'cancelled', 'idle') AND e.updated_at < ?
-        AND NOT EXISTS (SELECT 1 FROM execution_outbox o WHERE o.execution_id=e.execution_id
-          AND o.status IN ('pending', 'admitted', 'accepted', 'outcome_unknown'))`)
-      .all(before) as { execution_id: string }[]
-    let count = 0
-    for (const { execution_id: id } of candidates) {
-      if (!this.store.db.prepare('SELECT 1 FROM executions WHERE execution_id = ?').get(id)) continue
-      if (unfinishedWork.has(id) || this.store.hasLiveWriter(id)) continue
-      this.deleteTerminalThread(id, true)
-      count++
-    }
-    return count
+    return this.store.pruneTerminal(before, unfinishedWork)
   }
 }

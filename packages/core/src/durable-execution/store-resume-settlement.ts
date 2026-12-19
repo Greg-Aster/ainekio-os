@@ -81,6 +81,14 @@ export function findDispatchForEvent(ctx: StoreSettlementContext, executionId: s
 export function finishedEffectDelivery(ctx: StoreSettlementContext, executionId: string): boolean {
   const record = ctx.get(executionId)
   if (record.status !== 'waiting' || record.waitingReason !== 'effect_delivery') return false
+  if (record.cursorPhase !== undefined) {
+    return record.cursorPhase === 'draining' || record.cursorPhase === 'completed'
+  }
+  const stepRow = ctx.stmt('SELECT cursor_phase FROM execution_step_state WHERE execution_id = ?')
+    .get(executionId) as { cursor_phase: string } | undefined
+  if (stepRow) {
+    return stepRow.cursor_phase === 'draining' || stepRow.cursor_phase === 'completed'
+  }
   const head = ctx.db.prepare(`SELECT c.checkpoint FROM execution_heads h JOIN checkpoints c
     ON c.thread_id=h.execution_id AND c.checkpoint_ns=h.namespace AND c.checkpoint_id=h.checkpoint_id
     WHERE h.execution_id=? AND h.namespace=''`).get(executionId) as { checkpoint: Uint8Array } | undefined

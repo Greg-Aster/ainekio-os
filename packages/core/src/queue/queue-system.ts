@@ -319,13 +319,16 @@ export function supersedeActiveEnvironmentExecutionsInQueue(
         ? record.definition.nodeVersions as Record<string, unknown>
         : null;
 
+      const isDirectReasoningLoop = record.executionKind === 'reasoning_turn' || record.executionKind === 'embodied_loop';
       const hasEnvironmentLoopNodes = Boolean(
-        (graphNodeVersions && ('environment_event_request' in graphNodeVersions || 'embodied_tool_wait' in graphNodeVersions))
+        isDirectReasoningLoop
+        || (graphNodeVersions && ('environment_event_request' in graphNodeVersions || 'embodied_tool_wait' in graphNodeVersions))
         || (defNodeVersions && ('environment_event_request' in defNodeVersions || 'embodied_tool_wait' in defNodeVersions)),
       );
 
       const isChildActiveTask = (
-        entryGraph?.cognitiveMode === 'robot-active-task'
+        record.executionKind === 'active_task'
+        || entryGraph?.cognitiveMode === 'robot-active-task'
         || entryContext?.cognitiveMode === 'robot-active-task'
         || record.definition?.graphId === 'Robot Active Task Mode'
         || (
