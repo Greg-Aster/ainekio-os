@@ -6,6 +6,7 @@ import { executionDefinition } from './durable-execution/graph-contract.js'
 import { getNodeContractResolver } from './durable-execution/runtime-hooks.js'
 import type { ExecutionStore } from './durable-execution/store.js'
 import { openExecutionStore } from './durable-execution/storage.js'
+import type { StepExecutionSnapshot } from './durable-execution/types.js'
 import type { NodeExecutionState } from './graph-executor.js'
 import { acquireLock, assertProfileMemoryAvailable } from './locks.js'
 import { renderPromptTemplate } from './nodes/prompt-template.js'
@@ -487,6 +488,31 @@ export async function collectEnvironmentTrainingCandidates(
       .map(row => ({ invocationId: row.invocation_id, definition: store.codec.decode(row.definition) as typeof current }))
     const namespaces = store.db.prepare('SELECT namespace FROM execution_heads WHERE execution_id=?')
       .all(execution.executionId) as Array<{ namespace: string }>
+    if (namespaces.length === 0) {
+      const step = store.readStepState<StepExecutionSnapshot>(execution.executionId)
+      if (step && execution.definition.graphId === current.graphId) {
+        if (execution.definition.graphHash !== current.graphHash) {
+          skippedVersions++
+        } else {
+          matchingExecutions++
+          const messages = textMessages(step.state.messages)
+          const rawOutput = step.state.modelOutput
+          const observedOutput = typeof rawOutput === 'string'
+            ? rawOutput
+            : (isPlainObject(rawOutput) && typeof rawOutput.response === 'string' ? rawOutput.response : null)
+          if (messages && observedOutput !== null) {
+            const sourceDigest = digest([current.graphHash, messages, observedOutput])
+            const id = digest([username, execution.executionId, '__step_state__', step.stepId, sourceDigest]).slice(0, 32)
+            candidates.set(id, {
+              id, sourceDigest, specialist: 'task', executionId: execution.executionId,
+              checkpointNamespace: '__step_state__', nodeId: step.stepId, graphHash: current.graphHash,
+              recordedAt: new Date(step.updatedAt).toISOString(), ...messages, observedOutput,
+            })
+          }
+        }
+      }
+      continue
+    }
     for (const { namespace } of namespaces) {
       const child = children.find(row => namespace === `${row.invocationId}|` || namespace.startsWith(`${row.invocationId}|`))
       const definition = child?.definition ?? (!namespace ? execution.definition : null)
@@ -1132,7 +1158,31 @@ function extractTrajectoryFromExecution(
   let latestTools: unknown[] | null = null
   let enableThinking = false
 
-  for (const { namespace } of namespaces) {
+  const step = store.readStepState<StepExecutionSnapshot>(execution.executionId)
+  if (step && Array.isArray(step.state.messages) && step.state.messages.length > 0) {
+    latestToolWaitMessages = step.state.messages as ToolLoopMessageRecord[]
+    if (Array.isArray(step.state.tools) && step.state.tools.length > 0) {
+      latestTools = step.state.tools
+    }
+    if (typeof step.state.enableThinking === 'boolean') {
+      enableThinking = step.state.enableThinking
+    }
+    const outcome = isPlainObject(step.state.turnOutcome) ? step.state.turnOutcome : null
+    if (typeof outcome?.finalReply === 'string' && outcome.finalReply.trim()) {
+      latestToolWaitFinalReply = outcome.finalReply
+    }
+    if (isPlainObject(outcome?.taskDecision)) {
+      const td = outcome.taskDecision
+      latestToolWaitDecision = {
+        status: typeof td.status === 'string' ? td.status : (td.objectiveComplete === true ? 'completed' : undefined),
+        summary: typeof td.reason === 'string'
+          ? td.reason
+          : (typeof td.objective === 'string' ? td.objective : undefined),
+      }
+    }
+  }
+
+  for (const { namespace } of (latestToolWaitMessages ? [] : namespaces)) {
     const writes = store.db.prepare(`SELECT n.value AS entries FROM writes n
       WHERE n.thread_id=? AND n.checkpoint_ns=? AND n.channel='nodeEntries'
       ORDER BY n.rowid`)

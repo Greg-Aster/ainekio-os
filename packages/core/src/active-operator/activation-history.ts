@@ -113,6 +113,13 @@ export async function readActivationAssessment(
     return cloneAssessment(terminalAssessmentCache.get(terminalKey) ?? null)
   }
 
+  const stepState = store.readStepState<{ autonomyAssessment?: ActivationAssessment }>(executionId)
+  if (stepState?.state?.autonomyAssessment) {
+    const assessment = stepState.state.autonomyAssessment
+    if (terminalKey) setBounded(terminalAssessmentCache, terminalKey, assessment, ASSESSMENT_CACHE_LIMIT)
+    return cloneAssessment(assessment)
+  }
+
   const head = store.stmt(
     "SELECT checkpoint_id FROM checkpoints WHERE thread_id = ? AND checkpoint_ns = '' ORDER BY checkpoint_id DESC LIMIT 1",
   ).get(executionId) as { checkpoint_id: string } | undefined

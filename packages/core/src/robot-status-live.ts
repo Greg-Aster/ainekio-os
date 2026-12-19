@@ -29,6 +29,28 @@ function connectedSensor(robot: Record<string, any>, connection: string | undefi
   return connection === 'connected' && robot.connection_state === 'online' && imu.available === true
 }
 
+function readStepActiveBehavior(
+  store: ReturnType<typeof openExecutionStore>,
+  executionId: string,
+  status: string,
+  sessionId: string,
+): { at: number; state: ActiveTaskState; program: EnvironmentTaskProgram } | null {
+  if (!['running', 'waiting'].includes(status)) return null
+  const step = store.readStepState<{ activeBehavior?: unknown }>(executionId)
+  const behavior = step?.state?.activeBehavior
+  if (!behavior || typeof behavior !== 'object' || Array.isArray(behavior)) return null
+  const candidate = behavior as Record<string, unknown>
+  if (typeof candidate.sessionId === 'string' && candidate.sessionId !== sessionId) return null
+  if (!candidate.state || typeof candidate.state !== 'object' || !candidate.program || typeof candidate.program !== 'object') {
+    return null
+  }
+  return {
+    at: typeof candidate.at === 'number' && Number.isFinite(candidate.at) ? candidate.at : step.updatedAt,
+    state: candidate.state as ActiveTaskState,
+    program: candidate.program as EnvironmentTaskProgram,
+  }
+}
+
 /** Read-time facts only. No writes, subscriptions, inference, or execution admission. */
 export async function readRobotStatusLive(username: string, requestedSessionId?: string, now = Date.now()) {
   const bridge = readEnvironmentBridgeState()
@@ -115,10 +137,14 @@ export async function readRobotStatusLive(username: string, requestedSessionId?:
       const rec = store.find(id)
       if (!rec) continue
       const task = store.task(id)
-      const reader = new ExecutionCheckpointer(store, { executionId: id, owner: 'status-read', generation: 0 })
-      const saved = session
-        ? await reader.activeBehaviorSnapshot<ActiveTaskState, EnvironmentTaskProgram>(session.sessionId)
-        : null
+      let saved: { at: number; state: ActiveTaskState; program: EnvironmentTaskProgram } | null = null
+      if (session) {
+        saved = readStepActiveBehavior(store, id, rec.status, session.sessionId)
+        if (!saved) {
+          const reader = new ExecutionCheckpointer(store, { executionId: id, owner: 'status-read', generation: 0 })
+          saved = await reader.activeBehaviorSnapshot<ActiveTaskState, EnvironmentTaskProgram>(session.sessionId)
+        }
+      }
       const owned = work.filter(item => item.durable?.executionId === id)
       const events = store.events(id)
       const commands = store.dispatches(id).filter(effect => effect.actionId && record(record(effect.payload).input).sessionId === session?.sessionId)

@@ -4,7 +4,7 @@ import { projectSpatialAffordances } from '../environment-interface/task-selecti
 import { openExecutionStore } from '../durable-execution/storage.js'
 import { ExecutionCheckpointer } from '../durable-execution/checkpointer.js'
 import { executionEventContext } from '../durable-execution/execution-context-helpers.js'
-import type { ExecutionEvent, ExecutionObjective, ExecutionRecord } from '../durable-execution/types.js'
+import type { ExecutionEvent, ExecutionObjective, ExecutionRecord, StepExecutionSnapshot } from '../durable-execution/types.js'
 
 type SavedNode = {
   nodeId?: string; definition?: { type?: string }; status?: string;
@@ -224,6 +224,62 @@ export function projectDesireExecutionEvidence(
   }
 }
 
+/** Project turnOutcome from direct execution_step_state into the checkpoint evidence format. */
+function stepStateCheckpoints(
+  step: { stepId: string; updatedAt: number; state: StepExecutionSnapshot } | null,
+): SavedCheckpoint[] {
+  const outcome = step?.state?.turnOutcome
+  if (!outcome || typeof outcome !== 'object') return []
+  const completedAtMs = typeof outcome.completedAt === 'string' && Number.isFinite(Date.parse(outcome.completedAt))
+    ? Date.parse(outcome.completedAt)
+    : step.updatedAt
+  const nodes: Array<[string, SavedNode]> = []
+  if (outcome.userInput !== undefined) {
+    const inputObj = outcome.userInput && typeof outcome.userInput === 'object' && !Array.isArray(outcome.userInput)
+      ? outcome.userInput as Record<string, unknown>
+      : { message: outcome.userInput }
+    nodes.push(['step-user-input', {
+      definition: { type: 'user_input' },
+      status: 'completed',
+      startTime: completedAtMs,
+      endTime: completedAtMs,
+      outputs: {
+        message: inputObj.message ?? outcome.userInput,
+        entry: inputObj.entry,
+        instructionSource: inputObj.instructionSource,
+      },
+    }])
+  }
+  const hasFinalReply = typeof outcome.finalReply === 'string' && outcome.finalReply.trim().length > 0
+  if (outcome.taskDecision != null || outcome.objectiveCommitted === true || outcome.terminalStatus || hasFinalReply) {
+    nodes.push(['step-turn-outcome', {
+      definition: { type: 'embodied_tool_wait' },
+      status: 'completed',
+      startTime: completedAtMs,
+      endTime: completedAtMs,
+      outputs: {
+        taskDecision: outcome.taskDecision,
+        bridgeRecord: outcome.bridgeRecord,
+        terminalFeedback: outcome.terminalFeedback,
+        finalReply: outcome.finalReply,
+        done: outcome.done ?? hasFinalReply,
+        objectiveCommitted: outcome.objectiveCommitted,
+        terminalStatus: outcome.terminalStatus,
+      },
+    }])
+  }
+  if (typeof outcome.speechText === 'string' && outcome.speechText.trim().length > 0) {
+    nodes.push(['step-speech', {
+      definition: { type: 'embodied_tool_dispatch' },
+      status: 'completed',
+      startTime: completedAtMs,
+      endTime: completedAtMs,
+      outputs: { speechText: outcome.speechText },
+    }])
+  }
+  return nodes.length ? [{ namespace: '__step_state__', checkpointId: step.stepId, nodes }] : []
+}
+
 /** Read existing selected-body facts and only current or explicitly linked executions. */
 export async function readDesireOperationalContext(
   username: string,
@@ -244,14 +300,16 @@ export async function readDesireOperationalContext(
     for (const id of ids) {
       const record = known.get(id)
       if (!record) { unavailableExecutionIds.push(id); continue }
+      const stepCheckpoints = stepStateCheckpoints(store.readStepState<StepExecutionSnapshot>(id))
       const reader = new ExecutionCheckpointer(store, { executionId: id, generation: 0, owner: 'desire-context-read' })
-      const checkpoints = await reader.completedNodeOccurrences({
+      const legacyCheckpoints = await reader.completedNodeOccurrences({
         user_input: ['message', 'entry', 'instructionSource'],
         environment_event_request: ['message', 'plannerDecision'],
         embodied_tool_wait: ['taskDecision', 'bridgeRecord', 'terminalFeedback', 'finalReply', 'done', 'objectiveCommitted', 'terminalStatus'],
         embodied_tool_dispatch: ['speechText'],
       })
-      executions.push(projectDesireExecutionEvidence(record, store.entry(id), store.task(id), store.events(id), checkpoints))
+      const checkpoints = [...stepCheckpoints, ...legacyCheckpoints]
+      executions.push(projectDesireExecutionEvidence(record, store.entryOrNull(id) ?? {}, store.task(id), store.events(id), checkpoints))
     }
   } finally { store.close() }
   const spatialAffordances = session?.latestObservation?.state && typeof session.latestObservation.state === 'object'
