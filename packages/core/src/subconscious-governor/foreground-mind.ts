@@ -30,7 +30,20 @@ import type {
 export interface EmbodiedExecutionScope {
   sessionId: string | null;
   robotId: string | null;
+  environmentId?: string | null;
+  isSimulated?: boolean;
 }
+
+export interface EmbodiedBodyProvenance {
+  robotId?: string;
+  environmentSessionId?: string;
+  environmentId?: string;
+  isSimulated: boolean;
+}
+
+type ScopedForegroundMindState = ForegroundMindState & {
+  activeInnerThreadScope?: EmbodiedExecutionScope | null;
+};
 
 export function resolveObservationRobotId(
   observation?: Pick<EnvironmentObservation, 'state'> | null,
@@ -87,7 +100,37 @@ export function matchesEmbodiedScope(
   if (target.robotId && current.robotId && target.robotId !== current.robotId) {
     return false;
   }
+  if (target.environmentId && current.environmentId && target.environmentId !== current.environmentId) {
+    return false;
+  }
+  if (
+    typeof target.isSimulated === 'boolean'
+    && typeof current.isSimulated === 'boolean'
+    && target.isSimulated !== current.isSimulated
+  ) {
+    return false;
+  }
   return true;
+}
+
+function sanitizeEmbodiedScope(raw: unknown): EmbodiedExecutionScope | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const sessionId = typeof rec.sessionId === 'string' && rec.sessionId.trim()
+    ? rec.sessionId.trim()
+    : (typeof rec.environmentSessionId === 'string' && rec.environmentSessionId.trim()
+      ? rec.environmentSessionId.trim()
+      : null);
+  const robotId = typeof rec.robotId === 'string' && rec.robotId.trim() ? rec.robotId.trim() : null;
+  const environmentId = typeof rec.environmentId === 'string' && rec.environmentId.trim() ? rec.environmentId.trim() : null;
+  const isSimulated = typeof rec.isSimulated === 'boolean' ? rec.isSimulated : undefined;
+  if (!sessionId && !robotId && !environmentId && isSimulated === undefined) return null;
+  return {
+    sessionId,
+    robotId,
+    ...(environmentId ? { environmentId } : {}),
+    ...(isSimulated !== undefined ? { isSimulated } : {}),
+  };
 }
 
 const OPERATIONAL_STATUS_DIALOGUE_SOURCES = new Set([
@@ -215,7 +258,7 @@ export const DEFAULT_HOMEOSTATIC_AFFECT: Readonly<HomeostaticAffectState> = Obje
 });
 
 interface CachedForegroundMindEntry {
-  state: ForegroundMindState;
+  state: ScopedForegroundMindState;
   diskMtimeMs?: number;
 }
 
@@ -291,7 +334,7 @@ function sanitizeAffect(raw: Partial<HomeostaticAffectState> | null | undefined)
   };
 }
 
-function cloneForegroundMindState(state: ForegroundMindState): ForegroundMindState {
+function cloneForegroundMindState(state: ScopedForegroundMindState): ScopedForegroundMindState {
   const encounters: Record<string, ForegroundSocialEncounter> = {};
   for (const [key, val] of Object.entries(state.recentEncounters)) {
     if (UNSAFE_KEYS.has(key)) continue;
@@ -301,6 +344,9 @@ function cloneForegroundMindState(state: ForegroundMindState): ForegroundMindSta
     version: 1,
     updatedAt: state.updatedAt,
     activeInnerThread: state.activeInnerThread,
+    ...(state.activeInnerThreadScope !== undefined
+      ? { activeInnerThreadScope: state.activeInnerThreadScope ? { ...state.activeInnerThreadScope } : null }
+      : {}),
     recentOvernightDream: state.recentOvernightDream
       ? {
           summary: state.recentOvernightDream.summary,
@@ -386,7 +432,7 @@ function statForegroundMindDiskMtimeMs(username: string): number | undefined {
   return undefined;
 }
 
-function normalizeLoadedState(raw: unknown, fallbackFacet: string): ForegroundMindState | null {
+function normalizeLoadedState(raw: unknown, fallbackFacet: string): ScopedForegroundMindState | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
 
@@ -543,11 +589,15 @@ function normalizeLoadedState(raw: unknown, fallbackFacet: string): ForegroundMi
   const activeInnerThread = isOperationalStatusSummaryText(rawActiveInnerThread)
     ? ''
     : rawActiveInnerThread;
+  const activeInnerThreadScope = activeInnerThread
+    ? sanitizeEmbodiedScope(obj.activeInnerThreadScope)
+    : null;
 
   return {
     version: 1,
     updatedAt: normalizeIsoTimestamp(obj.updatedAt as string | undefined),
     activeInnerThread,
+    ...(activeInnerThreadScope ? { activeInnerThreadScope } : {}),
     recentOvernightDream,
     recentDaydream,
     recentReflection,
@@ -566,14 +616,14 @@ function normalizeLoadedState(raw: unknown, fallbackFacet: string): ForegroundMi
  * records so last night's overnight `dream`, waking `daydream`, or `reflection`
  * is preserved across process restarts even before `foreground-mind.json` exists.
  */
-function buildColdBootForegroundMindState(username: string): ForegroundMindState {
+function buildColdBootForegroundMindState(username: string): ScopedForegroundMindState {
   const nowIso = new Date().toISOString();
   const activeFacet = safeResolveActiveFacet(username);
 
   let latestDream: { summary: string; themes: string[]; recordedAt: string; tsMs: number } | null = null;
   let latestDaydream: { summary: string; desireSeed?: string; recordedAt: string; tsMs: number } | null = null;
   let latestReflection: { summary: string; recordedAt: string; tsMs: number } | null = null;
-  let latestInnerThread: { summary: string; tsMs: number } | null = null;
+  let latestInnerThread: { summary: string; tsMs: number; scope?: EmbodiedExecutionScope | null } | null = null;
 
   if (username && username !== 'anonymous') {
     // 1. Inspect inner dialogue buffer (read-only)
@@ -591,7 +641,7 @@ function buildColdBootForegroundMindState(username: string): ForegroundMindState
         const recordedAt = new Date(tsMs).toISOString();
 
         if (!latestInnerThread || tsMs > latestInnerThread.tsMs) {
-          latestInnerThread = { summary, tsMs };
+          latestInnerThread = { summary, tsMs, scope: sanitizeEmbodiedScope(msg.meta?.body) };
         }
         const metaType = typeof msg.meta?.type === 'string' ? msg.meta.type : '';
         if ((msg.role === 'dream' || metaType === 'dream') && (!latestDream || tsMs > latestDream.tsMs)) {
@@ -637,7 +687,7 @@ function buildColdBootForegroundMindState(username: string): ForegroundMindState
         const recordedAt = tsMs > 0 ? new Date(tsMs).toISOString() : nowIso;
 
         if (!latestInnerThread || tsMs > latestInnerThread.tsMs) {
-          latestInnerThread = { summary, tsMs };
+          latestInnerThread = { summary, tsMs, scope: sanitizeEmbodiedScope(ev.metadata?.body) };
         }
 
         if ((evType === 'dream' || dialogueSource === 'dreamer') && (!latestDream || tsMs > latestDream.tsMs)) {
@@ -669,6 +719,7 @@ function buildColdBootForegroundMindState(username: string): ForegroundMindState
     version: 1,
     updatedAt: nowIso,
     activeInnerThread: latestInnerThread?.summary ?? '',
+    ...(latestInnerThread?.scope ? { activeInnerThreadScope: latestInnerThread.scope } : {}),
     recentOvernightDream: latestDream
       ? { summary: latestDream.summary, themes: latestDream.themes, recordedAt: latestDream.recordedAt }
       : null,
@@ -692,9 +743,9 @@ function buildColdBootForegroundMindState(username: string): ForegroundMindState
 
 function persistAndEmitForegroundMind(
   username: string,
-  next: ForegroundMindState,
+  next: ScopedForegroundMindState,
   options?: { deferDiskWrite?: boolean },
-): ForegroundMindState {
+): ScopedForegroundMindState {
   const key = username.trim() || 'anonymous';
   let diskMtimeMs = foregroundMindCache.get(key)?.diskMtimeMs;
 
@@ -744,7 +795,7 @@ function persistAndEmitForegroundMind(
  * - Cold-boots from default `HomeostaticAffectState` + latest overnight dream/daydream
  *   when no state file exists yet, falling back cleanly to RAM if profile is locked.
  */
-export function readForegroundMindState(username: string): ForegroundMindState {
+export function readForegroundMindState(username: string): ScopedForegroundMindState {
   const key = username.trim() || 'anonymous';
   const cached = foregroundMindCache.get(key);
   const currentDiskMtime = key !== 'anonymous' ? statForegroundMindDiskMtimeMs(key) : undefined;
@@ -801,6 +852,7 @@ export function recordDreamInForegroundMind(
     themes?: string[];
     desireSeed?: string;
     timestamp?: string;
+    scope?: Partial<EmbodiedExecutionScope> | null;
   },
 ): ForegroundMindState {
   const current = readForegroundMindState(username);
@@ -810,6 +862,7 @@ export function recordDreamInForegroundMind(
 
   current.updatedAt = recordedAt;
   current.activeInnerThread = summary;
+  current.activeInnerThreadScope = params.scope ? sanitizeEmbodiedScope(params.scope) : null;
 
   if (params.kind === 'dream') {
     const themes = Array.isArray(params.themes)
@@ -840,6 +893,7 @@ export function recordInnerThoughtInForegroundMind(
     kind: 'reflection' | 'thought';
     summary: string;
     timestamp?: string;
+    scope?: Partial<EmbodiedExecutionScope> | null;
   },
 ): ForegroundMindState {
   const current = readForegroundMindState(username);
@@ -849,6 +903,18 @@ export function recordInnerThoughtInForegroundMind(
 
   current.updatedAt = recordedAt;
   current.activeInnerThread = summary;
+  if (params.scope !== undefined) {
+    current.activeInnerThreadScope = sanitizeEmbodiedScope(params.scope);
+  } else if (current.environmentContext && (current.environmentContext.robotId || current.environmentContext.environmentId || current.environmentContext.sessionId)) {
+    current.activeInnerThreadScope = sanitizeEmbodiedScope({
+      sessionId: current.environmentContext.sessionId,
+      robotId: current.environmentContext.robotId,
+      environmentId: current.environmentContext.environmentId,
+      isSimulated: current.environmentContext.isSimulated,
+    });
+  } else {
+    current.activeInnerThreadScope = null;
+  }
   if (params.kind === 'reflection') {
     current.recentReflection = {
       summary,
@@ -1137,6 +1203,7 @@ export function resolveObservationEnvironmentIdentity(
   const isSimulated = Boolean(
     bodyObj?.simulated === true
     || bodyObj?.virtual === true
+    || bodyObj?.isSimulated === true
     || (robotId && simPattern.test(robotId))
     || (environmentId && simPattern.test(environmentId)),
   );
@@ -1161,6 +1228,49 @@ export function resolveObservationEnvironmentIdentity(
     isSimulated,
     sceneSummary: labels.join(', '),
   };
+}
+
+export function resolveEmbodiedBodyMetadata(
+  observation?: EnvironmentObservation | null,
+  fallbackSessionId?: string | null,
+): EmbodiedBodyProvenance | null {
+  if (!observation || typeof observation !== 'object') return null;
+  const identity = resolveObservationEnvironmentIdentity(observation, fallbackSessionId);
+  const bodyObj = observation.state?.body && typeof observation.state.body === 'object' && !Array.isArray(observation.state.body)
+    ? (observation.state.body as Record<string, unknown>)
+    : null;
+  const hasExplicitSimFlag = Boolean(
+    typeof bodyObj?.simulated === 'boolean'
+    || typeof bodyObj?.virtual === 'boolean'
+    || typeof bodyObj?.isSimulated === 'boolean',
+  );
+  if (!identity.robotId && !identity.environmentId && !hasExplicitSimFlag) {
+    return null;
+  }
+  return {
+    ...(identity.robotId ? { robotId: identity.robotId } : {}),
+    ...(identity.sessionId ? { environmentSessionId: identity.sessionId } : {}),
+    ...(identity.environmentId ? { environmentId: identity.environmentId } : {}),
+    isSimulated: identity.isSimulated,
+  };
+}
+
+export function matchesEmbodiedBodyProvenance(
+  entryBody: Record<string, unknown> | null | undefined,
+  currentBody: EmbodiedBodyProvenance,
+): boolean {
+  if (!entryBody || typeof entryBody !== 'object') return true;
+  const entrySim = typeof entryBody.isSimulated === 'boolean' ? entryBody.isSimulated : undefined;
+  if (entrySim !== undefined && entrySim !== currentBody.isSimulated) return false;
+  const entryRobot = typeof entryBody.robotId === 'string' && entryBody.robotId.trim()
+    ? entryBody.robotId.trim()
+    : null;
+  if (entryRobot && currentBody.robotId && entryRobot !== currentBody.robotId) return false;
+  const entryEnv = typeof entryBody.environmentId === 'string' && entryBody.environmentId.trim()
+    ? entryBody.environmentId.trim()
+    : null;
+  if (entryEnv && currentBody.environmentId && entryEnv !== currentBody.environmentId) return false;
+  return true;
 }
 
 /**
@@ -1212,6 +1322,18 @@ export function observeEnvironmentInForegroundMind(
       );
       if (!belongsToNewBody) {
         current.parkedObjectiveSummary = null;
+      }
+    }
+    if (current.activeInnerThread && current.activeInnerThreadScope) {
+      const nextBodyScope: EmbodiedExecutionScope = {
+        sessionId: identity.sessionId ?? prev?.sessionId ?? null,
+        robotId: identity.robotId,
+        environmentId: identity.environmentId,
+        isSimulated: identity.isSimulated,
+      };
+      if (!matchesEmbodiedScope(current.activeInnerThreadScope, nextBodyScope)) {
+        current.activeInnerThread = '';
+        current.activeInnerThreadScope = null;
       }
     }
     current.environmentContext = {
@@ -1326,20 +1448,45 @@ export function buildSubconsciousCompanionContext(
   referenceNowMs?: number,
 ): SubconsciousCompanionContextSummary {
   const state = readForegroundMindState(username);
+  const envScopeMatches = Boolean(
+    currentScope
+    && state.environmentContext
+    && matchesEmbodiedScope(
+      { sessionId: state.environmentContext.sessionId, robotId: state.environmentContext.robotId },
+      currentScope,
+    ),
+  );
+  const effectiveScope: EmbodiedExecutionScope | undefined = currentScope
+    ? {
+        ...currentScope,
+        ...(currentScope.environmentId === undefined && envScopeMatches && state.environmentContext?.environmentId
+          ? { environmentId: state.environmentContext.environmentId }
+          : {}),
+        ...(currentScope.isSimulated === undefined && envScopeMatches && state.environmentContext
+          ? { isSimulated: state.environmentContext.isSimulated }
+          : {}),
+      }
+    : undefined;
+  const scopedActiveInnerThread = state.activeInnerThread
+    && (!effectiveScope
+      || !state.activeInnerThreadScope
+      || matchesEmbodiedScope(state.activeInnerThreadScope, effectiveScope))
+    ? state.activeInnerThread
+    : '';
   const scopedParked = state.parkedObjectiveSummary
-    && (!currentScope
+    && (!effectiveScope
       || matchesEmbodiedScope(
         {
           sessionId: state.parkedObjectiveSummary.sessionId ?? null,
           robotId: state.parkedObjectiveSummary.robotId ?? null,
         },
-        currentScope,
+        effectiveScope,
       ))
     ? state.parkedObjectiveSummary
     : null;
   const scopedOutcomes = (state.recentShortTermOutcomes ?? []).filter(item =>
-    !currentScope
-    || matchesEmbodiedScope({ sessionId: item.sessionId, robotId: item.robotId }, currentScope),
+    !effectiveScope
+    || matchesEmbodiedScope({ sessionId: item.sessionId, robotId: item.robotId }, effectiveScope),
   );
   const freshOvernightDream = state.recentOvernightDream
     && isFreshResidueTimestamp(state.recentOvernightDream.recordedAt, referenceNowMs, OVERNIGHT_DREAM_RESIDUE_MS)
@@ -1350,7 +1497,7 @@ export function buildSubconsciousCompanionContext(
     ? state.recentDaydream
     : null;
   return {
-    activeInnerThread: state.activeInnerThread,
+    activeInnerThread: scopedActiveInnerThread,
     affect: {
       valence: Number(state.affect.valence.toFixed(3)),
       arousal: Number(state.affect.arousal.toFixed(3)),
