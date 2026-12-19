@@ -15,10 +15,8 @@ import {
 import { createLogger } from './logger.js';
 import { eventBus, EventTypes, generateRequestId } from './infrastructure/event-bus/index.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import fs from 'node:fs';
-import path from 'node:path';
-import { systemPaths } from './path-builder.js';
 import { getNode, getNodeExecutor, materializeNodeProperties } from './nodes/index.js';
+import { writeGraphTrace } from './reasoning-loop/graph-trace-writer.js';
 import { NodeInputValidationError, type ModelOutputFeedback } from './nodes/types.js';
 import { Annotation, Command, END, START, StateGraph, interrupt, isGraphInterrupt } from '@langchain/langgraph';
 import {
@@ -37,100 +35,12 @@ import type { CheckpointTransition, DispatchIntent } from './durable-execution/t
 
 const log = createLogger('graph-pipeline');
 
-const TRACE_MAX_BYTES = 2 * 1024 * 1024;
-
 function formatThrownError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 function normalizeThrownError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error), { cause: error });
-}
-
-function sanitizeTraceError(error: unknown): string | undefined {
-  if (error === undefined || error === null) return undefined;
-  const name = error instanceof Error && error.name ? error.name : '';
-  const code = typeof (error as { code?: unknown })?.code === 'string'
-    ? String((error as { code: string }).code)
-    : '';
-  const rawMessage = formatThrownError(error).replace(/[\r\n]+/g, ' ').trim();
-  // Redact absolute filesystem/profile paths so user-private paths and payloads do not leak into global traces.
-  const redacted = rawMessage
-    .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, '[redacted-path]')
-    .replace(/[A-Za-z]:\\(?:[^\\\s"']+[\\/]?)+/g, '[redacted-path]')
-    .replace(/\{[\s\S]*\}/g, '[redacted-object]')
-    .trim();
-  const prefix = [name && name !== 'Error' ? name : '', code ? `[${code}]` : ''].filter(Boolean).join(' ');
-  const combined = prefix && !redacted.startsWith(prefix)
-    ? `${prefix}: ${redacted || 'Execution failed'}`
-    : (redacted || prefix || 'Execution failed');
-  return combined.length > 240 ? `${combined.slice(0, 237)}...` : combined;
-}
-
-/**
- * Write a graph execution trace to the NDJSON trace file.
- * This populates the trace file that graph-traces.ts reads from.
- */
-function writeGraphTrace(trace: {
-  timestamp: string;
-  mode?: string;
-  graph?: string;
-  sessionId?: string;
-  requestId?: string;
-  status: 'started' | 'completed' | 'failed';
-  durationMs?: number;
-  eventCount?: number;
-  error?: unknown;
-}): void {
-  try {
-    const traceFile = path.join(systemPaths.logs, 'graph-traces.ndjson');
-    const traceDir = path.dirname(traceFile);
-    fs.mkdirSync(traceDir, { recursive: true, mode: 0o700 });
-    try { fs.chmodSync(traceDir, 0o700); } catch {}
-
-    const sanitizedTrace = {
-      ...trace,
-      ...(trace.error !== undefined ? { error: sanitizeTraceError(trace.error) } : {}),
-    };
-    const line = JSON.stringify(sanitizedTrace) + '\n';
-    const lineBytes = Buffer.byteLength(line, 'utf8');
-
-    let needsRotate = false;
-    try {
-      const existing = fs.statSync(traceFile);
-      if (existing.isFile() && existing.size + lineBytes > TRACE_MAX_BYTES) {
-        needsRotate = true;
-      }
-    } catch (statError) {
-      if ((statError as NodeJS.ErrnoException)?.code !== 'ENOENT') throw statError;
-    }
-
-    if (needsRotate) {
-      const raw = fs.readFileSync(traceFile, 'utf8');
-      const lines = raw.split('\n').filter(Boolean);
-      const keepBudget = Math.max(0, Math.floor(TRACE_MAX_BYTES / 2) - lineBytes);
-      const kept: string[] = [];
-      let usedBytes = 0;
-      for (let i = lines.length - 1; i >= 0; i -= 1) {
-        const candidate = `${lines[i]}\n`;
-        const candidateBytes = Buffer.byteLength(candidate, 'utf8');
-        if (usedBytes + candidateBytes > keepBudget) break;
-        kept.push(candidate);
-        usedBytes += candidateBytes;
-      }
-      kept.reverse();
-      kept.push(line);
-      const tmpFile = `${traceFile}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmpFile, kept.join(''), { encoding: 'utf8', mode: 0o600 });
-      try { fs.chmodSync(tmpFile, 0o600); } catch {}
-      fs.renameSync(tmpFile, traceFile);
-    } else {
-      fs.appendFileSync(traceFile, line, { encoding: 'utf8', mode: 0o600 });
-      try { fs.chmodSync(traceFile, 0o600); } catch {}
-    }
-  } catch (error) {
-    console.error('[graph-executor] Failed to write trace:', error);
-  }
 }
 
 export type ExecutionStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'skipped' | 'failed';
@@ -189,74 +99,39 @@ function identifyBackEdges(graph: SvelteFlowGraph): Set<string> {
   );
 }
 
-/**
- * Topological sort for determining execution order
- * Supports bounded re-entry through explicitly declared loop edges.
- */
+/** Topological sort for execution order, excluding explicit loop back-edges. */
 function topologicalSort(graph: SvelteFlowGraph): string[] {
   const nodeIds = graph.nodes.map(n => n.id);
-  const adjacencyList = new Map<string, string[]>();
-  const inDegree = new Map<string, number>();
-
-  // Explicit loop edges are excluded from the acyclic schedule.
+  const adjacencyList = new Map<string, string[]>(nodeIds.map(id => [id, []]));
+  const inDegree = new Map<string, number>(nodeIds.map(id => [id, 0]));
   const backEdges = identifyBackEdges(graph);
-
-  // Initialize
-  nodeIds.forEach(id => {
-    adjacencyList.set(id, []);
-    inDegree.set(id, 0);
-  });
-
   const addDependency = (source: string, target: string): void => {
     const neighbors = adjacencyList.get(source);
     if (!neighbors || neighbors.includes(target)) return;
     neighbors.push(target);
     inDegree.set(target, (inDegree.get(target) || 0) + 1);
   };
-
-  // Build data/control dependencies, excluding explicit loop edges.
-  graph.edges.forEach(edge => {
-    const edgeKey = getEdgeKey(edge);
-    if (!backEdges.has(edgeKey)) {
-      addDependency(edge.source, edge.target);
-    }
-  });
-
-  // Cross-node activation conditions are explicit control dependencies.
-  graph.nodes.forEach(node => {
-    node.data.activation?.when?.forEach(condition => {
-      addDependency(condition.nodeId, node.id);
-    });
-  });
-
-  // Find nodes with no incoming edges
+  for (const edge of graph.edges) {
+    if (!backEdges.has(getEdgeKey(edge))) addDependency(edge.source, edge.target);
+  }
+  for (const node of graph.nodes) {
+    for (const condition of node.data.activation?.when ?? []) addDependency(condition.nodeId, node.id);
+  }
   const queue: string[] = [];
-  inDegree.forEach((degree, nodeId) => {
-    if (degree === 0) {
-      queue.push(nodeId);
-    }
-  });
-
+  for (const [nodeId, degree] of inDegree) { if (degree === 0) queue.push(nodeId); }
   const sorted: string[] = [];
   while (queue.length > 0) {
     const nodeId = queue.shift()!;
     sorted.push(nodeId);
-
-    adjacencyList.get(nodeId)?.forEach(neighbor => {
-      const newDegree = (inDegree.get(neighbor) || 0) - 1;
-      inDegree.set(neighbor, newDegree);
-      if (newDegree === 0) {
-        queue.push(neighbor);
-      }
-    });
+    for (const neighbor of adjacencyList.get(nodeId) ?? []) {
+      const next = (inDegree.get(neighbor) || 0) - 1;
+      inDegree.set(neighbor, next);
+      if (next === 0) queue.push(neighbor);
+    }
   }
-
-  // Check for cycles (excluding allowed back-edges)
   if (sorted.length !== nodeIds.length) {
-    const missing = nodeIds.filter(id => !sorted.includes(id));
-    throw new Error(`Graph contains invalid cycles. Missing nodes: ${missing.join(', ')}`);
+    throw new Error(`Graph contains invalid cycles. Missing nodes: ${nodeIds.filter(id => !sorted.includes(id)).join(', ')}`);
   }
-
   return sorted;
 }
 
@@ -305,6 +180,7 @@ function getNodeReadiness(
   node: SvelteFlowNode,
   graph: SvelteFlowGraph,
   executionState: Map<string, NodeExecutionState>,
+  incomingEdgesByNode?: Map<string, SvelteFlowEdge[]>,
 ): NodeReadiness {
   const definition = getNode(node.data.nodeType);
   if (!definition) {
@@ -326,7 +202,7 @@ function getNodeReadiness(
     }
   }
 
-  const incomingEdges = graph.edges.filter(edge => edge.target === node.id);
+  const incomingEdges = incomingEdgesByNode?.get(node.id) ?? graph.edges.filter(edge => edge.target === node.id);
   const activeEdges = incomingEdges.filter(edge => isEdgeActive(edge, executionState));
   const inputs: Record<string, any> = {};
   const activeInputHandles = new Set<string>();
@@ -365,9 +241,11 @@ async function executeNode(
   executionState: Map<string, NodeExecutionState>,
   inputs: Record<string, any>,
   contextData: Record<string, any>,
-  eventHandler?: ExecutionEventHandler
+  eventHandler?: ExecutionEventHandler,
+  topology?: CachedGraphTopology,
+  nodesById?: Map<string, SvelteFlowNode>,
 ): Promise<void> {
-  const node = graph.nodes.find(n => n.id === nodeId);
+  const node = nodesById?.get(nodeId) ?? graph.nodes.find(n => n.id === nodeId);
   if (!node) {
     throw new Error(`Node ${nodeId} not found in graph`);
   }
@@ -402,31 +280,35 @@ async function executeNode(
   }
 
   try {
-    // Execute the node based on its type
-    const describeNode = (source: SvelteFlowNode) => ({
-      id: source.id, type: source.data.nodeType, label: source.data.label,
-      name: getNode(source.data.nodeType)?.name,
-      description: getNode(source.data.nodeType)?.description,
-    });
-    const graphNode = {
+    // Build graphNode view using precomputed static topology descriptors when available.
+    const staticMeta = topology?.staticNodeMetaById.get(nodeId);
+    const graphNode = staticMeta ? {
       graphName: graph.name,
       graphDescription: graph.description,
-      ...describeNode(node),
-      inputs: graph.edges.filter(edge => edge.target === nodeId).map(edge => {
-        const source = graph.nodes.find(candidate => candidate.id === edge.source)!;
-        const recorded = executionState.get(edge.source);
+      id: staticMeta.id,
+      type: staticMeta.type,
+      label: node.data.label,
+      name: staticMeta.name,
+      description: staticMeta.description,
+      inputs: staticMeta.inputs.map(desc => {
+        const recorded = executionState.get(desc.sourceId);
         return {
-          edgeId: edge.id, input: edge.targetHandle, output: edge.sourceHandle,
-          source: describeNode(source),
-          outputDescription: getNode(source.data.nodeType)?.outputs.find(slot => slot.name === edge.sourceHandle.split('.')[0])?.description,
-          active: isEdgeActive(edge, executionState), kind: edge.data?.kind ?? 'data',
+          edgeId: desc.edgeId, input: desc.input, output: desc.output,
+          source: { id: desc.sourceId, type: desc.sourceNodeType, label: nodesById?.get(desc.sourceId)?.data.label, name: desc.sourceName, description: desc.sourceDescription },
+          outputDescription: desc.outputDescription,
+          active: isEdgeActive(desc.edge, executionState), kind: desc.kind,
           status: recorded?.status ?? 'pending',
           startedAt: recorded?.startTime, endedAt: recorded?.endTime,
-          durationMs: recorded?.endTime !== undefined && recorded.startTime !== undefined
-            ? recorded.endTime - recorded.startTime : undefined,
+          durationMs: recorded?.endTime !== undefined && recorded.startTime !== undefined ? recorded.endTime - recorded.startTime : undefined,
           skipReason: recorded?.skipReason, error: recorded?.error?.message,
         };
       }),
+    } : {
+      graphName: graph.name,
+      graphDescription: graph.description,
+      id: node.id, type: nodeType, label: node.data.label,
+      name: getNode(nodeType)?.name, description: getNode(nodeType)?.description,
+      inputs: [],
     };
     const outputs = await executeNodeByType(node, inputs, { ...contextData, graphNode });
 
@@ -640,11 +522,30 @@ function getDirectPerIterationOnlyTargets(
   return perIterTargets;
 }
 
-/**
- * Get nodes reachable from a loop source's explicit re-entry edge (including
- * `activation.when` dependents inside the loop body), excluding post-loop
- * output path sinks and direct per-iteration-only leaves of the loop source.
- */
+function collectDownstream(
+  seeds: readonly string[],
+  graph: SvelteFlowGraph,
+  backEdges: Set<string>,
+  activationDependents: Map<string, string[]>,
+  excluded: ReadonlySet<string>,
+): string[] {
+  const visited = new Set<string>();
+  const queue = [...seeds];
+  while (queue.length > 0) {
+    const nodeId = queue.shift()!;
+    if (visited.has(nodeId) || excluded.has(nodeId)) continue;
+    visited.add(nodeId);
+    for (const edge of graph.edges) {
+      if (edge.source === nodeId && !excluded.has(edge.target) && !backEdges.has(getEdgeKey(edge))) queue.push(edge.target);
+    }
+    for (const dependentId of activationDependents.get(nodeId) ?? []) {
+      if (!excluded.has(dependentId)) queue.push(dependentId);
+    }
+  }
+  return Array.from(visited);
+}
+
+/** Nodes reachable from a loop source's explicit re-entry edge, excluding post-loop sinks and direct perIteration leaves. */
 function getLoopNodes(
   loopSourceId: string,
   graph: SvelteFlowGraph,
@@ -652,63 +553,15 @@ function getLoopNodes(
   outputPathNodes: readonly string[] = [],
   activationDependents: Map<string, string[]> = getActivationDependents(graph),
 ): string[] {
-  const loopTargets: string[] = [];
-
-  // Find all re-entry edges from this source.
-  graph.edges.forEach(edge => {
-    if (edge.source === loopSourceId) {
-      const edgeKey = getEdgeKey(edge);
-      if (backEdges.has(edgeKey)) {
-        loopTargets.push(edge.target);
-      }
-    }
-  });
-
+  const loopTargets = graph.edges
+    .filter(edge => edge.source === loopSourceId && backEdges.has(getEdgeKey(edge)))
+    .map(edge => edge.target);
   if (loopTargets.length === 0) return [];
-
-  const excluded = new Set<string>([
-    loopSourceId,
-    ...outputPathNodes,
-    ...getDirectPerIterationOnlyTargets(loopSourceId, graph, backEdges),
-  ]);
-
-  // Find all nodes between the loop target and source (the loop body),
-  // excluding post-loop output sinks that happen to share an upstream edge.
-  const loopBody = new Set<string>();
-  const visited = new Set<string>();
-  const queue = [...loopTargets];
-
-  while (queue.length > 0) {
-    const nodeId = queue.shift()!;
-    if (visited.has(nodeId) || excluded.has(nodeId)) continue;
-
-    visited.add(nodeId);
-    loopBody.add(nodeId);
-
-    // Find downstream nodes via non-back edges and activation.when dependencies
-    graph.edges.forEach(edge => {
-      if (edge.source === nodeId && !excluded.has(edge.target)) {
-        const edgeKey = getEdgeKey(edge);
-        if (!backEdges.has(edgeKey)) {
-          queue.push(edge.target);
-        }
-      }
-    });
-    for (const dependentId of activationDependents.get(nodeId) ?? []) {
-      if (!excluded.has(dependentId)) {
-        queue.push(dependentId);
-      }
-    }
-  }
-
-  return Array.from(loopBody);
+  const excluded = new Set<string>([loopSourceId, ...outputPathNodes, ...getDirectPerIterationOnlyTargets(loopSourceId, graph, backEdges)]);
+  return collectDownstream(loopTargets, graph, backEdges, activationDependents, excluded);
 }
 
-/**
- * Get nodes downstream of a loop source via non-loop, non-perIteration edges
- * and `activation.when` dependencies (the post-loop output path).
- * These nodes receive data when the loop exits.
- */
+/** Nodes downstream of a loop source via non-loop, non-perIteration edges and activation.when dependencies. */
 function getOutputPathNodes(
   loopSourceId: string,
   graph: SvelteFlowGraph,
@@ -716,61 +569,17 @@ function getOutputPathNodes(
   activationDependents: Map<string, string[]> = getActivationDependents(graph),
 ): string[] {
   const perIterOnlyTargets = getDirectPerIterationOnlyTargets(loopSourceId, graph, backEdges);
-  const outputTargets: string[] = [];
-
-  // Find all non-loop, non-perIteration edges from this source (these are post-loop output paths).
-  graph.edges.forEach(edge => {
-    if (edge.source === loopSourceId) {
-      const edgeKey = getEdgeKey(edge);
-      if (!backEdges.has(edgeKey) && !isPerIterationEdge(edge)) {
-        outputTargets.push(edge.target);
-      }
-    }
-  });
-
-  // Include nodes gated via activation.when on this loop source unless they are
-  // attached solely via a perIteration edge (e.g., mid-loop perIteration sinks).
+  const outputTargets = graph.edges
+    .filter(edge => edge.source === loopSourceId && !backEdges.has(getEdgeKey(edge)) && !isPerIterationEdge(edge))
+    .map(edge => edge.target);
   for (const dependentId of activationDependents.get(loopSourceId) ?? []) {
-    if (!perIterOnlyTargets.has(dependentId)) {
-      outputTargets.push(dependentId);
-    }
+    if (!perIterOnlyTargets.has(dependentId)) outputTargets.push(dependentId);
   }
-
   if (outputTargets.length === 0) return [];
-
-  // Find all downstream nodes from output targets (following edges and activation.when)
-  const outputPath = new Set<string>();
-  const visited = new Set<string>();
-  const queue = [...outputTargets];
-
-  while (queue.length > 0) {
-    const nodeId = queue.shift()!;
-    if (visited.has(nodeId) || nodeId === loopSourceId) continue;
-
-    visited.add(nodeId);
-    outputPath.add(nodeId);
-
-    // Find downstream nodes
-    graph.edges.forEach(edge => {
-      if (edge.source === nodeId) {
-        const edgeKey = getEdgeKey(edge);
-        if (!backEdges.has(edgeKey)) {
-          queue.push(edge.target);
-        }
-      }
-    });
-    for (const dependentId of activationDependents.get(nodeId) ?? []) {
-      queue.push(dependentId);
-    }
-  }
-
-  return Array.from(outputPath);
+  return collectDownstream(outputTargets, graph, backEdges, activationDependents, new Set([loopSourceId]));
 }
 
-/**
- * Get leaf/isolated side-effect nodes attached to a loop source via `edge.data.perIteration === true`
- * that do not flow into terminal post-loop output nodes or re-enter the loop body.
- */
+/** Leaf/isolated side-effect nodes attached via edge.data.perIteration === true that never touch loop or output nodes. */
 function getPerIterationNodes(
   loopSourceId: string,
   graph: SvelteFlowGraph,
@@ -779,17 +588,12 @@ function getPerIterationNodes(
   outputPathNodes: readonly string[],
   activationDependents: Map<string, string[]> = getActivationDependents(graph),
 ): string[] {
-  const perIterTargets: string[] = [];
-  graph.edges.forEach(edge => {
-    if (edge.source === loopSourceId && !backEdges.has(getEdgeKey(edge)) && isPerIterationEdge(edge)) {
-      perIterTargets.push(edge.target);
-    }
-  });
+  const perIterTargets = graph.edges
+    .filter(edge => edge.source === loopSourceId && !backEdges.has(getEdgeKey(edge)) && isPerIterationEdge(edge))
+    .map(edge => edge.target);
   if (perIterTargets.length === 0) return [];
-
   const forbidden = new Set<string>([loopSourceId, ...loopNodes, ...outputPathNodes]);
   const perIterSet = new Set<string>();
-
   for (const target of perIterTargets) {
     if (forbidden.has(target)) continue;
     const subgraph = new Set<string>();
@@ -797,26 +601,16 @@ function getPerIterationNodes(
     let touchesForbidden = false;
     while (queue.length > 0) {
       const nodeId = queue.shift()!;
-      if (forbidden.has(nodeId)) {
-        touchesForbidden = true;
-        break;
-      }
+      if (forbidden.has(nodeId)) { touchesForbidden = true; break; }
       if (subgraph.has(nodeId)) continue;
       subgraph.add(nodeId);
-      graph.edges.forEach(edge => {
-        if (edge.source === nodeId && !backEdges.has(getEdgeKey(edge))) {
-          queue.push(edge.target);
-        }
-      });
-      for (const dependentId of activationDependents.get(nodeId) ?? []) {
-        queue.push(dependentId);
+      for (const edge of graph.edges) {
+        if (edge.source === nodeId && !backEdges.has(getEdgeKey(edge))) queue.push(edge.target);
       }
+      for (const dependentId of activationDependents.get(nodeId) ?? []) queue.push(dependentId);
     }
-    if (!touchesForbidden) {
-      subgraph.forEach(id => perIterSet.add(id));
-    }
+    if (!touchesForbidden) subgraph.forEach(id => perIterSet.add(id));
   }
-
   return Array.from(perIterSet);
 }
 
@@ -900,6 +694,7 @@ interface PregelScratchpadLike {
 
 interface GraphInvocationContext {
   graph: SvelteFlowGraph;
+  nodesById: Map<string, SvelteFlowNode>;
   contextData: Record<string, any>;
   eventHandler?: ExecutionEventHandler;
   signal?: AbortSignal;
@@ -975,10 +770,10 @@ function buildScheduleGraph() {
     const invocation = invocationStorage.getStore();
     if (!invocation) throw new Error('Graph schedule node invoked outside an active graph execution');
     const {
-      graph, contextData, eventHandler, signal, durable, readExecution,
+      graph, nodesById, contextData, eventHandler, signal, durable, readExecution,
       executionState, graphState, requestId, topology,
     } = invocation;
-    const { executionOrder, outgoingLoopEdgesByNode, loopNodesBySource, outputPathNodesBySource, perIterationNodesBySource } = topology;
+    const { executionOrder, incomingEdgesByNode, outgoingLoopEdgesByNode, loopNodesBySource, outputPathNodesBySource, perIterationNodesBySource } = topology;
     const maxLoopIterations = graph.scheduler.maxLoopIterations;
 
     signal?.throwIfAborted();
@@ -1004,10 +799,10 @@ function buildScheduleGraph() {
     while (executionQueue.length) {
       signal?.throwIfAborted();
       const nodeId = executionQueue.shift()!;
-      const node = graph.nodes.find(n => n.id === nodeId);
+      const node = nodesById.get(nodeId);
       if (!node) throw new Error(`Node ${nodeId} not found in graph`);
       graphState.currentNodeId = nodeId;
-      const readiness = getNodeReadiness(node, graph, executionState);
+      const readiness = getNodeReadiness(node, graph, executionState, incomingEdgesByNode);
       if (!node.data.muted && readiness.ready) {
         selected = { node, inputs: readiness.inputs };
         break;
@@ -1109,59 +904,56 @@ function buildScheduleGraph() {
         return dispatch;
       },
       callGraph: async (childGraph, childContext) => {
+        const childInvocationId = `${occurrenceId}:child:${childIndex++}`;
         const runtimeConfigurable = runtimeConfig?.configurable as Record<string, any> | undefined;
         const parentScratchpad = runtimeConfigurable?.['__pregel_scratchpad'] as PregelScratchpadLike | undefined;
         let childConfig: CheckpointConfig | undefined = runtimeConfig;
+        let savedChild: CheckpointTuple | undefined;
         if (runtimeConfigurable && parentScratchpad && invocation.checkpointer) {
-          const baseNamespace = typeof runtimeConfigurable.checkpoint_ns === 'string'
-            ? runtimeConfigurable.checkpoint_ns
-            : '';
-          const subgraphCounter = typeof parentScratchpad.subgraphCounter === 'number'
-            ? parentScratchpad.subgraphCounter
-            : 0;
-          const childNamespace = subgraphCounter > 0
-            ? `${baseNamespace}|${subgraphCounter}`
-            : baseNamespace;
-          const savedChild = await invocation.checkpointer.getTuple({
-            configurable: {
-              thread_id: durable.lease.executionId,
-              checkpoint_ns: childNamespace,
-            },
+          const baseNamespace = typeof runtimeConfigurable.checkpoint_ns === 'string' ? runtimeConfigurable.checkpoint_ns : '';
+          const subgraphCounter = typeof parentScratchpad.subgraphCounter === 'number' ? parentScratchpad.subgraphCounter : 0;
+          const childNamespace = subgraphCounter > 0 ? `${baseNamespace}|${subgraphCounter}` : baseNamespace;
+          savedChild = await invocation.checkpointer.getTuple({
+            configurable: { thread_id: durable.lease.executionId, checkpoint_ns: childNamespace },
           });
           const savedChildQueue = (savedChild?.checkpoint?.channel_values as { queue?: unknown } | undefined)?.queue;
           const isChildResuming = Boolean(
-            savedChild && (
-              savedChild.pendingWrites?.some(([, channel]) => channel === '__interrupt__')
-              || (Array.isArray(savedChildQueue) && savedChildQueue.length > 0)
-            ),
+            savedChild && (savedChild.pendingWrites?.some(([, channel]) => channel === '__interrupt__') || (Array.isArray(savedChildQueue) && savedChildQueue.length > 0)),
           );
           if (!isChildResuming && parentScratchpad.nullResume !== undefined) {
-            // A brand-new or already-completed child graph has no pending
-            // interrupt to resume. Passing an unconsumed parent nullResume into
-            // PregelLoop._first() causes LangGraph to issue putWrites against an
-            // ephemeral emptyCheckpoint (stale checkpoint conflict) or a settled
-            // child checkpoint. Isolate nullResume while preserving subgraphCounter.
-            const isolatedScratchpad: PregelScratchpadLike = {
-              ...parentScratchpad,
-              nullResume: undefined,
-            };
+            // Isolate unconsumed parent nullResume on a fresh/settled child while preserving subgraphCounter.
+            const isolatedScratchpad: PregelScratchpadLike = { ...parentScratchpad, nullResume: undefined };
             parentScratchpad.subgraphCounter = subgraphCounter + 1;
-            childConfig = {
-              ...runtimeConfig,
-              configurable: {
-                ...runtimeConfigurable,
-                __pregel_scratchpad: isolatedScratchpad,
-              },
-            };
+            childConfig = { ...runtimeConfig, configurable: { ...runtimeConfigurable, __pregel_scratchpad: isolatedScratchpad } };
           }
         }
-        const child = await executeGraph(childGraph, childContext, eventHandler, childContext.abortSignal ?? signal, {
-          store: durable.store, lease: durable.lease, afterCheckpoint: durable.afterCheckpoint,
-          checkpointNamespace: durable.checkpointNamespace,
-          config: childConfig, invocationId: `${occurrenceId}:child:${childIndex++}`,
-        });
+        let child: GraphExecutionState;
+        const effectiveChildGraph = durable.store.graphSnapshot(durable.lease.executionId, childInvocationId) ?? childGraph;
+        const childTopology = (!savedChild && !durable.afterCheckpoint && !durable.externalChild && !childContext.environmentConversationWork)
+          ? getValidatedGraphTopology(effectiveChildGraph)
+          : undefined;
+        if (childTopology?.inlineLeafEligible) {
+          child = await executeInlineLeafChildGraph({
+            childGraph: effectiveChildGraph,
+            childTopology,
+            childContext,
+            childInvocationId,
+            parentInvocation: invocation,
+            durable,
+            parentExecution: nodeExecution!,
+            dispatches,
+            signal: childContext.abortSignal ?? signal,
+            eventHandler,
+          });
+        } else {
+          child = await executeGraph(effectiveChildGraph, childContext, eventHandler, childContext.abortSignal ?? signal, {
+            store: durable.store, lease: durable.lease, afterCheckpoint: durable.afterCheckpoint,
+            checkpointNamespace: durable.checkpointNamespace,
+            config: childConfig, invocationId: childInvocationId,
+          });
+        }
         if (child.status === 'failed') throw child.error ?? [...child.nodes.values()].find(node => node.error)?.error
-          ?? new Error(`Child graph ${childGraph.name} failed`);
+          ?? new Error(`Child graph ${effectiveChildGraph.name} failed`);
         if (typeof parentScratchpad?.nullResume === 'string') {
           const resumedEvent = durable.store.findEvent(durable.lease.executionId, parentScratchpad.nullResume);
           if (resumedEvent && resumedEvent.sequence <= cursor.consumedSequence) {
@@ -1224,7 +1016,7 @@ function buildScheduleGraph() {
     const previousCursor = invocation.activeCursor;
     invocation.activeCursor = cursor;
     try {
-      await executeNode(nodeId, graph, executionState, inputs, nodeContext, eventHandler);
+      await executeNode(nodeId, graph, executionState, inputs, nodeContext, eventHandler, topology, nodesById);
       upsertedIds.add(nodeId);
     } catch (error) {
       signal?.throwIfAborted();
@@ -1340,10 +1132,36 @@ function buildScheduleGraph() {
 
 type CompiledScheduleProgram = ReturnType<ReturnType<typeof buildScheduleGraph>['compile']>;
 
+interface StaticInputEdgeDescriptor {
+  edge: SvelteFlowEdge;
+  edgeId: string;
+  input: string;
+  output: string;
+  sourceId: string;
+  sourceNodeType: string;
+  sourceName?: string;
+  sourceDescription?: string;
+  outputDescription?: string;
+  kind: string;
+}
+
+interface StaticNodeDescriptor {
+  id: string;
+  type: string;
+  name?: string;
+  description?: string;
+  inputs: StaticInputEdgeDescriptor[];
+}
+
 interface CachedGraphTopology {
   topologyHash: string;
   backEdges: Set<string>;
   executionOrder: string[];
+  incomingEdgesByNode: Map<string, SvelteFlowEdge[]>;
+  staticNodeMetaById: Map<string, StaticNodeDescriptor>;
+  nodeTypes: Set<string>;
+  validatedGraphHashes: Set<string>;
+  inlineLeafEligible: boolean;
   outgoingLoopEdgesByNode: Map<string, SvelteFlowEdge[]>;
   loopNodesBySource: Map<string, string[]>;
   outputPathNodesBySource: Map<string, string[]>;
@@ -1352,6 +1170,14 @@ interface CachedGraphTopology {
   durableProgram: CompiledScheduleProgram;
 }
 
+/** Proven zero-wait deterministic leaf node types eligible for atomic inline child execution. */
+const ZERO_WAIT_LEAF_NODE_TYPES = new Set<string>([
+  'environment_conversation_result', 'conversation_buffer', 'memory_capture',
+  'environment_send_text', 'stream_writer', 'tts',
+  'inner_dialogue_buffer', 'inner_dialogue_saver', 'image_output',
+  'robot_status_out', 'text_input', 'thinking_stripper',
+]);
+
 const COMPILED_TOPOLOGY_CACHE_LIMIT = 256;
 const compiledTopologyCache = new Map<string, CachedGraphTopology>();
 let compiledTopologyHits = 0;
@@ -1359,55 +1185,94 @@ let compiledTopologyCompilations = 0;
 
 /** @internal Read-only cache statistics for topology caching regression tests. */
 export function getCompiledTopologyCacheStats(): { size: number; hits: number; compilations: number } {
-  return {
-    size: compiledTopologyCache.size,
-    hits: compiledTopologyHits,
-    compilations: compiledTopologyCompilations,
-  };
+  return { size: compiledTopologyCache.size, hits: compiledTopologyHits, compilations: compiledTopologyCompilations };
 }
 
 function graphTopologyHash(graph: SvelteFlowGraph): string {
   return contentHash({
     name: graph.name,
     scheduler: graph.scheduler,
-    nodes: graph.nodes.map(node => ({
-      id: node.id,
-      nodeType: node.data.nodeType,
-      muted: Boolean(node.data.muted),
-      activation: node.data.activation,
-    })),
-    edges: graph.edges.map(edge => ({
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      sourceHandle: edge.sourceHandle,
-      targetHandle: edge.targetHandle,
-      data: edge.data,
-    })),
+    nodes: graph.nodes.map(node => ({ id: node.id, nodeType: node.data.nodeType, muted: Boolean(node.data.muted), activation: node.data.activation })),
+    edges: graph.edges.map(edge => ({ id: edge.id, source: edge.source, target: edge.target, sourceHandle: edge.sourceHandle, targetHandle: edge.targetHandle, data: edge.data })),
   });
 }
 
-function getCompiledGraphTopology(graph: SvelteFlowGraph): CachedGraphTopology {
+function getValidatedGraphTopology(graph: SvelteFlowGraph): CachedGraphTopology {
+  if (!graph || typeof graph !== 'object' || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !graph.scheduler || typeof graph.scheduler !== 'object') {
+    validateSvelteFlowGraph(graph);
+  }
   const topologyHash = graphTopologyHash(graph);
+  const validationHash = contentHash({ version: graph.version, format: graph.format, scheduler: graph.scheduler, nodes: graph.nodes, edges: graph.edges });
   const cached = compiledTopologyCache.get(topologyHash);
   if (cached) {
+    let allRegistered = true;
+    for (const nodeType of cached.nodeTypes) {
+      if (!getNode(nodeType)) { allRegistered = false; break; }
+    }
+    if (!allRegistered || !cached.validatedGraphHashes.has(validationHash)) {
+      validateSvelteFlowGraph(graph);
+      if (cached.validatedGraphHashes.size >= 32) {
+        const oldest = cached.validatedGraphHashes.values().next().value;
+        if (oldest !== undefined) cached.validatedGraphHashes.delete(oldest);
+      }
+      cached.validatedGraphHashes.add(validationHash);
+    }
     compiledTopologyHits += 1;
     return cached;
   }
 
+  validateSvelteFlowGraph(graph);
   const backEdges = identifyBackEdges(graph);
   const executionOrder = topologicalSort(graph);
+  const incomingEdgesByNode = new Map<string, SvelteFlowEdge[]>();
   const outgoingLoopEdgesByNode = new Map<string, SvelteFlowEdge[]>();
   const loopNodesBySource = new Map<string, string[]>();
   const outputPathNodesBySource = new Map<string, string[]>();
   const perIterationNodesBySource = new Map<string, string[]>();
+  const nodeById = new Map<string, SvelteFlowNode>(graph.nodes.map(n => [n.id, n]));
+  const nodeTypes = new Set<string>(graph.nodes.map(n => n.data.nodeType));
 
   for (const edge of graph.edges) {
-    if (edge.data?.loop !== true) continue;
-    const list = outgoingLoopEdgesByNode.get(edge.source) ?? [];
-    list.push(edge);
-    outgoingLoopEdgesByNode.set(edge.source, list);
+    const incoming = incomingEdgesByNode.get(edge.target) ?? [];
+    incoming.push(edge);
+    incomingEdgesByNode.set(edge.target, incoming);
+    if (edge.data?.loop === true) {
+      const list = outgoingLoopEdgesByNode.get(edge.source) ?? [];
+      list.push(edge);
+      outgoingLoopEdgesByNode.set(edge.source, list);
+    }
   }
+
+  const staticNodeMetaById = new Map<string, StaticNodeDescriptor>();
+  for (const node of graph.nodes) {
+    const def = getNode(node.data.nodeType);
+    const incoming = incomingEdgesByNode.get(node.id) ?? [];
+    staticNodeMetaById.set(node.id, {
+      id: node.id,
+      type: node.data.nodeType,
+      name: def?.name,
+      description: def?.description,
+      inputs: incoming.map(edge => {
+        const source = nodeById.get(edge.source)!;
+        const sourceDef = getNode(source.data.nodeType);
+        const outputName = edge.sourceHandle.split('.')[0];
+        return {
+          edge, edgeId: edge.id, input: edge.targetHandle, output: edge.sourceHandle,
+          sourceId: source.id, sourceNodeType: source.data.nodeType,
+          sourceName: sourceDef?.name, sourceDescription: sourceDef?.description,
+          outputDescription: sourceDef?.outputs.find(slot => slot.name === outputName)?.description,
+          kind: edge.data?.kind ?? 'data',
+        };
+      }),
+    });
+  }
+
+  const inlineLeafEligible = backEdges.size === 0
+    && !graph.scheduler.eventInputNodeId
+    && graph.nodes.every(node => {
+      const def = getNode(node.data.nodeType);
+      return Boolean(def && !def.execution.modelOutput && !def.execution.eventInput && ZERO_WAIT_LEAF_NODE_TYPES.has(def.id));
+    });
 
   const activationDependents = getActivationDependents(graph);
   for (const loopSourceId of outgoingLoopEdgesByNode.keys()) {
@@ -1417,10 +1282,9 @@ function getCompiledGraphTopology(graph: SvelteFlowGraph): CachedGraphTopology {
     const sortedLoopNodes = executionOrder.filter(id => loopNodeSet.has(id));
     const perIterationNodes = getPerIterationNodes(loopSourceId, graph, backEdges, sortedLoopNodes, outputPathNodes, activationDependents);
     const perIterationSet = new Set(perIterationNodes);
-    const sortedPerIterationNodes = executionOrder.filter(id => perIterationSet.has(id));
     loopNodesBySource.set(loopSourceId, sortedLoopNodes);
     outputPathNodesBySource.set(loopSourceId, outputPathNodes);
-    perIterationNodesBySource.set(loopSourceId, sortedPerIterationNodes);
+    perIterationNodesBySource.set(loopSourceId, executionOrder.filter(id => perIterationSet.has(id)));
   }
 
   const directProgram = buildScheduleGraph().compile();
@@ -1428,15 +1292,10 @@ function getCompiledGraphTopology(graph: SvelteFlowGraph): CachedGraphTopology {
   compiledTopologyCompilations += 1;
 
   const entry: CachedGraphTopology = {
-    topologyHash,
-    backEdges,
-    executionOrder,
-    outgoingLoopEdgesByNode,
-    loopNodesBySource,
-    outputPathNodesBySource,
-    perIterationNodesBySource,
-    directProgram,
-    durableProgram,
+    topologyHash, backEdges, executionOrder, incomingEdgesByNode, staticNodeMetaById,
+    nodeTypes, validatedGraphHashes: new Set([validationHash]), inlineLeafEligible,
+    outgoingLoopEdgesByNode, loopNodesBySource, outputPathNodesBySource, perIterationNodesBySource,
+    directProgram, durableProgram,
   };
   if (compiledTopologyCache.size >= COMPILED_TOPOLOGY_CACHE_LIMIT) {
     const oldestKey = compiledTopologyCache.keys().next().value;
@@ -1444,6 +1303,116 @@ function getCompiledGraphTopology(graph: SvelteFlowGraph): CachedGraphTopology {
   }
   compiledTopologyCache.set(topologyHash, entry);
   return entry;
+}
+
+/**
+ * Execute a proven zero-wait deterministic leaf child graph inline under the
+ * parent node's single atomic checkpoint transaction (e.g. deliver-reply ->
+ * environment-conversation-mode.json), avoiding redundant per-node SQLite
+ * checkpoints and macrotask yields while preserving pinGraph, dispatches,
+ * occurrenceId idempotency, and event/trace reporting.
+ */
+async function executeInlineLeafChildGraph(params: {
+  childGraph: SvelteFlowGraph;
+  childTopology: CachedGraphTopology;
+  childContext: Record<string, any>;
+  childInvocationId: string;
+  parentInvocation: GraphInvocationContext;
+  durable: DurableGraphOptions;
+  parentExecution: GraphNodeExecution;
+  dispatches: DispatchIntent[];
+  signal?: AbortSignal;
+  eventHandler?: ExecutionEventHandler;
+}): Promise<GraphExecutionState> {
+  const { childGraph, childTopology, childContext, childInvocationId, parentInvocation, durable, parentExecution, dispatches, eventHandler } = params;
+  if (parentInvocation.callStack.has(childTopology.topologyHash)) {
+    throw new Error(`Recursive workflow_call cycle detected for graph "${childGraph.name}"`);
+  }
+  durable.store.pinGraph(durable.lease, childInvocationId, executionDefinition(childGraph), childGraph);
+  durable.store.assertLease(durable.lease);
+
+  const executionState = new Map<string, NodeExecutionState>();
+  const graphState: GraphExecutionState = {
+    nodes: executionState, startTime: Date.now(), status: 'running',
+    executionId: durable.lease.executionId, executedGraph: childGraph,
+  };
+  const requestId = childContext.requestId || generateRequestId();
+  const { sessionId, userId } = childContext;
+  writeGraphTrace({ timestamp: new Date().toISOString(), mode: childGraph.cognitiveMode, graph: childGraph.name, sessionId, requestId, status: 'started' });
+  eventBus.emit('graph', EventTypes.GRAPH_EXECUTION_STARTED, {
+    graphName: childGraph.name, graphVersion: childGraph.version,
+    nodeCount: childGraph.nodes.length, edgeCount: childGraph.edges.length, cognitiveMode: childGraph.cognitiveMode,
+  }, { requestId, sessionId, userId });
+
+  const sourceSignal = params.signal;
+  let signal = sourceSignal;
+  let forwardAbort: (() => void) | undefined;
+  try {
+    if (sourceSignal) {
+      const controller = new AbortController();
+      forwardAbort = () => controller.abort(executionAbortError(sourceSignal.reason));
+      sourceSignal.addEventListener('abort', forwardAbort, { once: true });
+      if (sourceSignal.aborted) forwardAbort();
+      signal = controller.signal;
+    }
+    const nodesById = new Map<string, SvelteFlowNode>(childGraph.nodes.map(n => [n.id, n]));
+    let totalExecutions = 0;
+    for (const nodeId of childTopology.executionOrder) {
+      signal?.throwIfAborted();
+      durable.store.assertLease(durable.lease);
+      if (durable.store.get(durable.lease.executionId).cancelledAt !== null) throw new DOMException('Graph execution cancelled', 'AbortError');
+      const node = nodesById.get(nodeId);
+      if (!node) throw new Error(`Node ${nodeId} not found in graph`);
+      graphState.currentNodeId = nodeId;
+      const readiness = getNodeReadiness(node, childGraph, executionState, childTopology.incomingEdgesByNode);
+      if (node.data.muted || !readiness.ready) {
+        skipNode(node, executionState, readiness.inputs, node.data.muted ? 'Muted by graph configuration' : readiness.reason || 'Node was not activated', eventHandler);
+        continue;
+      }
+      const childOccurrenceId = `${durable.lease.executionId}:${contentHash([durable.lease.executionId, childInvocationId, nodeId, 1])}`;
+      let nodeDispatchCount = 0;
+      const childNodeExecution: GraphNodeExecution = {
+        ...parentExecution,
+        occurrenceId: childOccurrenceId,
+        dispatch: intent => {
+          const item = { ...intent, effectId: `${childOccurrenceId}:effect:${nodeDispatchCount++}` };
+          dispatches.push(item);
+          return item;
+        },
+        waitForEvent: () => { throw new Error(`Inline leaf child node ${nodeId} cannot call waitForEvent`); },
+        callGraph: () => { throw new Error(`Inline leaf child node ${nodeId} cannot call nested callGraph`); },
+      };
+      const nodeContext = {
+        ...childContext, abortSignal: signal, graphExecution: childNodeExecution, _graphExecutorIteration: 1,
+        emitEvent: eventHandler ? (type: ExecutionEvent['type'], data: any) => eventHandler({ type, data, nodeId, timestamp: Date.now() }) : undefined,
+      };
+      await executeNode(nodeId, childGraph, executionState, readiness.inputs, nodeContext, eventHandler, childTopology, nodesById);
+      totalExecutions += 1;
+    }
+    graphState.status = 'completed';
+    graphState.endTime = Date.now();
+    const duration = graphState.endTime - graphState.startTime;
+    const skippedNodes = Array.from(executionState.values()).filter(n => n.status === 'skipped').length;
+    log.info(`COMPLETE (inline leaf): ${totalExecutions} executions, ${skippedNodes} skipped in ${duration}ms`);
+    writeGraphTrace({ timestamp: new Date().toISOString(), mode: childGraph.cognitiveMode, graph: childGraph.name, sessionId, requestId, status: 'completed', durationMs: duration, eventCount: totalExecutions });
+    eventBus.emit('graph', EventTypes.GRAPH_EXECUTION_COMPLETED, { graphName: childGraph.name, durationMs: duration, totalExecutions, loopedNodes: 0, skippedNodes }, { requestId, sessionId, userId, durationMs: duration });
+    eventHandler?.({ type: 'graph_complete', data: { duration, iterations: totalExecutions, skippedNodes }, timestamp: Date.now() });
+    return graphState;
+  } catch (error) {
+    const normalizedError = normalizeThrownError(error);
+    const errorMessage = formatThrownError(error);
+    graphState.error = normalizedError;
+    graphState.status = 'failed';
+    graphState.endTime = Date.now();
+    const duration = graphState.endTime - graphState.startTime;
+    const interrupted = normalizedError.name === 'AbortError';
+    writeGraphTrace({ timestamp: new Date().toISOString(), mode: childGraph.cognitiveMode, graph: childGraph.name, sessionId, requestId, status: 'failed', durationMs: duration, error });
+    eventBus.emit('graph', EventTypes.GRAPH_NODE_ERROR, { graphName: childGraph.name, error: errorMessage, durationMs: duration }, { requestId, sessionId, userId, level: interrupted ? 'info' : 'error' });
+    eventHandler?.({ type: 'graph_error', data: { error: errorMessage, ...(interrupted ? { interrupted: true } : {}) }, timestamp: Date.now() });
+    return graphState;
+  } finally {
+    if (forwardAbort) sourceSignal?.removeEventListener('abort', forwardAbort);
+  }
 }
 
 /**
@@ -1461,7 +1430,7 @@ export async function executeGraph(
   if (durable?.invocationId) {
     graph = durable.store.graphSnapshot(durable.lease.executionId, durable.invocationId) ?? graph;
   }
-  validateSvelteFlowGraph(graph);
+  const topology = getValidatedGraphTopology(graph);
   if (durable) {
     if (durable.invocationId) durable.store.pinGraph(durable.lease, durable.invocationId, executionDefinition(graph), graph);
     else durable.store.assertDefinition(durable.lease.executionId, executionDefinition(graph));
@@ -1515,7 +1484,6 @@ export async function executeGraph(
       signal = controller.signal;
     }
     signal?.throwIfAborted();
-    const topology = getCompiledGraphTopology(graph);
     const parentInvocation = invocationStorage.getStore();
     if (parentInvocation?.callStack.has(topology.topologyHash)) {
       throw new Error(`Recursive workflow_call cycle detected for graph "${graph.name}"`);
@@ -1553,6 +1521,7 @@ export async function executeGraph(
 
     const invocation: GraphInvocationContext = {
       graph,
+      nodesById: new Map<string, SvelteFlowNode>(graph.nodes.map(n => [n.id, n])),
       contextData,
       eventHandler,
       signal,
@@ -1717,92 +1686,39 @@ export async function executeGraph(
 /** Node output info for getGraphOutput priority selection */
 type NodeOutputInfo = { id: string; outputs: Record<string, any> };
 
-/**
- * Get the final output from a graph execution
- *
- * Priority order:
- * 1. Node explicitly marked as output (isOutputNode: true in definition)
- * 2. Stream writer node
- * 3. Last completed node with output/response properties
- * 4. Last completed node (fallback)
- */
+/** Get the final output from a graph execution (explicit output > stream_writer > response/output > last completed). */
 export function getGraphOutput(state: GraphExecutionState): Record<string, any> | null {
   let explicitOutputNode: NodeOutputInfo | null = null;
   let writerNode: NodeOutputInfo | null = null;
   let responseNode: NodeOutputInfo | null = null;
   let lastCompletedNode: NodeOutputInfo | null = null;
 
-  // Use for...of for better type narrowing (forEach callbacks don't narrow well)
   for (const [nodeId, nodeState] of state.nodes) {
     if (nodeState.status !== 'completed' || !nodeState.outputs) continue;
-
-    // Priority 1: Explicit output node marker
-    if (nodeState.definition?.isOutputNode) {
-      explicitOutputNode = { id: nodeId, outputs: nodeState.outputs };
-    }
-
-    // Priority 2: Writer nodes by type
-    const nodeType = nodeState.definition?.type;
-    if (nodeType === 'stream_writer') {
-      writerNode = { id: nodeId, outputs: nodeState.outputs };
-    }
-
-    // Priority 3: Node with response property (but only track last one)
-    if (nodeState.outputs.output !== undefined || nodeState.outputs.response !== undefined) {
-      responseNode = { id: nodeId, outputs: nodeState.outputs };
-    }
-
-    // Track last completed node for fallback
+    if (nodeState.definition?.isOutputNode) explicitOutputNode = { id: nodeId, outputs: nodeState.outputs };
+    if (nodeState.definition?.type === 'stream_writer') writerNode = { id: nodeId, outputs: nodeState.outputs };
+    if (nodeState.outputs.output !== undefined || nodeState.outputs.response !== undefined) responseNode = { id: nodeId, outputs: nodeState.outputs };
     lastCompletedNode = { id: nodeId, outputs: nodeState.outputs };
   }
 
-  // Select output based on priority
   const selected: NodeOutputInfo | null = explicitOutputNode || writerNode || responseNode || lastCompletedNode;
-
-  // Debug logging
-  console.log('[getGraphOutput] Priority check:', {
-    explicitOutputNode: explicitOutputNode?.id ?? null,
-    writerNode: writerNode?.id ?? null,
-    responseNode: responseNode?.id ?? null,
-    lastCompletedNode: lastCompletedNode?.id ?? null,
-    selectedNode: selected?.id ?? null,
-  });
-
-  if (selected) {
-    console.log('[getGraphOutput] Selected output from:', selected.id, {
-      hasOutput: selected.outputs.output !== undefined,
-      hasResponse: selected.outputs.response !== undefined,
-      hasResponseBufferId: selected.outputs.responseBufferId !== undefined,
-      hasActionTaken: selected.outputs.actionTaken !== undefined,
-    });
-  }
-
+  log.debug('[getGraphOutput] Selected output:', selected?.id ?? null);
   return selected?.outputs ?? null;
 }
 
-/**
- * Format execution state for debugging
- */
+/** Format execution state for debugging. */
 export function formatExecutionState(state: GraphExecutionState): string {
-  const lines: string[] = [];
-  lines.push(`Graph Execution (${state.status})`);
-  lines.push(`Duration: ${state.endTime ? state.endTime - state.startTime : 'ongoing'}ms`);
-  lines.push('');
-  lines.push('Nodes:');
-
+  const lines = [
+    `Graph Execution (${state.status})`,
+    `Duration: ${state.endTime ? state.endTime - state.startTime : 'ongoing'}ms`,
+    '',
+    'Nodes:',
+  ];
   state.nodes.forEach((nodeState, nodeId) => {
-    const duration = nodeState.endTime && nodeState.startTime
-      ? nodeState.endTime - nodeState.startTime
-      : 'N/A';
+    const duration = nodeState.endTime && nodeState.startTime ? nodeState.endTime - nodeState.startTime : 'N/A';
     lines.push(`  ${nodeId}: ${nodeState.status} (${duration}ms)`);
-
-    if (nodeState.error) {
-      lines.push(`    Error: ${nodeState.error.message}`);
-    }
-    if (nodeState.skipReason) {
-      lines.push(`    Skip reason: ${nodeState.skipReason}`);
-    }
+    if (nodeState.error) lines.push(`    Error: ${nodeState.error.message}`);
+    if (nodeState.skipReason) lines.push(`    Skip reason: ${nodeState.skipReason}`);
   });
-
   return lines.join('\n');
 }

@@ -1443,15 +1443,30 @@ test('H1 + L1: pre-aborted AbortSignal causes zero UnhandledPromiseRejection, no
       await new Promise(resolve => setImmediate(resolve))
       assert.equal(unhandled.length, 0, 'Pre-aborted AbortSignal must not trigger UnhandledPromiseRejection')
 
-      // L1 + H1 trace permissions/redaction/rotation
+      // L1 + H1 trace permissions/redaction/rotation + test-env suppression
+      const { flushGraphTraces } = await import('./reasoning-loop/graph-trace-writer.js')
       const tracePath = path.join(isolatedRoot, 'logs', 'graph-traces.ndjson')
+      fs.rmSync(tracePath, { force: true })
+      const failingGraph = graph([{ id: 'boom', nodeType: stringThrower.id }], [])
+      const suppressed = await executeGraph(failingGraph, {})
+      await flushGraphTraces()
+      assert.equal(suppressed.status, 'failed')
+      assert.equal(fs.existsSync(tracePath), false, 'Unit test runtime must skip writing global graph-traces.ndjson unless explicitly overridden')
+
       fs.mkdirSync(path.dirname(tracePath), { recursive: true })
       // Pre-seed > 2 MiB to verify rotation/trimming on next write
       fs.writeFileSync(tracePath, `${'{"old":true}\n'.repeat(180_000)}`, { mode: 0o644 })
-      const failingGraph = graph([{ id: 'boom', nodeType: stringThrower.id }], [])
-      const failed = await executeGraph(failingGraph, {})
-      assert.equal(failed.status, 'failed')
-      assert.equal(failed.error?.message, 'raw string failure inside /home/alice/profiles/alice/secret.json')
+      const prevTraceEnable = process.env.METAHUMAN_GRAPH_TRACE_ENABLE
+      process.env.METAHUMAN_GRAPH_TRACE_ENABLE = '1'
+      try {
+        const failed = await executeGraph(failingGraph, {})
+        await flushGraphTraces()
+        assert.equal(failed.status, 'failed')
+        assert.equal(failed.error?.message, 'raw string failure inside /home/alice/profiles/alice/secret.json')
+      } finally {
+        if (prevTraceEnable === undefined) delete process.env.METAHUMAN_GRAPH_TRACE_ENABLE
+        else process.env.METAHUMAN_GRAPH_TRACE_ENABLE = prevTraceEnable
+      }
 
       const dirStat = fs.statSync(path.dirname(tracePath))
       const fileStat = fs.statSync(tracePath)
@@ -1622,4 +1637,69 @@ test('M2 + L3 + L5: executeGraph blocks recursive callStack cycles, work_result_
   assert.deepEqual(out.userInput.steeringInputs.map((s: any) => s.userMessage), ['First turn', 'Second turn'])
   assert.equal(out.userInput.userMessage, 'Second turn')
   assert.deepEqual(out.userInput.pendingInstructionTurns.map((s: any) => s.userMessage), ['First turn', 'Second turn'])
+})
+
+test('zero-wait leaf workflow_call (deliver-reply -> environment-conversation) executes inline under parent checkpoint with pinGraph and responseEntry intact', async () => {
+  const { createUser } = await import('./users.js')
+  const { withUserContext } = await import('./context.js')
+  const { validateSvelteFlowGraph } = await import('./cognitive-graph-schema.js')
+  const username = 'leaf-delivery-fixture'
+  createUser(username, 'leaf-password', 'owner')
+  const graphsDir = path.join(isolatedRoot, 'etc', 'cognitive-graphs')
+  fs.mkdirSync(graphsDir, { recursive: true })
+  fs.copyFileSync(
+    new URL('../../../etc/cognitive-graphs/environment-conversation-mode.json', import.meta.url),
+    path.join(graphsDir, 'environment-conversation-mode.json'),
+  )
+  const parentGraph = validateSvelteFlowGraph({
+    version: '1.0',
+    format: 'svelte-flow',
+    name: 'leaf-delivery-parent',
+    scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 0 },
+    nodes: [{
+      id: 'deliver-reply',
+      type: 'utilityNode',
+      position: { x: 0, y: 0 },
+      data: { label: 'Deliver Final Reply', nodeType: 'workflow_call', properties: { graph: 'environment-conversation' } },
+    }],
+    edges: [],
+  })
+  const store = new ExecutionStore(path.join(isolatedRoot, 'leaf-delivery.sqlite'))
+  const def = executionDefinition(parentGraph)
+  try {
+    await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+      const durations: number[] = []
+      for (let i = 0; i < 3; i += 1) {
+        const record = store.create(username, def)
+        const lease = store.claim(record.executionId, def)
+        const t0 = performance.now()
+        const result = await executeGraph(parentGraph, {
+          username,
+          userId: username,
+          cognitiveMode: 'environment',
+          allowMemoryWrites: false,
+          recordPersonaMemory: false,
+          environmentConversationResponse: `Grounded reply ${i}`,
+          environmentConversationSpeak: false,
+          environmentConversationMetadata: { source: 'human' },
+        }, undefined, undefined, { store, lease })
+        durations.push(performance.now() - t0)
+        assert.equal(result.status, 'completed', result.error?.stack)
+        const deliverOut = result.nodes.get('deliver-reply')?.outputs
+        assert.equal(deliverOut?.completed, true)
+        assert.equal(deliverOut?.childResult?.output, `Grounded reply ${i}`)
+        assert.equal(deliverOut?.responseEntry?.mode, 'conversation')
+        assert.ok(typeof deliverOut?.responseEntry?.id === 'string' && deliverOut.responseEntry.id.length > 0)
+        const cpCount = (store.db.prepare('SELECT COUNT(*) AS c FROM checkpoints WHERE thread_id = ?').get(record.executionId) as { c: number }).c
+        assert.equal(cpCount, 3, 'Inline leaf child must not create per-node child SQLite checkpoints')
+        const pinned = store.db.prepare('SELECT definition FROM execution_graphs WHERE execution_id = ?').all(record.executionId) as Array<{ definition: string }>
+        assert.ok(pinned.some(row => store.codec.decode(row.definition).graphId === 'Environment Conversation Mode'), 'Child graph must remain pinned in execution_graphs')
+        store.settle(lease, 'completed')
+        store.release(lease)
+      }
+      assert.ok(durations[2] < 35, `Expected warm inline leaf deliver-reply < 35ms, got ${durations[2].toFixed(2)}ms`)
+    })
+  } finally {
+    store.close()
+  }
 })
