@@ -665,7 +665,7 @@
     flowEditorRef.updateEdgeData(edgeId, patch);
   }
 
-  function handleUpdateGraph(patch: { name?: string; description?: string; maxLoopIterations?: number; eventInputNodeId?: string }) {
+  function handleUpdateGraph(patch: { name?: string; description?: string; maxLoopIterations?: number; eventInputNodeId?: string; executionMode?: 'superstep-graph' | 'capability-loop' }) {
     if (!$isOwner || !flowEditorRef) return;
     userTouchedDocument = true;
     flowEditorRef.updateGraphMetadata(patch);
@@ -923,13 +923,8 @@
             onSelectNode={handleSelectNode}
           />
         {:else}
-          <GraphInspector
-            graph={currentGraph}
-            issues={authoringIssues}
-            {schemaHealth}
-            onUpdateGraph={handleUpdateGraph}
-            onSelectIssue={handleSelectIssue}
-          />
+          <GraphInspector graph={currentGraph} issues={authoringIssues} {schemaHealth} {cleanGraphSignature}
+            onUpdateGraph={handleUpdateGraph} onSelectIssue={handleSelectIssue} onSelectNode={handleSelectNode} />
         {/if}
       </div>
     {/if}

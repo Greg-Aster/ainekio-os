@@ -1,20 +1,26 @@
 <script lang="ts">
+  import type { GraphExecutionMode } from '@metahuman/core/cognitive-graph-contract'
   import type { SvelteFlowGraph } from '../../lib/client/flow-editor/template-converter'
   import type { AuthoringIssue, SchemaHealth } from '../../lib/client/flow-editor/graph-authoring'
   import type { NodeSchema } from '@metahuman/core/nodes/types'
+  import AgentCapabilityInspector from './AgentCapabilityInspector.svelte'
 
   let {
     graph,
     issues,
     schemaHealth,
+    cleanGraphSignature = '',
     onUpdateGraph,
     onSelectIssue,
+    onSelectNode,
   }: {
     graph: SvelteFlowGraph | null
     issues: AuthoringIssue[]
     schemaHealth: SchemaHealth | null
-    onUpdateGraph?: (patch: { name?: string; description?: string; maxLoopIterations?: number; eventInputNodeId?: string }) => void
+    cleanGraphSignature?: string
+    onUpdateGraph?: (patch: { name?: string; description?: string; maxLoopIterations?: number; eventInputNodeId?: string; executionMode?: GraphExecutionMode }) => void
     onSelectIssue?: (issue: AuthoringIssue) => void
+    onSelectNode?: (nodeId: string) => void
   } = $props()
 
   const errors = $derived(issues.filter(issue => issue.level === 'error'))
@@ -64,6 +70,13 @@
       </select>
       <p class="hint">If new input arrives before completion, resume this node and its following branch. Earlier actions are not replayed. The receiver must be enabled with Always activation.</p>
     </section>
+
+    <AgentCapabilityInspector
+      {graph}
+      {cleanGraphSignature}
+      {onUpdateGraph}
+      {onSelectNode}
+    />
 
     <section class="border-b border-slate-700 p-4">
       <h4 class="section-title">Validation</h4>

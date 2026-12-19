@@ -95,6 +95,7 @@
     operatorNode: BaseNode,
     llmNode: BaseNode,
     skillNode: BaseNode,
+    toolNode: BaseNode,
     memoryNode: BaseNode,
     utilityNode: BaseNode,
     agentNode: BaseNode,
@@ -480,6 +481,7 @@
     description?: string;
     maxLoopIterations?: number;
     eventInputNodeId?: string;
+    executionMode?: 'superstep-graph' | 'capability-loop';
   }) {
     recordHistory(`graph:${Object.keys(patch).sort().join(',')}`, true);
     if (patch.name !== undefined) graphName = patch.name;
@@ -490,6 +492,9 @@
     if (patch.eventInputNodeId !== undefined) {
       const { eventInputNodeId, ...rest } = scheduler;
       scheduler = patch.eventInputNodeId ? { ...rest, eventInputNodeId: patch.eventInputNodeId } : rest;
+    }
+    if (patch.executionMode !== undefined) {
+      scheduler = { ...scheduler, executionMode: patch.executionMode };
     }
     notifyGraphChange();
   }

@@ -170,7 +170,7 @@ function inferCategoryFromType(nodeType: string): NodeCategory {
   if (type.includes('router') || type.includes('branch') || type.includes('switch')) return 'router';
   if (type.includes('llm') || type.includes('persona') || type.includes('orchestrator')) return 'chat';
   if (type.includes('memory') || type.includes('search') || type.includes('context')) return 'memory';
-  if (type.includes('skill') || type.includes('fs_') || type.includes('task_')) return 'skill';
+  if (type.includes('skill') || type.includes('tool') || type.includes('fs_') || type.includes('task_')) return 'skill';
   if (type.includes('operator') || type.includes('react') || type.includes('planner')) return 'operator';
 
   return 'utility';

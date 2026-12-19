@@ -178,6 +178,11 @@ function validateScheduler(scheduler: GraphSchedulerContract, issues: AuthoringI
     || scheduler.maxLoopIterations > 100) {
     issues.push({ level: 'error', message: 'Maximum loop iterations must be an integer from 0 to 100 (0 continues until the loop exits).' })
   }
+  if (scheduler.executionMode !== undefined
+    && scheduler.executionMode !== 'superstep-graph'
+    && scheduler.executionMode !== 'capability-loop') {
+    issues.push({ level: 'error', message: 'Execution mode must be "superstep-graph" or "capability-loop".' })
+  }
 }
 
 function effectivePropertyValue(node: Node, key: string, schema: PropertySchema): unknown {

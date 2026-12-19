@@ -286,7 +286,7 @@
         class="property-input nodrag nopan nowheel"
         value={currentValue ?? ''}
         placeholder={schema.placeholder || ''}
-        list={schema.suggestions ? suggestionListId : undefined}
+        list={schema.suggestions || schema.options?.length ? suggestionListId : undefined}
         disabled={overridden}
         oninput={(event) => onValueChange((event.target as HTMLInputElement).value)}
       />
@@ -302,6 +302,12 @@
         <datalist id={suggestionListId}>
           {#each suggestions as suggestion}
             <option value={suggestion.value}>{suggestion.label}</option>
+          {/each}
+        </datalist>
+      {:else if schema.options?.length}
+        <datalist id={suggestionListId}>
+          {#each schema.options as option}
+            <option value={optionValue(option)}>{optionLabel(option)}</option>
           {/each}
         </datalist>
       {/if}
