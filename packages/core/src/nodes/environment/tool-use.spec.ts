@@ -865,16 +865,7 @@ test('H3 + M10: embodied_tool_dispatch gates bridgeEnabled, capabilities, invali
           },
           sessionId: 'fixture-body',
         }],
-        terminal: { status: 'completed', summary: 'Completed 1-shot action.' },
-        escalateToLoop: false,
-        oneShotMode: true,
-        oneShotTaskDecision: {
-          outcome: 'act',
-          objective: 'Sidestep left',
-          completionCriteria: 'Done',
-          reason: '1-shot move',
-          objectiveComplete: false,
-        },
+        terminal: { status: 'completed', summary: 'Completed action.' },
       },
     },
     {
@@ -1003,7 +994,6 @@ test('compactSpatialCuriosity and embodiedToolWaitNode wrap cumulative IMU yaw, 
           sessionId: 'yaw-wrap-sim',
         }],
         terminal: null,
-        escalateToLoop: false,
       },
     },
     {
@@ -1755,8 +1745,6 @@ test('embodied-tool-wait emits factual consecutive_turns_in_place & in_place_tur
           responseMetadata: {},
           pendingItems,
           terminal: null,
-          escalateToLoop: false,
-          oneShotMode: false,
         },
       },
       { username: 'turn-telemetry-user' } as any,
@@ -2301,8 +2289,6 @@ test('C10: robot-autonomy-controller mutes tts-thinking-out, inspect_frame retai
           sessionId,
         }],
         terminal: null,
-        escalateToLoop: false,
-        oneShotMode: false,
       },
     },
     {
@@ -2461,8 +2447,6 @@ test('C10: robot-autonomy-controller mutes tts-thinking-out, inspect_frame retai
           sessionId,
         }],
         terminal: null,
-        escalateToLoop: false,
-        oneShotMode: false,
       },
     },
     {
@@ -3796,4 +3780,245 @@ test('delegate_operator faithfully dispatches every model-selected delegation wi
     nodeExecutors.set('model_router', modelOrig)
     for (const [key, value] of originals) nodeExecutors.set(key, value)
   }
+})
+
+test('Defect C: composeTarget=inner routes embodied replies strictly to inner dialogue and suppresses outward speech/delivery', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+
+  const dispatchedEffects: Array<{ kind: string; payload: any }> = []
+  const graphExecution = {
+    executionId: 'exec-inner-compose',
+    occurrenceId: 'occ-inner-compose',
+    pendingEvents: () => [],
+    task: () => null,
+    recordTask: () => {},
+    recordFrames: () => {},
+    events: () => [],
+    dispatch: (effect: { kind: string; payload: any }) => {
+      dispatchedEffects.push(effect)
+      return { effectId: `eff-${dispatchedEffects.length}` }
+    },
+    waitForEvent: () => { throw new Error('unexpected wait') },
+  } as any
+
+  // 1. Plain assistant reply (no tool calls) under composeTarget='inner'
+  const plainDispatch = await embodiedToolDispatchNode.execute(
+    {
+      response: 'This is a private reflection that must never be spoken aloud.',
+      thinking: 'Considering the unvoiced thought quietly.',
+      toolCalls: [],
+      instruction: 'Just thinking privately',
+      origin: 'human',
+      initialMessages: [{ role: 'user', content: 'Just thinking privately' }],
+    },
+    { username: 'inner-user', composeTarget: 'inner', graphExecution } as any,
+    {},
+  )
+
+  assert.equal(plainDispatch.hasConversationSpeech, false)
+  assert.equal(plainDispatch.speechText, '')
+  assert.equal(plainDispatch.hasInnerThoughts, true)
+  assert.equal(plainDispatch.innerSpeechText, 'This is a private reflection that must never be spoken aloud.')
+  assert.ok(
+    plainDispatch.innerEntries.some(
+      (entry: { role: string; content: string }) =>
+        entry.role === 'thought' && entry.content === 'This is a private reflection that must never be spoken aloud.',
+    ),
+    'Assistant text must be recorded in innerEntries as a thought entry',
+  )
+  assert.ok(
+    plainDispatch.innerEntries.some(
+      (entry: { role: string; content: string }) =>
+        entry.role === 'reasoning' && entry.content === 'Considering the unvoiced thought quietly.',
+    ),
+    'Assistant thinking must also remain preserved in innerEntries',
+  )
+  assert.equal('escalateToLoop' in plainDispatch.dispatchState, false)
+  assert.equal('oneShotMode' in plainDispatch.dispatchState, false)
+
+  const plainWait = await embodiedToolWaitNode.execute(
+    { dispatchState: plainDispatch.dispatchState },
+    { username: 'inner-user', composeTarget: 'inner', graphExecution } as any,
+    {},
+  )
+  assert.equal(plainWait.done, true)
+  assert.equal(plainWait.hasFinalReply, false)
+  assert.equal(plainWait.deliveryContext, null)
+
+  // 2. Native tool calls (speak_aloud + complete_or_park_objective with speak_final) under composeTarget='inner'
+  dispatchedEffects.length = 0
+  const toolDispatch = await embodiedToolDispatchNode.execute(
+    {
+      response: '',
+      thinking: '',
+      toolCalls: [
+        {
+          id: 'tc-inner-speak',
+          type: 'function',
+          function: {
+            name: 'speak_aloud',
+            arguments: JSON.stringify({ text: 'Mid-loop private thought', mode: 'conversation' }),
+          },
+        },
+        {
+          id: 'tc-inner-complete',
+          type: 'function',
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: JSON.stringify({
+              status: 'completed',
+              summary: 'Reflected internally.',
+              speak_final: 'Final private reflection',
+            }),
+          },
+        },
+      ],
+      instruction: 'Think privately about the room',
+      origin: 'human',
+      initialMessages: [{ role: 'user', content: 'Think privately about the room' }],
+    },
+    { username: 'inner-user', composeTarget: 'inner', graphExecution } as any,
+    {},
+  )
+
+  assert.equal(toolDispatch.hasConversationSpeech, false)
+  assert.equal(toolDispatch.speechText, '')
+  assert.equal(toolDispatch.hasInnerThoughts, true)
+  assert.match(toolDispatch.innerSpeechText, /Mid-loop private thought/)
+  assert.match(toolDispatch.innerSpeechText, /Final private reflection/)
+  assert.equal(
+    dispatchedEffects.some(effect => effect.kind === 'conversation_feed'),
+    false,
+    'Inner compose turn must never emit outward conversation_feed effects',
+  )
+
+  const toolWait = await embodiedToolWaitNode.execute(
+    { dispatchState: toolDispatch.dispatchState },
+    { username: 'inner-user', composeTarget: 'inner', graphExecution } as any,
+    {},
+  )
+  assert.equal(toolWait.done, true)
+  assert.equal(toolWait.hasFinalReply, false)
+  assert.equal(toolWait.deliveryContext, null)
+})
+
+test('direct terminal Big Brother work routes completion to terminal buffer without raw result in meta, and embodiedToolWait stamps meta.body', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const { getProfilePaths } = await import('../../path-builder.js')
+  const username = 'wave2a-terminal-body-user'
+  resetUsersDb()
+  createUser(username, 'fixture-password', 'owner')
+  const profilePaths = getProfilePaths(username)
+  fs.mkdirSync(profilePaths.state, { recursive: true })
+
+  // 1. Direct terminal work via environment.tools -> terminal buffer only, no raw result in meta
+  const modelOrig = nodeExecutors.get('model_router')!
+  const rawAuditOutput = 'DETAILED RAW DIFF OUTPUT\n'.repeat(120)
+  nodeExecutors.set('model_router', async (inputs: any) => {
+    const payload = JSON.parse(String(inputs.messages?.[1]?.content ?? '{}'))
+    assert.equal(payload.toolWork?.result, rawAuditOutput, 'Model synthesis still receives full toolWork.result')
+    return { response: 'Audit finished: found 0 regressions.', thinking: '', finishReason: 'stop' }
+  })
+  customBigBrotherCapture = () => ({
+    success: true,
+    output: rawAuditOutput,
+    executionTime: 10,
+    metadata: {},
+  })
+  try {
+    await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+      const task = manager.enqueue({
+        type: 'big_brother_escalation',
+        handler: 'environment.tools',
+        resource: 'big-brother-tools',
+        executionScope: 'independent',
+        source: 'user',
+        username,
+        maxAttempts: 1,
+        input: {
+          request: 'Audit packages/core/src',
+          selectedContext: {
+            currentInstruction: 'Audit packages/core/src',
+            delegatedRequest: 'Audit packages/core/src',
+            directUserRequest: true,
+          },
+          responseContext: {
+            currentInstruction: 'Audit packages/core/src',
+            delegatedRequest: 'Audit packages/core/src',
+          },
+          requestedAt: new Date().toISOString(),
+          inReplyTo: 'terminal-direct:sub-wave2a:user',
+          graphContext: { username, userId: username, userRole: 'owner' },
+        },
+      })
+      assert.ok(manager.claim(task.id))
+      await (engine as any).execute(task)
+      assert.equal(manager.getTask(task.id)?.state, 'completed')
+
+      const termMessages = loadBufferForUser(username, 'terminal').messages
+      assert.equal(termMessages.length, 1, 'Direct terminal reply persists to terminal buffer')
+      assert.equal(termMessages[0]!.content, 'Audit finished: found 0 regressions.')
+      assert.equal(termMessages[0]!.meta?.directTerminal, true)
+      assert.equal(termMessages[0]!.meta?.channel, 'terminal')
+      assert.equal(termMessages[0]!.meta?.source, 'big-brother-tools')
+      assert.equal(termMessages[0]!.meta?.result, undefined, 'Buffer meta must not duplicate raw toolWork.result')
+      assert.equal(
+        loadBufferForUser(username, 'conversation').messages.length,
+        0,
+        'Direct terminal completion must not pollute conversation buffer',
+      )
+    })
+  } finally {
+    customBigBrotherCapture = undefined
+    nodeExecutors.set('model_router', modelOrig)
+  }
+
+  // 2. embodiedToolWaitNode stamps meta.body onto delivered conversation metadata
+  const physicalObs: any = {
+    id: 'obs-wait-hw',
+    sessionId: 'ainekio-01',
+    environmentId: 'attic-studio',
+    timestamp: new Date().toISOString(),
+    capabilities: { actions: [] },
+    state: { body: { robotId: 'hw-1', simulated: false } },
+  }
+  const graphExecution = {
+    executionId: 'exec-body-meta-1',
+    occurrenceId: 'occ-body-meta-1',
+    pendingEvents: () => [],
+    dispatch: () => ({ effectId: 'eff-1' }),
+    events: () => [],
+    task: () => null,
+    recordTask: () => {},
+    recordFrames: () => {},
+    frame: () => null,
+    waitForEvent: () => { throw new Error('unexpected wait') },
+  } as any
+  const dispatchOut = await embodiedToolDispatchNode.execute(
+    {
+      response: 'I see your workbench right in front of me.',
+      thinking: '',
+      toolCalls: [],
+      instruction: 'What do you see?',
+      origin: 'human',
+      observation: physicalObs,
+      initialMessages: [{ role: 'user', content: 'What do you see?' }],
+    },
+    { username, sessionId: 'ainekio-01', graphExecution } as any,
+    {},
+  )
+  const waitOut = await embodiedToolWaitNode.execute(
+    { dispatchState: dispatchOut.dispatchState, observation: physicalObs },
+    { username, sessionId: 'ainekio-01', graphExecution } as any,
+    {},
+  )
+  assert.equal(waitOut.hasFinalReply, true)
+  assert.deepEqual(waitOut.deliveryContext?.environmentConversationMetadata?.body, {
+    robotId: 'hw-1',
+    environmentSessionId: 'ainekio-01',
+    environmentId: 'attic-studio',
+    isSimulated: false,
+  })
 })

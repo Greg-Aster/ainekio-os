@@ -362,3 +362,142 @@ test('MemoryRouterNode guards missing graphExecution, trims whitespace queries, 
     /requires an active graphExecution context/i,
   )
 })
+
+test('ConversationBufferNode skips disk buffer writes for guest sessions and read-only emulation', async t => {
+  const { base, alice } = setupTwoProfiles(t)
+  const guestRoot = path.join(base, 'guest')
+  fs.mkdirSync(guestRoot, { recursive: true })
+  const users = JSON.parse(fs.readFileSync(systemPaths.usersDb, 'utf-8'))
+  users.users.push({
+    id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    username: 'guest',
+    role: 'guest',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    metadata: { profileStorage: { path: guestRoot, type: 'internal' } },
+  })
+  fs.writeFileSync(systemPaths.usersDb, JSON.stringify(users))
+
+  const byUsername = await ConversationBufferNode.execute(
+    { userMessage: 'Hello from guest', response: 'Welcome guest' },
+    { username: 'guest' },
+    {},
+  )
+  assert.equal(byUsername.persisted, false)
+  assert.equal(byUsername.skipped, true)
+  assert.deepEqual(byUsername.entries, [])
+  assert.equal(byUsername.reason, 'Guest sessions are read-only')
+  assert.equal(byUsername.response, 'Welcome guest')
+  assert.equal(fs.existsSync(path.join(guestRoot, 'state', 'conversation-buffer-conversation.json')), false)
+
+  const byRole = await ConversationBufferNode.execute(
+    { userMessage: 'Guest role message' },
+    { username: alice, userRole: 'guest' },
+    {},
+  )
+  assert.equal(byRole.persisted, false)
+  assert.equal(byRole.skipped, true)
+  assert.deepEqual(byRole.entries, [])
+  assert.equal(byRole.reason, 'Guest sessions are read-only')
+
+  const byReadOnlyEmulation = await ConversationBufferNode.execute(
+    { userMessage: 'Emulation read-only message', response: 'Emulated reply' },
+    { username: alice, cognitiveMode: 'emulation', allowMemoryWrites: false },
+    {},
+  )
+  assert.equal(byReadOnlyEmulation.persisted, false)
+  assert.equal(byReadOnlyEmulation.skipped, true)
+  assert.deepEqual(byReadOnlyEmulation.entries, [])
+  assert.equal(byReadOnlyEmulation.reason, 'Guest sessions are read-only')
+  assert.equal(byReadOnlyEmulation.response, 'Emulated reply')
+  assert.equal(loadBufferForUser(alice, 'conversation').messages.length, 0)
+})
+
+test('ConversationBufferNode strips raw Big Brother result blobs from meta, routes terminal mode, and stamps embodied meta.body', async t => {
+  const { alice } = setupTwoProfiles(t)
+
+  // 1. Direct terminal Big Brother reply routes to terminal buffer without copying raw result blob into meta
+  const hugeRawAudit = 'RAW AUDIT OUTPUT\n'.repeat(500)
+  const termRes = await ConversationBufferNode.execute(
+    {
+      response: 'Concise formatted summary of the audit.',
+      metadata: {
+        taskId: 'task-bb-1',
+        effectId: 'eff-bb-1',
+        inReplyTo: 'terminal-direct:sub-1:user',
+        request: 'Audit graph-executor',
+        state: 'completed',
+        result: hugeRawAudit,
+      },
+    },
+    {
+      username: alice,
+      conversationBufferMode: 'terminal',
+      environmentConversationMetadata: {
+        source: 'big-brother-tools',
+        channel: 'terminal',
+        directTerminal: true,
+      },
+    },
+    {},
+  )
+  assert.equal(termRes.persisted, true)
+  const termEntries = loadBufferForUser(alice, 'terminal').messages
+  assert.equal(termEntries.length, 1)
+  assert.equal(termEntries[0]!.meta?.source, 'big-brother-tools')
+  assert.equal(termEntries[0]!.meta?.directTerminal, true)
+  assert.equal(termEntries[0]!.meta?.channel, 'terminal')
+  assert.equal(termEntries[0]!.meta?.taskId, 'task-bb-1')
+  assert.equal(termEntries[0]!.meta?.state, 'completed')
+  assert.equal(termEntries[0]!.meta?.result, undefined, 'Raw toolWork.result blob must not be copied into buffer entry meta')
+  assert.equal(loadBufferForUser(alice, 'conversation').messages.length, 0)
+
+  // 2. Embodied turns stamp meta.body onto conversation and inner buffers; plain web chat stays untagged
+  const physicalObs = {
+    id: 'obs-hw-1',
+    sessionId: 'ainekio-01',
+    environmentId: 'attic-studio',
+    timestamp: '2026-12-19T12:00:00.000Z',
+    state: { body: { robotId: 'hw-1', simulated: false } },
+  }
+  await ConversationBufferNode.execute(
+    { userMessage: 'Look at the desk', response: 'I see a soldering iron on the desk.' },
+    { username: alice, sessionId: 'ainekio-01', environmentObservation: physicalObs },
+    {},
+  )
+  await InnerDialogueBufferNode.execute(
+    { text: 'Noticing Greg near the physical workbench.' },
+    { username: alice, sessionId: 'ainekio-01', environmentObservation: physicalObs },
+    { role: 'reflection' },
+  )
+  await ConversationBufferNode.execute(
+    { userMessage: 'Plain web chat turn', response: 'Plain web chat reply' },
+    { username: alice, sessionId: 'web-chat-1' },
+    {},
+  )
+
+  const convEntries = loadBufferForUser(alice, 'conversation').messages
+  assert.equal(convEntries.length, 4)
+  assert.deepEqual(convEntries[0]!.meta?.body, {
+    robotId: 'hw-1',
+    environmentSessionId: 'ainekio-01',
+    environmentId: 'attic-studio',
+    isSimulated: false,
+  })
+  assert.deepEqual(convEntries[1]!.meta?.body, {
+    robotId: 'hw-1',
+    environmentSessionId: 'ainekio-01',
+    environmentId: 'attic-studio',
+    isSimulated: false,
+  })
+  assert.equal(convEntries[2]!.meta?.body, undefined)
+  assert.equal(convEntries[3]!.meta?.body, undefined)
+
+  const innerEntries = loadBufferForUser(alice, 'inner').messages
+  assert.equal(innerEntries.length, 1)
+  assert.deepEqual(innerEntries[0]!.meta?.body, {
+    robotId: 'hw-1',
+    environmentSessionId: 'ainekio-01',
+    environmentId: 'attic-studio',
+    isSimulated: false,
+  })
+})

@@ -46,6 +46,7 @@ import { requireGraphNodeOutput } from '../../graph-runtime.js';
 import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
 import {
   recordShortTermGoalOutcomeInForegroundMind,
+  resolveEmbodiedBodyMetadata,
   resolveObservationRobotId,
 } from '../../subconscious-governor/foreground-mind.js';
 import type { ProviderContentPart, ProviderMessage } from '../../providers/types.js';
@@ -182,7 +183,10 @@ export type EmbodiedLoopStateWithObstructions = EmbodiedToolLoopState & {
   walkOdometryDropCount?: number;
 };
 
-export type EmbodiedDispatchStateWithObstructions = EmbodiedToolDispatchState & {
+export type EmbodiedDispatchStateWithObstructions = Omit<
+  EmbodiedToolDispatchState,
+  'escalateToLoop' | 'oneShotMode' | 'oneShotTaskDecision' | 'oneShotActionSummary'
+> & {
   obstructedSectors?: number[];
   walkOdometryDropCount?: number;
 };
@@ -1328,58 +1332,19 @@ export const embodiedToolWaitNode = defineNode({
     const callHistory = state.callHistory ?? {};
     const priorStepFrameId = state.lastFrameId ?? null;
     let lastFrameId = priorStepFrameId;
-    let latestObservation: EnvironmentObservation | null = state.sessionId
+    const fallbackObservation = (isRecord(inputs.observation)
+      ? inputs.observation
+      : (isRecord((context as Record<string, unknown>).environmentObservation)
+        ? (context as Record<string, unknown>).environmentObservation
+        : null)) as EnvironmentObservation | null;
+    let latestObservation: EnvironmentObservation | null = (state.sessionId
       ? getLatestEnvironmentObservation(state.sessionId) ?? null
-      : null;
+      : null) ?? fallbackObservation;
     let latestFeedback: EnvironmentFeedback | null = null;
     let latestBridgeRecord: Record<string, unknown> | null = null;
     let terminal: EmbodiedTerminalObjective | null = state.terminal;
 
-    // 1. Seamless escalation from 1-shot specialist ({ delegatePlanning: true }) -> reasoning-model loop
-    if (state.escalateToLoop) {
-      const nextLoopState: EmbodiedLoopStateWithObstructions = {
-        messages,
-        callHistory,
-        lastFrameId,
-        stepCount: 0,
-        sessionId: state.sessionId,
-        origin: state.origin,
-        instruction: state.instruction,
-        supportsImages: state.supportsImages,
-        responseMetadata: state.responseMetadata,
-        userMessageEntry: state.userMessageEntry,
-        modelRole: state.modelRole,
-        enableThinking: true,
-        spokenConversationParts: state.spokenConversationParts ?? [],
-        inspectedTrackIds: [...(state.inspectedTrackIds ?? [])],
-        obstructedSectors: normalizeSectorList(state.obstructedSectors),
-        walkOdometryDropCount: typeof state.walkOdometryDropCount === 'number'
-          && Number.isFinite(state.walkOdometryDropCount)
-          && state.walkOdometryDropCount >= 0
-          ? Math.floor(state.walkOdometryDropCount)
-          : 0,
-      };
-      return {
-        messages,
-        loopState: nextLoopState,
-        enableThinking: true,
-        hasMoreSteps: true,
-        done: false,
-        hasFinalReply: false,
-        finalReply: '',
-        deliveryContext: null,
-        hasVisualObservation: false,
-        visualObservation: null,
-        taskDecision: null,
-        observation: latestObservation,
-        bridgeRecord: null,
-        terminalFeedback: null,
-        autonomySummary: '',
-        telemetry: { stepCount: 0, escalatedFromOneShot: true },
-      };
-    }
-
-    // 2. Collect results for all pending tool items
+    // 1. Collect results for all pending tool items
     const resumedObjective = extractResumedObjective(context as Record<string, unknown>);
     const alreadySurfacedSubconsciousIds = collectSurfacedSubconsciousEventIds(messages);
     const seenSubconsciousEventIds = new Set<string>(alreadySurfacedSubconsciousIds);
@@ -2126,7 +2091,7 @@ export const embodiedToolWaitNode = defineNode({
 
     // 4. Append compact role:"tool" deltas (for native tool-loop mode)
     let attachedNewImage = false;
-    if (!state.oneShotMode && state.pendingItems.length > 0) {
+    if (state.pendingItems.length > 0) {
       const consecutiveInPlaceTurns = countTrailingInPlaceTurns(messages, state.pendingItems);
       const lastToolIdx = state.pendingItems.length - 1;
       for (let i = 0; i < state.pendingItems.length; i += 1) {
@@ -2322,11 +2287,12 @@ export const embodiedToolWaitNode = defineNode({
     };
 
     // 6. Terminal vs. Continue decision (NO Gate-3 maxSteps cap!)
+    const isInnerCompose = context.composeTarget === 'inner';
     const nextEnableThinking = Boolean(state.enableThinking);
     const inReplyTo = state.userMessageEntry?.role === 'user' && isRecord(state.userMessageEntry.meta)
       ? state.userMessageEntry.meta.idempotencyKey
       : undefined;
-    const isTerminal = Boolean(terminal) || state.oneShotMode;
+    const isTerminal = Boolean(terminal);
     if (!isTerminal) {
       const inProgressPrev = typeof execution?.task === 'function' ? execution.task() : null;
       if (execution && typeof execution.recordTask === 'function' && (resumedObjective || inProgressPrev)) {
@@ -2366,10 +2332,11 @@ export const embodiedToolWaitNode = defineNode({
           updatedAt: now,
         });
       }
-      const stepSpeechText = (state.stepSpeechText ?? '').trim();
+      const stepSpeechText = isInnerCompose ? '' : (state.stepSpeechText ?? '').trim();
       const stepDeliveryKey = state.stepDeliveryKey
         || (stepSpeechText && execution ? `${execution.executionId}:step:${state.stepCount}:assistant` : undefined);
       const hasMidLoopReply = stepSpeechText.length > 0;
+      const midLoopBodyMeta = resolveEmbodiedBodyMetadata(latestObservation, state.sessionId || null);
       const midLoopDeliveryContext = hasMidLoopReply
         ? {
             environmentConversationResponse: stepSpeechText,
@@ -2377,6 +2344,7 @@ export const embodiedToolWaitNode = defineNode({
               ...state.responseMetadata,
               ...(inReplyTo ? { inReplyTo } : {}),
               ...(stepDeliveryKey ? { idempotencyKey: stepDeliveryKey } : {}),
+              ...(midLoopBodyMeta ? { body: midLoopBodyMeta } : {}),
               origin: state.origin,
               loopStep: state.stepCount,
               progressUpdate: true,
@@ -2473,7 +2441,7 @@ export const embodiedToolWaitNode = defineNode({
     }
 
     // 7. Sole authoritative task-lifecycle terminator: commit terminal ExecutionObjective to ExecutionStore!
-    if (state.oneShotMode) {
+    if (terminal?.status === 'completed') {
       const failedFeedback = latestFeedback
         && ['failed', 'rejected', 'expired', 'cancelled', 'outcome_unknown'].includes(latestFeedback.type)
         ? latestFeedback
@@ -2483,7 +2451,7 @@ export const embodiedToolWaitNode = defineNode({
       );
       if (failedFeedback) {
         terminal = {
-          ...(terminal ?? { summary: failedFeedback.message || `Action ${failedFeedback.type}` }),
+          ...terminal,
           status: failedFeedback.type === 'cancelled' ? 'cancelled' : 'failed',
           summary: failedFeedback.message || `Action ${failedFeedback.type}`,
         };
@@ -2496,7 +2464,7 @@ export const embodiedToolWaitNode = defineNode({
               ? failedResultEntry.delta.message
               : `Action ${failedResultEntry.status}`;
         terminal = {
-          ...(terminal ?? { summary: failedSummary }),
+          ...terminal,
           status: failedResultEntry.status === 'cancelled' ? 'cancelled' : 'failed',
           summary: failedSummary,
         };
@@ -2506,15 +2474,15 @@ export const embodiedToolWaitNode = defineNode({
       status: 'completed',
       summary: 'Completed.',
     };
-    const explicitFinal = (effectiveTerminal.speak_final ?? '').trim();
-    const allSpokenParts = state.spokenConversationParts ?? [];
+    const explicitFinal = isInnerCompose ? '' : (effectiveTerminal.speak_final ?? '').trim();
+    const allSpokenParts = isInnerCompose ? [] : (state.spokenConversationParts ?? []);
     const accumulatedSpoken = allSpokenParts.join(' ').trim();
     const finalReply = accumulatedSpoken || explicitFinal;
     const alreadyDelivered = state.deliveredConversationCount ?? 0;
     const undeliveredParts = allSpokenParts.slice(alreadyDelivered);
     const undeliveredReply = undeliveredParts.join(' ').trim()
       || (alreadyDelivered === 0 ? explicitFinal : '');
-    const hasFinalReply = undeliveredReply.length > 0;
+    const hasFinalReply = !isInnerCompose && undeliveredReply.length > 0;
     const terminalDeliveryKey = hasFinalReply
       ? (state.stepDeliveryKey || (execution ? `${execution.executionId}:step:${state.stepCount}:assistant` : undefined))
       : undefined;
@@ -2528,8 +2496,8 @@ export const embodiedToolWaitNode = defineNode({
 
     const isParkedOutcome = effectiveTerminal.status === 'parked' || effectiveTerminal.status === 'await_user';
     const taskDecision: Record<string, unknown> = {
-      objective: resumedObjective?.objective || state.oneShotTaskDecision?.objective || state.instruction || effectiveTerminal.summary,
-      completionCriteria: resumedObjective?.completionCriteria || state.oneShotTaskDecision?.completionCriteria || effectiveTerminal.summary,
+      objective: resumedObjective?.objective || state.instruction || effectiveTerminal.summary,
+      completionCriteria: resumedObjective?.completionCriteria || effectiveTerminal.summary,
       outcome: mappedOutcome,
       reason: effectiveTerminal.summary,
       objectiveComplete,
@@ -2542,7 +2510,6 @@ export const embodiedToolWaitNode = defineNode({
     const hasActionOrGoal = Boolean(
       previousTask
       || resumedObjective
-      || state.oneShotMode
       || state.stepCount > 1
       || state.pendingItems.length > 0
       || effectiveTerminal.status !== 'completed',
@@ -2606,10 +2573,12 @@ export const embodiedToolWaitNode = defineNode({
       }
     }
 
+    const terminalBodyMeta = resolveEmbodiedBodyMetadata(latestObservation, state.sessionId || null);
     const deliveryMetadata = {
       ...state.responseMetadata,
       ...(inReplyTo ? { inReplyTo } : {}),
       ...(terminalDeliveryKey ? { idempotencyKey: terminalDeliveryKey } : {}),
+      ...(terminalBodyMeta ? { body: terminalBodyMeta } : {}),
       origin: state.origin,
       objectiveStatus: effectiveTerminal.status,
     };

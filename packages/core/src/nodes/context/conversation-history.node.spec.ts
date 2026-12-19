@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mock, test } from 'node:test'
 
-const conversation = [{ role: 'user', content: 'Continue the request.', timestamp: '2026-10-10T01:35:00Z' }]
+const conversation: Array<Record<string, any>> = [{ role: 'user', content: 'Continue the request.', timestamp: '2026-10-10T01:35:00Z' }]
 const inner = [{ role: 'assistant', content: 'An earlier private reflection.', timestamp: '2026-10-10T01:30:00Z' }]
 const reads: string[] = []
 let failMode: string | null = null
@@ -176,6 +176,80 @@ test('blockStride anchors immediately on mixed legacy buffers where older entrie
     assert.deepEqual(firstContents.slice(0, 8), Array(8).fill('Legacy-16'))
     // latestSeq = 40..41: anchor wraps once by 8 to Legacy-24 (virtual seq 24)
     assert.deepEqual(firstContents.slice(8, 10), ['Legacy-24', 'Legacy-24'])
+  } finally {
+    conversation.splice(0, conversation.length, ...original)
+  }
+})
+
+test('conversation mode excludes direct terminal entries and replies while retaining companion-delegated Big Brother replies', async () => {
+  const original = [...conversation]
+  try {
+    conversation.splice(
+      0,
+      conversation.length,
+      { role: 'user', content: 'Hey how are you?', timestamp: '1' },
+      { role: 'assistant', content: 'Doing great!', timestamp: '2' },
+      {
+        role: 'user',
+        content: 'Audit packages/core/src/graph-executor.ts for bugs',
+        timestamp: '3',
+        meta: {
+          source: 'big-brother-tools',
+          directTerminal: true,
+          idempotencyKey: 'terminal-direct:sub-1:user',
+        },
+      },
+      {
+        role: 'assistant',
+        content: 'Found 3 issues in graph-executor.ts...',
+        timestamp: '4',
+        meta: {
+          source: 'big-brother-tools',
+          inReplyTo: 'terminal-direct:sub-1:user',
+          idempotencyKey: 'big-brother-tools:task-1:assistant',
+        },
+      },
+      {
+        role: 'user',
+        content: 'Channel-tagged terminal command',
+        timestamp: '5',
+        meta: {
+          channel: 'terminal',
+          idempotencyKey: 'custom-terminal-1:user',
+        },
+      },
+      {
+        role: 'user',
+        content: 'Can you ask Big Brother to check my package.json?',
+        timestamp: '6',
+        meta: { idempotencyKey: 'persona-chat:turn-2:user' },
+      },
+      {
+        role: 'assistant',
+        content: 'Big Brother checked package.json and everything looks healthy.',
+        timestamp: '7',
+        meta: {
+          source: 'big-brother-tools',
+          inReplyTo: 'persona-chat:turn-2:user',
+          idempotencyKey: 'big-brother-tools:task-2:assistant',
+        },
+      },
+    )
+
+    const result = await ConversationHistoryNode.execute(
+      {},
+      { username: 'fixture' },
+      { limit: 20, includeInnerDialogue: false },
+    )
+    assert.deepEqual(
+      result.history.map((m: any) => m.content),
+      [
+        'Hey how are you?',
+        'Doing great!',
+        'Can you ask Big Brother to check my package.json?',
+        'Big Brother checked package.json and everything looks healthy.',
+      ],
+    )
   } finally {
     conversation.splice(0, conversation.length, ...original)
   }

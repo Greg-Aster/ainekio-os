@@ -94,14 +94,21 @@ export const ContextBuilderNode: NodeDefinition = defineNode({
     const interpretation = searchInterpretation?.interpretation ?? '';
     const rejectedCount = searchInterpretation?.rejectedCount ?? 0;
 
+    const cachedContextPackage = context.contextPackage
+      && typeof context.contextPackage === 'object'
+      && !Array.isArray(context.contextPackage)
+      && Object.keys(context.contextPackage).length > 0
+      ? context.contextPackage
+      : null;
+
     // Extract memories - prefer relevantMemories from search interpreter, fall back to direct memories input
     const interpretedMemories = searchInterpretation?.relevantMemories || [];
     const directMemories = Array.isArray(memoriesInput) ? memoriesInput : (memoriesInput?.memories || memoriesInput?.relevantMemories || []);
     const fallbackMemories = interpretedMemories.length > 0 ? interpretedMemories : directMemories;
-    const memories = context.contextPackage?.memories || fallbackMemories;
+    const memories = cachedContextPackage?.memories || fallbackMemories;
 
     // Conversation history - from input or context
-    const conversationHistory = context.contextPackage?.conversationHistory ||
+    const conversationHistory = cachedContextPackage?.conversationHistory ||
       (Array.isArray(conversationHistoryInput) ? conversationHistoryInput : conversationHistoryInput?.messages) ||
       context.conversationHistory || [];
 
@@ -129,8 +136,8 @@ export const ContextBuilderNode: NodeDefinition = defineNode({
     const persona = personaInput || context.persona || null;
 
     // Build context payload
-    const contextPayload: Record<string, any> = context.contextPackage
-      ? { ...context.contextPackage, query, mode, memories, persona, analysis }
+    const contextPayload: Record<string, any> = cachedContextPackage
+      ? { ...cachedContextPackage, query, mode, memories, persona, analysis }
       : {
           query,
           mode,
@@ -222,18 +229,63 @@ export const ContextBuilderNode: NodeDefinition = defineNode({
       userSections.push(query);
     }
 
-    const historyMessages = Array.isArray(conversationHistory)
+    const historyEntries = Array.isArray(conversationHistory)
       ? conversationHistory
           .filter((msg: any) => (
             (msg?.role === 'user' || msg?.role === 'assistant')
             && typeof (msg?.content ?? msg?.message) === 'string'
             && String(msg?.content ?? msg?.message).trim().length > 0
           ))
-          .map((msg: any) => ({
-            role: msg.role as 'user' | 'assistant',
-            content: String(msg.content ?? msg.message),
-          }))
       : [];
+
+    // user-input may already flush the current user message into the rolling
+    // conversation buffer before conversation-history loads it. Pop a matching
+    // trailing user turn so messages alternate user/assistant and include the
+    // active query only once.
+    const activeIdempotencyKeys = new Set<string>();
+    const explicitUserEntryKey = typeof context.userMessageEntry?.meta?.idempotencyKey === 'string'
+      ? context.userMessageEntry.meta.idempotencyKey.trim()
+      : '';
+    if (explicitUserEntryKey) activeIdempotencyKeys.add(explicitUserEntryKey);
+    const inputQueryKey = typeof queryInput === 'object' && queryInput && typeof queryInput.meta?.idempotencyKey === 'string'
+      ? queryInput.meta.idempotencyKey.trim()
+      : '';
+    if (inputQueryKey) activeIdempotencyKeys.add(inputQueryKey);
+    const callerKey = typeof context.idempotencyKey === 'string' ? context.idempotencyKey.trim() : '';
+    if (callerKey) {
+      activeIdempotencyKeys.add(callerKey);
+      activeIdempotencyKeys.add(`${callerKey}:user`);
+    }
+    const occurrenceKey = typeof context.graphExecution?.occurrenceId === 'string'
+      ? context.graphExecution.occurrenceId.trim()
+      : '';
+    if (occurrenceKey) {
+      activeIdempotencyKeys.add(occurrenceKey);
+      activeIdempotencyKeys.add(`${occurrenceKey}:user`);
+    }
+
+    const trimmedQuery = query.trim();
+    const lastHistoryEntry = historyEntries.at(-1);
+    if (lastHistoryEntry?.role === 'user' && userSections.length > 0) {
+      const lastContent = String(lastHistoryEntry.content ?? lastHistoryEntry.message).trim();
+      const lastKey = typeof lastHistoryEntry.meta?.idempotencyKey === 'string'
+        ? lastHistoryEntry.meta.idempotencyKey.trim()
+        : '';
+      const matchesIdempotencyKey = Boolean(lastKey) && (
+        activeIdempotencyKeys.has(lastKey)
+        || (Boolean(callerKey) && lastKey.startsWith(`${callerKey}:user:`))
+        || (Boolean(occurrenceKey) && lastKey.startsWith(`${occurrenceKey}:user:`))
+      );
+      const matchesQuery = Boolean(trimmedQuery) && lastContent === trimmedQuery;
+      if (matchesIdempotencyKey || matchesQuery) {
+        historyEntries.pop();
+      }
+    }
+
+    const historyMessages = historyEntries.map((msg: any) => ({
+      role: msg.role as 'user' | 'assistant',
+      content: String(msg.content ?? msg.message),
+    }));
 
     const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
       { role: 'system', content: basePersonaSystemPrompt },

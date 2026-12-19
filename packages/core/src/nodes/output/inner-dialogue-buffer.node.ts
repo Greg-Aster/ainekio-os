@@ -14,6 +14,7 @@ import {
   type ConversationMessage,
 } from '../../conversation-buffer.js';
 import { getUser } from '../../users.js';
+import { resolveEmbodiedBodyMetadata } from '../../subconscious-governor/foreground-mind.js';
 import { defineNode, isSafeCssColor, type NodeExecutor } from '../types.js';
 
 function resolveNodeBufferUsername(context: Record<string, any>): string {
@@ -133,11 +134,15 @@ const admitSingle: NodeExecutor = async (inputs, context, properties) => {
     explicitRecord?.meta && typeof explicitRecord.meta === 'object' ? explicitRecord.meta : {}
   ) as Record<string, any>;
   const { displayColor: _inputDisplayColor, ...sanitizedMetadataInput } = metadataInput;
+  const bodyProvenance = sanitizedExplicitMeta.body === undefined && sanitizedMetadataInput.body === undefined
+    ? resolveEmbodiedBodyMetadata(context.environmentObservation, typeof context.sessionId === 'string' ? context.sessionId : null)
+    : null;
   const meta = {
     type: role,
     source: role === 'thought' ? 'user' : 'agent',
     ...sanitizedExplicitMeta,
     ...sanitizedMetadataInput,
+    ...(bodyProvenance ? { body: bodyProvenance } : {}),
     tags,
     ...(dialogueSource ? { dialogueSource } : {}),
     ...(displayColor ? { displayColor } : {}),

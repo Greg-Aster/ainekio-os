@@ -29,6 +29,7 @@ export function registerEnvironmentToolsWorkHandler(): void {
       ? task.input.inReplyTo.trim()
       : sanitizedParent.inReplyTo;
     const workIdentity = task.durable?.effectId || task.id;
+    const isDirectTerminal = task.input.selectedContext?.directUserRequest === true;
     const targetGraph = task.input.graph
       ?? (await (await import('../../graph-streaming.js')).loadGraphForMode('big-brother-tool', user.username)).graph;
     const state = await runGraph({
@@ -36,6 +37,7 @@ export function registerEnvironmentToolsWorkHandler(): void {
       signal: context.signal,
       context: {
         ...sanitizedParent.graphContext,
+        ...(isDirectTerminal ? { conversationBufferMode: 'terminal' } : {}),
         graphExecution: undefined,
         idempotencyKey: `big-brother-tools:${workIdentity}`,
         memoryTimestamp: undefined,
@@ -55,6 +57,7 @@ export function registerEnvironmentToolsWorkHandler(): void {
         userMessageEntry: undefined,
         environmentConversationMetadata: {
           source: 'big-brother-tools',
+          ...(isDirectTerminal ? { channel: 'terminal', directTerminal: true } : {}),
           taskId: task.id,
           ...(task.durable?.effectId ? { effectId: task.durable.effectId } : {}),
           ...(explicitInReplyTo ? { inReplyTo: explicitInReplyTo } : {}),

@@ -24,7 +24,12 @@ import { loadPersonaWithFacet } from '../../identity.js';
 import { PersonaFormatterNode } from '../cognitive/persona-formatter.node.js';
 import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
 import { storageClient } from '../../storage-client.js';
-import { isOperationalStatusInnerEntry } from '../../subconscious-governor/foreground-mind.js';
+import {
+  isOperationalStatusInnerEntry,
+  matchesEmbodiedBodyProvenance,
+  resolveEmbodiedBodyMetadata,
+  type EmbodiedBodyProvenance,
+} from '../../subconscious-governor/foreground-mind.js';
 import type { EnvironmentObservation, EnvironmentVisualFrame } from '../../environment-interface/index.js';
 import { projectEnvironmentHistory } from '../../environment-interface/task-selection.js';
 import {
@@ -61,6 +66,26 @@ function extractInlineObservationImage(
   return null;
 }
 
+function filterHistoryByEmbodiedBodyScope(
+  value: unknown,
+  currentBody: EmbodiedBodyProvenance | null,
+): unknown {
+  if (!currentBody) return value;
+  if (Array.isArray(value)) {
+    return value.filter((entry: unknown) => {
+      if (!isRecord(entry) || !isRecord(entry.meta) || !isRecord(entry.meta.body)) return true;
+      return matchesEmbodiedBodyProvenance(entry.meta.body, currentBody);
+    });
+  }
+  if (isRecord(value) && Array.isArray(value.messages)) {
+    return {
+      ...value,
+      messages: filterHistoryByEmbodiedBodyScope(value.messages, currentBody),
+    };
+  }
+  return value;
+}
+
 export async function executeToolLoopContextInit(
   inputs: Record<string, any>,
   context: NodeExecutionContext,
@@ -85,7 +110,14 @@ export async function executeToolLoopContextInit(
     ? await resolveMemoryWork(inputs.memoryWork, context)
     : undefined;
   const memoryItems = relevantMemoryItems(recalled?.memories ?? inputs.memories);
-  const filteredConversationHistory = filterOperationalInnerHistoryEntries(inputs.conversationHistory);
+  const activeBodyMeta = resolveEmbodiedBodyMetadata(
+    observation,
+    typeof context.sessionId === 'string' ? context.sessionId : null,
+  );
+  const filteredConversationHistory = filterHistoryByEmbodiedBodyScope(
+    filterOperationalInnerHistoryEntries(inputs.conversationHistory),
+    activeBodyMeta,
+  );
   const suppliedHistory = projectEnvironmentHistory(filteredConversationHistory);
   const recentDialogue = conversationMessages(suppliedHistory.conversation, true, rawInstruction);
   const recentInnerDialogue = suppliedHistory.innerDialogue

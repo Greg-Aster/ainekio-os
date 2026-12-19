@@ -834,6 +834,7 @@ export const embodiedToolDispatchNode = defineNode({
     // ------------------------------------------------------------------
     const assistantText = typeof inputs.response === 'string' ? inputs.response : '';
     const assistantThinking = typeof inputs.thinking === 'string' ? inputs.thinking : '';
+    const isInnerCompose = context.composeTarget === 'inner';
     const toolCalls: ProviderToolCall[] = Array.isArray(inputs.toolCalls)
       ? (inputs.toolCalls as ProviderToolCall[]).filter(tc => Boolean(tc?.function?.name))
       : [];
@@ -853,7 +854,10 @@ export const embodiedToolDispatchNode = defineNode({
       const suppressSoloSpeechEcho = prior?.priorStepWasSoloConversationSpeech === true
         && spokenConversationParts.length > 0;
       let emitSpeechText = '';
-      if (normalized && !suppressSoloSpeechEcho) {
+      const plainInnerSpeechParts: string[] = [];
+      if (normalized && isInnerCompose) {
+        plainInnerSpeechParts.push(normalized);
+      } else if (normalized && !suppressSoloSpeechEcho) {
         const normKey = normalizeSpokenComparison(normalized);
         const normJoined = normalizeSpokenComparison(spokenConversationParts.join(' '));
         const alreadySpoken = Boolean(normKey) && (
@@ -865,20 +869,24 @@ export const embodiedToolDispatchNode = defineNode({
           emitSpeechText = normalized;
         }
       }
-      const inner = buildInnerThoughtOutputs(assistantThinking, [], stepCount, origin, Boolean(emitSpeechText));
+      const inner = buildInnerThoughtOutputs(
+        assistantThinking,
+        plainInnerSpeechParts,
+        stepCount,
+        origin,
+        Boolean(emitSpeechText),
+      );
       const joinedSpoken = spokenConversationParts.join(' ').trim();
       const terminal: EmbodiedTerminalObjective = {
         status: 'completed',
         summary: joinedSpoken || normalized || 'Completed without spoken reply.',
-        ...((!suppressSoloSpeechEcho && normalized) ? { speak_final: normalized } : {}),
+        ...((!isInnerCompose && !suppressSoloSpeechEcho && normalized) ? { speak_final: normalized } : {}),
       };
       const dispatchState: EmbodiedDispatchStateWithObstructions = {
         ...baseState,
         spokenConversationParts: [...spokenConversationParts],
         pendingItems: [],
         terminal,
-        escalateToLoop: false,
-        oneShotMode: false,
         timings,
         lastToolCalls: [],
         stepSpeechText: emitSpeechText,
@@ -935,7 +943,7 @@ export const embodiedToolDispatchNode = defineNode({
       // 1. speak_aloud -> ZERO hidden TTS calls! Emit strictly on speechText / innerSpeechText ports.
       if (toolName === 'speak_aloud') {
         const text = typeof args.text === 'string' ? args.text.trim() : '';
-        const mode = args.mode === 'inner' ? 'inner' : 'conversation';
+        const mode = isInnerCompose || args.mode === 'inner' ? 'inner' : 'conversation';
         let immediateResult: Record<string, unknown>;
         if (mode === 'inner') {
           if (text) {
@@ -1005,13 +1013,17 @@ export const embodiedToolDispatchNode = defineNode({
           && toolCalls.every(candidate => candidate.function.name === 'complete_or_park_objective');
         const speakFinal = isTerminalOnlyAfterSoloSpeech ? '' : rawSpeakFinal;
         if (speakFinal) {
-          const normFinal = normalizeSpokenComparison(speakFinal);
-          const normJoined = normalizeSpokenComparison(spokenConversationParts.join(' '));
-          const alreadySpoken = normFinal === normJoined
-            || spokenConversationParts.some(part => normalizeSpokenComparison(part) === normFinal);
-          if (!alreadySpoken) {
-            speechParts.push(speakFinal);
-            spokenConversationParts.push(speakFinal);
+          if (isInnerCompose) {
+            innerSpeechParts.push(speakFinal);
+          } else {
+            const normFinal = normalizeSpokenComparison(speakFinal);
+            const normJoined = normalizeSpokenComparison(spokenConversationParts.join(' '));
+            const alreadySpoken = normFinal === normJoined
+              || spokenConversationParts.some(part => normalizeSpokenComparison(part) === normFinal);
+            if (!alreadySpoken) {
+              speechParts.push(speakFinal);
+              spokenConversationParts.push(speakFinal);
+            }
           }
         }
         terminal = {
@@ -1023,7 +1035,7 @@ export const embodiedToolDispatchNode = defineNode({
           ...(typeof args.next_hint === 'string' && args.next_hint.trim()
             ? { next_hint: args.next_hint.trim() }
             : {}),
-          ...(speakFinal ? { speak_final: speakFinal } : {}),
+          ...(!isInnerCompose && speakFinal ? { speak_final: speakFinal } : {}),
         };
         const terminalExtraEffects: string[] = [];
         if (
@@ -2164,8 +2176,6 @@ export const embodiedToolDispatchNode = defineNode({
       spokenConversationParts: [...spokenConversationParts],
       pendingItems,
       terminal,
-      escalateToLoop: false,
-      oneShotMode: false,
       timings,
       lastToolCalls: toolCalls,
       stepSpeechText: speechText,

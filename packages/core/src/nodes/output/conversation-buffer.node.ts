@@ -12,6 +12,7 @@ import {
   type ConversationMessage,
 } from '../../conversation-buffer.js';
 import { getUser } from '../../users.js';
+import { resolveEmbodiedBodyMetadata } from '../../subconscious-governor/foreground-mind.js';
 import { defineNode, type NodeExecutor } from '../types.js';
 
 function resolveNodeBufferUsername(context: Record<string, any>): string {
@@ -60,12 +61,16 @@ function normalizeEntryIdentity(
     || (baseKey
       ? (turnIndex !== undefined ? `${baseKey}:${entry.role}:${turnIndex}` : `${baseKey}:${entry.role}`)
       : '');
+  const bodyProvenance = meta.body === undefined
+    ? resolveEmbodiedBodyMetadata(context.environmentObservation, typeof context.sessionId === 'string' ? context.sessionId : null)
+    : null;
   return {
     ...entry,
     content: entry.content,
     timestamp: entryTimestamp(entry, context),
     meta: {
       ...meta,
+      ...(bodyProvenance ? { body: bodyProvenance } : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
     },
   };
@@ -100,6 +105,19 @@ function taskLifecycleMetadata(value: unknown): Record<string, unknown> | null {
   }
 }
 
+function sanitizeAssistantMetadata(value: unknown): Record<string, unknown> {
+  const parsed = taskLifecycleMetadata(value);
+  if (!parsed) return {};
+  if (
+    typeof parsed.result === 'string'
+    && (parsed.taskId !== undefined || parsed.effectId !== undefined || parsed.state !== undefined || parsed.source === 'big-brother-tools')
+  ) {
+    const { result: _rawResult, ...receipt } = parsed;
+    return receipt;
+  }
+  return parsed;
+}
+
 /** Shared entry preparation for buffer admission and optional long-term-only input saving. */
 export function prepareConversationEntries(inputs: Record<string, any>, context: Record<string, any>): ConversationMessage[] {
   const pending = context.pendingInstructionTurns as Array<Record<string, any>> | undefined;
@@ -111,7 +129,10 @@ export function prepareConversationEntries(inputs: Record<string, any>, context:
   }
   const assistantResponse = assistantResponseText(inputs);
   const taskLifecycle = taskLifecycleMetadata(inputs.taskLifecycle);
-  const assistantMetadata = taskLifecycleMetadata(inputs.metadata) ?? {};
+  const assistantMetadata = {
+    ...sanitizeAssistantMetadata(context.environmentConversationMetadata),
+    ...sanitizeAssistantMetadata(inputs.metadata),
+  };
   const explicitEntry = inputs.entry;
   const userEntry = inputs.userEntry;
   const entries: ConversationMessage[] = [];
@@ -193,6 +214,21 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       skipped: true,
       entries: [],
       reason: 'No authenticated username',
+      response: assistantResponse,
+      responseBufferId: inputs.responseBufferId || '',
+      passthrough,
+    };
+  }
+
+  const isGuestSession = context.userRole === 'guest'
+    || username.toLowerCase() === 'guest'
+    || (context.cognitiveMode === 'emulation' && context.allowMemoryWrites === false);
+  if (isGuestSession) {
+    return {
+      persisted: false,
+      skipped: true,
+      entries: [],
+      reason: 'Guest sessions are read-only',
       response: assistantResponse,
       responseBufferId: inputs.responseBufferId || '',
       passthrough,

@@ -232,10 +232,18 @@ export const ConversationHistoryNode: NodeDefinition = defineNode({
 
     // Operational Agency reviews and raw per-step <think> scratchpads ('reasoning') remain available
     // in the inner buffer for UI inspection and dev TTS, without replaying as prompt instructions.
+    // Direct Terminal coding sessions remain isolated from conversational prompt history.
     messages = messages.filter((message: any) => {
       if (message.role === 'reasoning') return false
-      if (message.role === 'user' || message.meta?.source === 'user') return true
       const meta = message.meta
+      if (mode === 'conversation' && meta && typeof meta === 'object') {
+        if (meta.directTerminal === true || meta.channel === 'terminal') return false
+        const idempotencyKey = typeof meta.idempotencyKey === 'string' ? meta.idempotencyKey : ''
+        if (idempotencyKey.startsWith('terminal-direct:')) return false
+        const inReplyTo = typeof meta.inReplyTo === 'string' ? meta.inReplyTo : ''
+        if (inReplyTo.startsWith('terminal-direct:')) return false
+      }
+      if (message.role === 'user' || meta?.source === 'user') return true
       if (meta?.dialogueSource === 'desire-thought') return true
       return !(typeof meta?.type === 'string' && meta.type.startsWith('desire_'))
         && !(Array.isArray(meta?.tags) && meta.tags.includes('agency'))
