@@ -7,7 +7,7 @@ import { get } from 'svelte/store'
 import { readJsonSafe } from '../lib/client/api-config.js'
 import { projectBufferFeed, receiveLiveConversation, replaceBufferSlice } from '../lib/client/buffer-feed.js'
 import { useMessages } from '../lib/client/composables/useMessages.js'
-import { buildConversationParams, buildResponsePipelineRequestBody, responsePipelineCardTypeForReply, parseConversationStreamEvent } from '../lib/client/conversation-transport.js'
+import { buildPersonaChatPayload, buildResponsePipelineRequestBody, responsePipelineCardTypeForReply, parseConversationStreamEvent } from '../lib/client/conversation-transport.js'
 
 const chat = readFileSync(new URL('./ChatInterface.svelte', import.meta.url), 'utf8')
 const script = ts.createSourceFile('ChatInterface.ts', chat.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1], ts.ScriptTarget.Latest, true)
@@ -65,10 +65,9 @@ function fixture(terminalSelected = false, overrides: Record<string, any> = {}) 
     messages, messagesApi, replaceBufferSlice, receiveLiveConversation,
     liveConversationMessages: [], queuedChatStreams: new Map(), activeChatTaskId: null,
     isComponentMounted: true, loading: false, mode: 'conversation',
-    $conversationSessionId: 'original-session', $selectedMessage: null, $currentMode: 'dual', $yoloModeStore: false,
+    $conversationSessionId: 'original-session', $selectedMessage: null, $currentMode: 'dual',
     URLSearchParams, EventSource: { CLOSED: 2 }, CustomEvent, readJsonSafe,
-    buildConversationParams, buildResponsePipelineRequestBody, responsePipelineCardTypeForReply, parseConversationStreamEvent,
-    readLlmOptions: () => ({ temperature: 0.7 }),
+    buildPersonaChatPayload, buildResponsePipelineRequestBody, responsePipelineCardTypeForReply, parseConversationStreamEvent,
     activityApi: { signalActivity() {} }, ttsEnabled: false,
     speechOutput: 'browser', speechPreferenceLoading: false, speechPreferenceError: '',
     speechPrefSeq: 0, speechPrefRead: null, ignoringSelfVoiceUpdate: false,
@@ -262,8 +261,9 @@ for (const route of ['conversation', 'inner', 'focused'] as const) {
       assert.equal(admitted.kind, 'persona-chat')
       assert.equal(request.mode, route)
       assert.equal(request.replyToContent, 'Original selected content')
-      assert.equal(request.reasoningDepth, '0')
-      assert.deepEqual(JSON.parse(request.llm), { temperature: 0.7 })
+      assert.equal('reasoningDepth' in request, false)
+      assert.equal('llm' in request, false)
+      assert.equal('yolo' in request, false)
     }
     assert.equal(f.state.input, 'Newer draft')
     assert.equal(get(f.messagesApi.selectedMessage), newerReply)
@@ -655,4 +655,66 @@ test('voice direct send preserves unsent draft, terminal send tolerates missing 
   assert.match(get(f.messages).at(-1)!.content, /Could not cancel task \(502\)/)
   await f.state.handleValidate('profile:memory/1.json', 'correct')
   assert.ok(f.errors.some(msg => /Failed to validate \(502\)/i.test(msg)))
+})
+
+test('submitMessage stops local audio without blocking on /api/tts-queue-interrupt, unlock, or duplicate activity pings', async () => {
+  const interruptDecl = script.statements.find(statement =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === 'interruptAssistantSpeech')!
+  assert.ok(interruptDecl, 'ChatInterface.svelte must declare interruptAssistantSpeech')
+
+  const interruptedLocally: string[] = []
+  let unlockCalls = 0
+  let activitySignals = 0
+  const requests: Array<{ url: string; body: any }> = []
+  const f = fixture(false, {
+    ttsApi: {
+      interruptPlayback: (reason: string) => { interruptedLocally.push(reason) },
+      // Deliberately never resolves to prove sendMessage does not block admission on WebAudio unlock.
+      ensureAudioUnlocked: () => {
+        unlockCalls += 1
+        return new Promise<boolean>(() => {})
+      },
+      prefetchVoiceResources() {},
+      cleanup() {},
+    },
+    activityApi: { signalActivity: () => { activitySignals += 1 } },
+    apiFetch: async (url: string, options: any = {}) => {
+      requests.push({ url, body: options.body ? JSON.parse(options.body) : undefined })
+      if (url === '/api/unified-queue') {
+        return Response.json({ success: true, task: { id: 'fast-accepted-1' } })
+      }
+      return Response.json({ success: true })
+    },
+  })
+  vm.runInContext(transpile(interruptDecl.getText(script)), f.state)
+
+  f.state.input = 'Hello, how are you?'
+  await f.state.sendMessage()
+
+  assert.deepEqual(interruptedLocally, ['interrupted'])
+  assert.equal(unlockCalls, 1, 'submitMessage must trigger local WebAudio unlock without awaiting it')
+  assert.equal(activitySignals, 0, 'submitMessage must not fire a duplicate activityApi.signalActivity()')
+  assert.deepEqual(requests.map(r => r.url), ['/api/unified-queue'], 'submitMessage must only POST /api/unified-queue')
+  assert.deepEqual(requests[0]!.body.input.personaChat, {
+    message: 'Hello, how are you?',
+    mode: 'conversation',
+    sessionId: 'original-session',
+  })
+
+  // Non-user-input interruptions still notify /api/tts-queue-interrupt, and localOnly overrides work explicitly.
+  requests.length = 0
+  interruptedLocally.length = 0
+  await f.state.interruptAssistantSpeech('barge-in')
+  await f.state.interruptAssistantSpeech('manual-stop')
+  await f.state.interruptAssistantSpeech('speech-disabled')
+  await f.state.interruptAssistantSpeech('manual-stop', { localOnly: true })
+  await f.state.interruptAssistantSpeech('user-input', { localOnly: false })
+
+  assert.deepEqual(interruptedLocally, ['interrupted', 'interrupted', 'disabled', 'interrupted', 'interrupted'])
+  assert.deepEqual(requests, [
+    { url: '/api/tts-queue-interrupt', body: { reason: 'barge-in' } },
+    { url: '/api/tts-queue-interrupt', body: { reason: 'manual-stop' } },
+    { url: '/api/tts-queue-interrupt', body: { reason: 'speech-disabled' } },
+    { url: '/api/tts-queue-interrupt', body: { reason: 'user-input' } },
+  ])
 })

@@ -8,7 +8,7 @@
   import MessageList from './chat/MessageList.svelte';
   import ApprovalPrompt from './ApprovalPrompt.svelte';
   import { canWriteMemory, currentMode, isOwner, policyStore } from '../stores/security-policy';
-  import { currentUserStore, yoloModeStore } from '../stores/navigation';
+  import { currentUserStore } from '../stores/navigation';
   import {
     applyAssistantSpeechPreference,
     nextSpeechOutputState,
@@ -28,10 +28,9 @@
   } from '../lib/client/composables/useMessages';
   import { apiEventSource, apiFetch, readJsonSafe } from '../lib/client/api-config';
   import {
-    buildConversationParams,
+    buildPersonaChatPayload,
     buildResponsePipelineRequestBody,
     parseConversationStreamEvent,
-    readLlmOptions,
     responsePipelineCardTypeForReply,
   } from '../lib/client/conversation-transport';
   import { autonomyModeDefinition, nextAutonomyMode, type AutonomyMode } from '../lib/client/active-operator-modes';
@@ -386,9 +385,12 @@
 
   async function interruptAssistantSpeech(
     reason: 'user-input' | 'barge-in' | 'manual-stop' | 'speech-disabled',
+    options?: { localOnly?: boolean },
   ): Promise<void> {
     const stopReason = reason === 'speech-disabled' ? 'disabled' : 'interrupted';
     ttsApi.interruptPlayback(stopReason);
+    const localOnly = options?.localOnly ?? (reason === 'user-input');
+    if (localOnly) return;
     try {
       const response = await apiFetch('/api/tts-queue-interrupt', {
         method: 'POST',
@@ -771,30 +773,25 @@
       responsePipeline: buildResponsePipelineRequestBody(message, card.type, card.data, sessionId, replyTo.responseBufferId),
     } : {
       kind: 'persona-chat',
-      personaChat: Object.fromEntries(buildConversationParams({
+      personaChat: buildPersonaChatPayload({
         message,
         mode: target,
         sessionId,
-        reasoningDepth: 0,
-        yoloMode: $yoloModeStore,
-        llmOptions: readLlmOptions(),
         replyTo: {
           questionId: replyTo.questionId || undefined,
           content: replyTo.content || undefined,
           desireId: replyTo.desireId || undefined,
           desireTitle: replyTo.desireTitle || undefined,
         },
-      }).entries()),
+      }),
     };
 
     sendInProgress = true;
     try {
       await interruptAssistantSpeech('user-input');
       if (!isComponentMounted) return;
-      await ttsApi.ensureAudioUnlocked();
-      if (!isComponentMounted) return;
+      void ttsApi.ensureAudioUnlocked();
       if (ttsEnabled) ttsApi.prefetchVoiceResources();
-      activityApi.signalActivity();
       if (!loading) {
         reasoningStages = [];
         thinkingTraceApi.setActive(true);

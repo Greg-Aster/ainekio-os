@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { get } from 'svelte/store';
 import {
-  buildConversationParams,
+  buildPersonaChatPayload,
   buildResponsePipelineRequestBody,
   parseConversationStreamEvent,
   responsePipelineCardTypeForReply,
@@ -142,22 +142,43 @@ test('response pipeline requests carry the conversation session id', () => {
   );
 });
 
-test('buildConversationParams preserves full replyTo.content without 500-char truncation and omits dead reason/graph params', () => {
+test('buildPersonaChatPayload returns a plain object with full replyTo metadata and omits dead transport fields', () => {
   const longReply = 'A'.repeat(1200) + '-tail';
-  const params = buildConversationParams({
+  const payload = buildPersonaChatPayload({
     message: 'Follow up',
     mode: 'conversation',
-    reasoningDepth: 2,
     sessionId: 'session-1',
-    yoloMode: false,
-    llmOptions: { temperature: 0.5 },
-    replyTo: { content: longReply, questionId: 'q-1' },
+    replyTo: {
+      content: longReply,
+      questionId: 'q-1',
+      desireId: 'd-1',
+      desireTitle: 'Explore room',
+    },
   });
-  assert.equal(params.get('replyToContent'), longReply);
-  assert.equal(params.has('reason'), false);
-  assert.equal(params.has('graph'), false);
-  assert.equal(params.get('reasoningDepth'), '2');
-  assert.deepEqual(JSON.parse(params.get('llm')!), { temperature: 0.5 });
+  assert.deepEqual(payload, {
+    message: 'Follow up',
+    mode: 'conversation',
+    sessionId: 'session-1',
+    replyToQuestionId: 'q-1',
+    replyToDesireId: 'd-1',
+    replyToDesireTitle: 'Explore room',
+    replyToContent: longReply,
+  });
+  for (const deadField of ['reasoningDepth', 'llm', 'yolo', 'reason', 'graph']) {
+    assert.equal(deadField in payload, false, `must omit dead field ${deadField}`);
+  }
+
+  const minimal = buildPersonaChatPayload({
+    message: 'Hello',
+    mode: 'inner',
+    sessionId: 'session-2',
+    replyTo: { desireTitle: 'Orphan title without desireId' },
+  });
+  assert.deepEqual(minimal, {
+    message: 'Hello',
+    mode: 'inner',
+    sessionId: 'session-2',
+  });
 });
 
 test('useMessages clearServerBuffer requires cleared: true and deleteMessage clears stale reply-to selection', async () => {

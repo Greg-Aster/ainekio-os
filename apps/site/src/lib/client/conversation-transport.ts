@@ -5,14 +5,21 @@ interface ReplyToMetadata {
   desireTitle?: string;
 }
 
-export interface ConversationParamsInput {
+export interface PersonaChatPayloadInput {
   message: string;
   mode: string;
-  reasoningDepth: number;
   sessionId: string;
-  yoloMode: boolean;
-  llmOptions?: Record<string, unknown>;
   replyTo?: ReplyToMetadata;
+}
+
+export interface PersonaChatPayload {
+  message: string;
+  mode: string;
+  sessionId: string;
+  replyToQuestionId?: string;
+  replyToDesireId?: string;
+  replyToDesireTitle?: string;
+  replyToContent?: string;
 }
 
 export interface ConversationStreamEvent<T = any> {
@@ -37,43 +44,29 @@ export interface SelectedReplyRouteInput {
   isAgencyMessage?: boolean;
 }
 
-export function readLlmOptions(storage: Storage | undefined = globalThis.localStorage): Record<string, unknown> {
-  if (!storage) return {};
-
-  try {
-    const raw = storage.getItem('llmOptions');
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function buildConversationParams(input: ConversationParamsInput): URLSearchParams {
-  const params = new URLSearchParams({
+export function buildPersonaChatPayload(input: PersonaChatPayloadInput): PersonaChatPayload {
+  const payload: PersonaChatPayload = {
     message: input.message,
     mode: input.mode,
-    reasoningDepth: String(input.reasoningDepth),
-    llm: JSON.stringify(input.llmOptions ?? {}),
     sessionId: input.sessionId,
-    yolo: String(input.yoloMode),
-  });
+  };
 
   if (input.replyTo?.questionId) {
-    params.set('replyToQuestionId', input.replyTo.questionId);
+    payload.replyToQuestionId = input.replyTo.questionId;
   }
 
   if (input.replyTo?.desireId) {
-    params.set('replyToDesireId', input.replyTo.desireId);
+    payload.replyToDesireId = input.replyTo.desireId;
     if (input.replyTo.desireTitle) {
-      params.set('replyToDesireTitle', input.replyTo.desireTitle);
+      payload.replyToDesireTitle = input.replyTo.desireTitle;
     }
   }
 
   if (input.replyTo?.content) {
-    params.set('replyToContent', input.replyTo.content);
+    payload.replyToContent = input.replyTo.content;
   }
 
-  return params;
+  return payload;
 }
 
 export function parseConversationStreamEvent(raw: string): ConversationStreamEvent {
