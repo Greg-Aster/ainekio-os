@@ -584,10 +584,22 @@ test('direct /api/terminal/message routes to the single Big Brother coding agent
   assert.equal((sent.data as any).sessionId, existingSession.id, 'Direct Terminal message must target the existing Big Brother session without opening a second window')
   assert.equal(fs.readFileSync(path.join(root, 'desktop-calls.jsonl'), 'utf8').trim().split('\n').length, desktopBefore)
 
-  const convMessages = loadBufferForUser(username, 'conversation').messages
+  const termMessages = loadBufferForUser(username, 'terminal').messages
   assert.ok(
-    convMessages.some(m => m.role === 'user' && m.content === 'direct terminal coding request\nwith multiline detail' && m.meta?.source === 'big-brother-tools'),
-    'User prompt must immediately enter the main conversation buffer',
+    termMessages.some(
+      m => m.role === 'user'
+        && m.content === 'direct terminal coding request\nwith multiline detail'
+        && m.meta?.source === 'big-brother-tools'
+        && m.meta?.directTerminal === true
+        && m.meta?.channel === 'terminal',
+    ),
+    'Direct terminal user prompt must enter the terminal buffer',
+  )
+  const convMessages = loadBufferForUser(username, 'conversation').messages
+  assert.equal(
+    convMessages.some(m => m.content === 'direct terminal coding request\nwith multiline detail'),
+    false,
+    'Direct terminal user prompt must not pollute the main conversation buffer',
   )
 
   assert.equal(coordinatorAdmissions.length, admissionsBefore + 1)

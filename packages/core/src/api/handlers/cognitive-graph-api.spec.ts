@@ -39,7 +39,7 @@ const { handleGetChatSettings, handleUpdateChatSettings, handleApplyChatPreset }
 const chatSettingsModule = await import('../../chat-settings.js');
 const { handleEnqueueTask } = await import('./unified-queue.js');
 const { handleExecuteGraphStream } = await import('./execute-graph-stream.js');
-const { handleResponsePipelineApi } = await import('./response-pipeline.js');
+const { executeChatTurn } = await import('./persona-chat.js');
 const { saveCognitiveMode } = await import('../../cognitive-mode.js');
 
 const ownerAccount = createUser('cg-owner', 'owner-pass', 'owner');
@@ -345,7 +345,7 @@ test('node-schemas and chat-settings fail closed on missing/anonymous usernames,
   assert.equal(fs.statSync(settingsPath).mode & 0o777, 0o600);
 });
 
-test('execute-graph-stream and response-pipeline validate 401/403/423/400 before TTS/SSE and abort cleanly on mid-stream revocation or lock', async () => {
+test('execute-graph-stream and chat queue/runner validate 401/403/423/400 before TTS/SSE and abort cleanly on mid-stream revocation or lock', async () => {
   const validSession = createSession(encAccount.id, 'owner');
   const revokedSession = createSession(encAccount.id, 'owner');
   deleteSession(revokedSession.id);
@@ -363,16 +363,21 @@ test('execute-graph-stream and response-pipeline validate 401/403/423/400 before
   assert.equal(revokedExec.stream, undefined);
   assert.equal(getTTSQueueState(encAccount.username).generation, ttsBefore, 'denied execute-graph-stream must not bump TTS turn');
 
-  const revokedPipeline = await handleResponsePipelineApi({
-    method: 'POST',
-    path: '/api/response-pipeline',
-    sessionId: revokedSession.id,
-    user: encOwnerUser,
-    body: { message: 'Hello', cardType: 'curiosity_response', cardData: { questionId: 'q-1' }, sessionId: 's-1' },
-  });
-  assert.equal(revokedPipeline.status, 401);
-  assert.equal(revokedPipeline.stream, undefined);
-  assert.equal(getTTSQueueState(encAccount.username).generation, ttsBefore, 'denied response-pipeline must not bump TTS turn');
+  // Pre-enqueue 400 on blank user_message submissions (both chat and card reply) BEFORE TTS bump
+  for (const blankInput of [
+    { kind: 'persona-chat', personaChat: { message: '   ', mode: 'conversation', sessionId: 's-blank' } },
+    { kind: 'response-pipeline', responsePipeline: { message: '\n\t ', cardType: 'curiosity_response', cardData: { questionId: 'q-1' }, sessionId: 's-blank' } },
+  ]) {
+    const blankRes = await handleEnqueueTask({
+      method: 'POST',
+      path: '/api/unified-queue',
+      user: encOwnerUser,
+      body: { type: 'user_message', input: blankInput },
+    });
+    assert.equal(blankRes.status, 400);
+    assert.equal(blankRes.data?.error, 'Message is required');
+    assert.equal(getTTSQueueState(encAccount.username).generation, ttsBefore, 'blank user_message must not bump TTS turn');
+  }
 
   // Pre-stream 400 on invalid graph structure BEFORE opening SSE or bumping TTS
   const badGraphRes = await handleExecuteGraphStream({
@@ -399,22 +404,50 @@ test('execute-graph-stream and response-pipeline validate 401/403/423/400 before
     assert.equal(lockedExec.status, 423);
     assert.equal(lockedExec.stream, undefined);
 
-    const lockedPipeline = await handleResponsePipelineApi({
+    const lockedQueuePipeline = await handleEnqueueTask({
       method: 'POST',
-      path: '/api/response-pipeline',
-      sessionId: validSession.id,
+      path: '/api/unified-queue',
       user: encOwnerUser,
-      body: { message: 'Hello', cardType: 'curiosity_response', cardData: { questionId: 'q-1' }, sessionId: 's-1' },
+      body: {
+        type: 'user_message',
+        input: {
+          kind: 'response-pipeline',
+          responsePipeline: { message: 'Hello', cardType: 'curiosity_response', cardData: { questionId: 'q-1' }, sessionId: 's-1' },
+        },
+      },
     });
-    assert.equal(lockedPipeline.status, 423);
-    assert.equal(lockedPipeline.stream, undefined);
+    assert.equal(lockedQueuePipeline.status, 423);
+
+    await assert.rejects(
+      () => executeChatTurn('response-pipeline', {
+        id: 'locked-card-task',
+        type: 'user_message',
+        handler: 'chat.response-pipeline',
+        state: 'leased',
+        priority: 'critical',
+        source: 'user',
+        username: encAccount.username,
+        resource: 'local-llm',
+        createdAt: new Date().toISOString(),
+        attempt: 1,
+        maxAttempts: 1,
+        input: {
+          kind: 'response-pipeline',
+          responsePipeline: { message: 'Hello', cardType: 'curiosity_response', cardData: { questionId: 'q-1' }, sessionId: 's-1' },
+        },
+      }, {
+        signal: new AbortController().signal,
+        emit: () => {},
+        enqueue: () => { throw new Error('unused'); },
+      }),
+      (err: any) => err?.status === 423 && /locked|unlock/i.test(err?.message || ''),
+    );
   } finally {
     assert.equal(unlockProfile(encRoot, 'enc-pass'), true);
   }
   assert.equal(getTTSQueueState(encAccount.username).generation, ttsBefore);
 
   // Mid-stream session revocation closes execute-graph-stream cleanly with Cache-Control: no-store
-  // Use a valid graph with a delay-free hanging run? Instead test revocation before first event by revoking immediately after open
   saveCognitiveMode('agent', encAccount.username, encAccount.username);
   const liveSession = createSession(encAccount.id, 'owner');
   const streamRes = await handleExecuteGraphStream({
@@ -435,27 +468,5 @@ test('execute-graph-stream and response-pipeline validate 401/403/423/400 before
   assert.ok(
     frames.some(frame => frame.includes('event: graph_error') && frame.includes('Session expired or revoked')),
     `Expected revocation error frame, got: ${JSON.stringify(frames)}`,
-  );
-
-  // Mid-stream session revocation closes response-pipeline stream cleanly with Cache-Control: no-store
-  const pipelineSession = createSession(encAccount.id, 'owner');
-  const pipelineRes = await handleResponsePipelineApi({
-    method: 'POST',
-    path: '/api/response-pipeline',
-    sessionId: pipelineSession.id,
-    user: encOwnerUser,
-    metadata: { streamHeartbeatMs: 15 },
-    body: { message: 'Hello', cardType: 'curiosity_response', cardData: { questionId: 'q-live' }, sessionId: 's-pipe' },
-  });
-  assert.equal(pipelineRes.status, 200);
-  assert.equal(pipelineRes.headers?.['Cache-Control'], 'no-store');
-  deleteSession(pipelineSession.id);
-  const pipeFrames: string[] = [];
-  for await (const chunk of pipelineRes.stream!) {
-    pipeFrames.push(chunk);
-  }
-  assert.ok(
-    pipeFrames.some(frame => frame.includes('Session expired or revoked')),
-    `Expected revocation error frame from response-pipeline, got: ${JSON.stringify(pipeFrames)}`,
   );
 });

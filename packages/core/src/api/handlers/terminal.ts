@@ -204,12 +204,13 @@ export const handleTerminalMessage: UnifiedHandler = async req => {
     const requestedAt = new Date(nowMs).toISOString()
     const submissionId = randomUUID()
     const userEntryKey = `terminal-direct:${submissionId}:user`
-    await admitBufferEntry(username, 'conversation', {
+    await admitBufferEntry(username, 'terminal', {
       role: 'user',
       content: rawMessage,
       timestamp: nowMs,
       meta: {
         source: 'big-brother-tools',
+        channel: 'terminal',
         speaker: username,
         directTerminal: true,
         idempotencyKey: userEntryKey,

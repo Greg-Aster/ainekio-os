@@ -242,7 +242,8 @@ test('rejects locked AES-256 profiles with 423 on all four handlers and allows u
     assert.equal((msgRes.data as any).sessionId, 'enc-tool')
     assert.equal(submittedWork.at(-1)?.type, 'big_brother_escalation')
     assert.equal(submittedWork.at(-1)?.handler, 'environment.tools')
-    assert.ok(loadBufferForUser(encryptedOwner.user.username, 'conversation').messages.some(m => m.role === 'user' && m.content === 'hi from terminal'))
+    assert.ok(loadBufferForUser(encryptedOwner.user.username, 'terminal').messages.some(m => m.role === 'user' && m.content === 'hi from terminal'))
+    assert.equal(loadBufferForUser(encryptedOwner.user.username, 'conversation').messages.some(m => m.content === 'hi from terminal'), false)
     const upstream = createMockResponse(200)
     requestImpl = async () => upstream as unknown as http.IncomingMessage
     const ev = await handleTerminalEvents(makeReq({ user: encUser, sessionId: encSession.id }))

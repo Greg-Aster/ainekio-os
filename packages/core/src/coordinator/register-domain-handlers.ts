@@ -51,12 +51,12 @@ export function registerDomainWorkHandlers(): void {
   registerEnvironmentToolsWorkHandler();
 
   registerDefaultWorkHandler('chat.persona', async (task, context) => {
-    const { executeChatWork } = await import('../api/chat-work-handler.js');
-    return executeChatWork('persona', task, context);
+    const { executeChatTurn } = await import('../api/handlers/persona-chat.js');
+    return executeChatTurn('persona-chat', task, context);
   });
   registerDefaultWorkHandler('chat.response-pipeline', async (task, context) => {
-    const { executeChatWork } = await import('../api/chat-work-handler.js');
-    return executeChatWork('response-pipeline', task, context);
+    const { executeChatTurn } = await import('../api/handlers/persona-chat.js');
+    return executeChatTurn('response-pipeline', task, context);
   });
   registerDefaultWorkHandler('agency.desire-checkin', async (task, context) => {
     const { executeDesireCheckinWork } = await import('../agency/desire-checkin-handler.js');

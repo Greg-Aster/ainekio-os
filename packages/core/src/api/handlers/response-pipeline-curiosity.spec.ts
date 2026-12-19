@@ -9,7 +9,7 @@ import {
   extractResponsePipelineResult,
   validateResponsePipelineRequest,
   type ResponsePipelineRequest,
-} from './response-pipeline.js';
+} from './persona-chat.js';
 
 const responseGraph: SvelteFlowGraph = JSON.parse(readFileSync(new URL('../../../../../etc/cognitive-graphs/dual-mode.json', import.meta.url), 'utf8'));
 

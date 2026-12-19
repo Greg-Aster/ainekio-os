@@ -25,17 +25,12 @@ interface ResetFactoryDependencies {
   coordinator(): Promise<UnifiedQueueManager>
   cancelExecution(username: string, executionId: string, reason: string): void
   trainingProcesses(): ReturnType<typeof listTrainingProcesses>
-  clearChatHistory(username: string): Promise<void>
 }
 
 const dependencies: ResetFactoryDependencies = {
   coordinator: async () => (await ensureQueueSystemStarted()).queue,
   cancelExecution: (username, executionId, reason) => getQueueSystem().cancelExecution(username, executionId, reason),
   trainingProcesses: listTrainingProcesses,
-  clearChatHistory: async username => {
-    const { clearPersonaChatHistoryForUser } = await import('./persona-chat.js')
-    clearPersonaChatHistoryForUser(username)
-  },
 }
 
 function directoryEntries(directory: string): string[] {
@@ -123,7 +118,6 @@ export async function handleResetFactory(req: UnifiedRequest, deps = dependencie
     const executionsDeleted = checkpointer?.resetProfileHistory(username) ?? 0
     queue.forgetProfileHistory(username)
     if (store) for (const id of store.retirements()) store.acknowledgeRetirement(id)
-    await deps.clearChatHistory(username)
     clearMemoryCaptureCache(username)
     assertStorageUnchanged()
     createTTSDeliveryQueueStore(username).resetHistory()

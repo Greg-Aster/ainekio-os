@@ -68,7 +68,7 @@ function fixture(username = 'reset-owner') {
   return { prefix, erased, kept }
 }
 function deps(queue = new UnifiedQueueManager()) {
-  return { coordinator: async () => queue, trainingProcesses: () => [], clearChatHistory: async (_username: string) => {},
+  return { coordinator: async () => queue, trainingProcesses: () => [],
     cancelExecution: (_username: string, _executionId: string, _reason: string) => { throw new Error('Unexpected cancellation in terminal-only fixture') } }
 }
 const definition = { graphId: 'reset-fixture', graphHash: 'v1', runtimeVersion: 'v1',
@@ -300,7 +300,7 @@ test('reset exclusion covers repeated requests, memory capture, buffer writes an
   const paused = new Promise<void>(resolve => { release = resolve })
   const ready = new Promise<void>(resolve => { entered = resolve })
   t.after(() => release())
-  const reset = handleResetFactory(request(), { ...deps(queue), clearChatHistory: async () => { entered(); await paused } })
+  const reset = handleResetFactory(request(), { ...deps(queue), coordinator: async () => { entered(); await paused; return queue } })
   await ready
   assert.equal((await handleResetFactory(request(), deps(queue))).status, 409)
   assert.throws(() => queue.enqueue({ username: 'reset-owner', type: 'generic', input: {} }), /resetting/)

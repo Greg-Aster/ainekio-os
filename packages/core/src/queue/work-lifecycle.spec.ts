@@ -330,12 +330,13 @@ test('importState runs supersedePendingDisplay in chronological createdAt order 
   assert.equal(restored.getTask('newer-high')?.state, 'queued', 'Newer display expression must survive importState');
 });
 
-test('chat-work-handler buffers split-chunk SSE error frames and enforces authoritative live user resolution', async () => {
+test('executeChatTurn enforces authoritative live user resolution, deterministic turn identity, and SSE error propagation', async () => {
   const { spawnSync } = await import('node:child_process');
   const chatRoot = fs.mkdtempSync(path.join(root, 'chat-handler-'));
-  const handlerUrl = JSON.stringify(new URL('../api/chat-work-handler.ts', import.meta.url).href);
   const personaChatUrl = JSON.stringify(new URL('../api/handlers/persona-chat.ts', import.meta.url).href);
   const usersUrl = JSON.stringify(new URL('../users.ts', import.meta.url).href);
+  const graphRuntimeUrl = JSON.stringify(new URL('../graph-runtime.ts', import.meta.url).href);
+  const indexUrl = JSON.stringify(new URL('../index.ts', import.meta.url).href);
   try {
     const child = spawnSync(process.execPath, [
       '--experimental-test-module-mocks',
@@ -347,49 +348,63 @@ test('chat-work-handler buffers split-chunk SSE error frames and enforces author
         import { mock } from 'node:test';
         const { createUser } = await import(${usersUrl});
         const liveUser = createUser('live-chat-user', 'fixture-password', 'standard');
-        let capturedRequest = null;
-        mock.module(${personaChatUrl}, {
+        let capturedContext = null;
+        const runtime = await import(${graphRuntimeUrl});
+        mock.module(${graphRuntimeUrl}, {
           namedExports: {
-            handlePersonaChat: async (req) => {
-              capturedRequest = req;
-              async function* splitErrorStream() {
-                yield 'data: {"type":"token","data":{"text":"hi"}}\\n\\n';
-                yield 'data: {"type":"er';
-                yield 'ror","data":{"message":"Split SSE failure"}}\\n\\n';
-              }
-              return { status: 200, stream: splitErrorStream() };
+            ...runtime,
+            runGraph: async (params) => {
+              capturedContext = params.context;
+              params.eventHandler?.({ type: 'progress', data: { step: 'streaming', message: 'hi' } });
+              return { status: 'failed', startTime: 1, error: new Error('Direct graph failure'), nodes: new Map() };
             },
           },
         });
-        const { executeChatWork } = await import(${handlerUrl});
-        const ctx = { signal: new AbortController().signal, emit: () => {}, enqueue: () => { throw new Error('unused'); } };
+        const core = await import(${indexUrl});
+        mock.module(${indexUrl}, {
+          namedExports: {
+            ...core,
+            loadGraphForMode: async () => ({ graph: { name: 'fixture', nodes: [], edges: [] }, source: 'fixture' }),
+            getActiveFacet: () => 'default',
+          },
+        });
+        const { executeChatTurn } = await import(${personaChatUrl});
+        const emitted = [];
+        const ctx = {
+          signal: new AbortController().signal,
+          emit: (chunk) => emitted.push(chunk),
+          enqueue: () => { throw new Error('unused'); },
+        };
 
         // 1. Missing user must be rejected
         await assert.rejects(
-          () => executeChatWork('persona', { id: 't1', handler: 'chat.persona', username: 'ghost', input: {} }, ctx),
+          () => executeChatTurn('persona-chat', { id: 't1', handler: 'chat.persona', username: 'ghost', createdAt: '2026-12-01T00:00:00.000Z', input: { personaChat: { message: 'hello' } } }, ctx),
           /Chat work user does not exist: ghost/,
         );
 
         // 2. Mismatched metadata.requestUser.username must be rejected
         await assert.rejects(
-          () => executeChatWork('persona', {
-            id: 't2', handler: 'chat.persona', username: 'live-chat-user',
-            input: {}, metadata: { requestUser: { username: 'other-user', role: 'owner' } },
+          () => executeChatTurn('persona-chat', {
+            id: 't2', handler: 'chat.persona', username: 'live-chat-user', createdAt: '2026-12-01T00:00:00.000Z',
+            input: { personaChat: { message: 'hello' } }, metadata: { requestUser: { username: 'other-user', role: 'owner' } },
           }, ctx),
           /requestUser mismatch/,
         );
 
-        // 3. Split-chunk SSE error is detected and live user id/role override spoofed metadata.requestUser.role
+        // 3. Live user id/role override spoofed metadata.requestUser.role, deterministic idempotencyKey/timestamp are set, and graph failure emits SSE error + rejects
         await assert.rejects(
-          () => executeChatWork('persona', {
-            id: 't3', handler: 'chat.persona', username: 'live-chat-user',
-            input: { personaChat: { message: 'hello' } },
+          () => executeChatTurn('persona-chat', {
+            id: 't3', handler: 'chat.persona', username: 'live-chat-user', createdAt: '2026-12-01T12:34:56.000Z',
+            input: { personaChat: { message: 'hello', mode: 'conversation' } },
             metadata: { requestUser: { username: 'live-chat-user', userId: 'forged', role: 'owner' } },
           }, ctx),
-          /Split SSE failure/,
+          /Direct graph failure/,
         );
-        assert.equal(capturedRequest.user.userId, liveUser.id);
-        assert.equal(capturedRequest.user.role, 'standard');
+        assert.equal(capturedContext.userId, liveUser.id);
+        assert.equal(capturedContext.userRole, 'standard');
+        assert.equal(capturedContext.idempotencyKey, 'chat:t3');
+        assert.equal(capturedContext.memoryTimestamp, '2026-12-01T12:34:56.000Z');
+        assert.ok(emitted.some(frame => frame.includes('"type":"error"') && frame.includes('Direct graph failure')));
         console.log('CHAT_HANDLER_OK');
       `,
     ], { env: { ...process.env, METAHUMAN_ROOT: chatRoot }, encoding: 'utf8' });

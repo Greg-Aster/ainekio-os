@@ -25,12 +25,11 @@ import fs from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { getModeController } from '../../active-operator/mode-controller.js';
 import { ACTIVE_OPERATOR_CONFIG_FILE } from '../../active-operator/state-persister.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { getProfileLockReason } from '../profile-lock.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { ROBOT_OPERATOR_RUNTIME_FILE } from '../../robot-operator.js';
 import { SLEEP_RUNTIME_FILE } from '../../sleep-runtime.js';
 import { validateSession } from '../../sessions.js';
-import { storageClient } from '../../storage-client.js';
 import { readActiveOperatorStatus } from './active-operator.js';
 import { readSleepStatusSnapshot } from './sleep-status.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
@@ -134,31 +133,6 @@ function requireOwner(req?: UnifiedRequest, message = 'Owner access required'): 
   const authError = requireAuthenticated(req);
   if (authError) return authError;
   if (req!.user.role !== 'owner') return failure(message, 403);
-  return null;
-}
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolvePath({
-    username,
-    category: 'state',
-    subcategory: 'sessions',
-    relativePath: 'executions.sqlite',
-  });
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
   return null;
 }
 
@@ -518,6 +492,17 @@ export async function handleEnqueueTask(req: UnifiedRequest): Promise<UnifiedRes
     // Fail closed on locked encrypted profiles BEFORE mutating TTS turn state or enqueueing work.
     const lockError = requireUnlockedProfile(req.user.username);
     if (lockError) return lockError;
+
+    // Reject blank user_message submissions BEFORE interrupting TTS or writing queue tasks.
+    if (workType === 'user_message') {
+      const chatPayload = kind === 'response-pipeline'
+        ? (isPlainObject(input.responsePipeline) ? input.responsePipeline : input)
+        : (isPlainObject(input.personaChat) ? input.personaChat : input);
+      const rawMessage = typeof chatPayload.message === 'string' ? chatPayload.message : '';
+      if (!rawMessage.trim()) {
+        return failure('Message is required', 400);
+      }
+    }
 
     const handler = workType === 'user_message'
       ? kind === 'response-pipeline' ? 'chat.response-pipeline' : 'chat.persona'

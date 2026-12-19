@@ -76,10 +76,10 @@ fs.writeFileSync(path.join(root, 'failed-state.json'), JSON.stringify({ ...faile
 let returnedState: GraphExecutionState = failed;
 let streamChunk = '';
 let emitGraphError = false;
-let runGraphOverride: ((params: { eventHandler?: (event: unknown) => void; signal?: AbortSignal; context?: Record<string, any> }) => Promise<GraphExecutionState>) | null = null;
+let runGraphOverride: ((params: { eventHandler?: (event: unknown) => void; signal?: AbortSignal; context?: Record<string, any>; durable?: boolean }) => Promise<GraphExecutionState>) | null = null;
 const runtimeMock = mock.module('../../graph-runtime.js', { namedExports: {
   ...runtime,
-  runGraph: async (params: { eventHandler?: (event: unknown) => void; signal?: AbortSignal; context?: Record<string, any> }) => {
+  runGraph: async (params: { eventHandler?: (event: unknown) => void; signal?: AbortSignal; context?: Record<string, any>; durable?: boolean }) => {
     if (runGraphOverride) return runGraphOverride(params);
     if (streamChunk) params.eventHandler?.({ type: 'progress', data: { step: 'streaming', message: streamChunk } });
     if (emitGraphError) params.eventHandler?.({ type: 'graph_error', data: { error: returnedState.error?.message } });
@@ -96,7 +96,11 @@ const coreMock = mock.module('../../index.js', { namedExports: {
 const users = await import('../../users.js');
 const usersMock = mock.module('../../users.js', { namedExports: {
   ...users,
-  getUserByUsername: (name: string) => name === username ? { id: username, username, role: 'owner' } : users.getUserByUsername(name),
+  getUserByUsername: (name: string) => {
+    if (name === username) return { id: username, username, role: 'owner' as const };
+    if (name === 'guest') return { id: 'guest-id', username: 'guest', role: 'guest' as const };
+    return users.getUserByUsername(name);
+  },
 } });
 const streaming = await import('../../graph-streaming.js');
 const streamingMock = mock.module('../../graph-streaming.js', { namedExports: {
@@ -104,17 +108,73 @@ const streamingMock = mock.module('../../graph-streaming.js', { namedExports: {
   loadGraphForMode: async () => ({ graph, source: 'isolated-fixture' }),
 } });
 const { handleExecuteGraphStream } = await import('./execute-graph-stream.js');
-const { handlePersonaChat } = await import('./persona-chat.js');
-const { extractResponsePipelineResult, streamResponsePipeline, handleResponsePipelineApi } = await import('./response-pipeline.js');
+const { executeChatTurn, extractResponsePipelineResult } = await import('./persona-chat.js');
 const { executeRobotAutonomyTriggerWork } = await import('../../active-operator/robot-autonomy-trigger-handler.js');
-// The public chat route requires authentication; its transport establishes this
-// profile context before entering the handler or consuming its response stream.
 const requestUser = { isAuthenticated: true, userId: username, username, role: 'owner' as const };
-const request = (): UnifiedRequest => ({
-  method: 'POST', path: '/api/persona_chat',
-  user: requestUser,
-  body: { graph, message: 'Hello', mode: 'conversation', stream: false, sessionId: `fixture-${Math.random()}` },
-});
+
+function parseSseFrames(chunks: string[]): Array<{ type: string; data: Record<string, any> }> {
+  const events: Array<{ type: string; data: Record<string, any> }> = [];
+  for (const chunk of chunks) {
+    for (const line of chunk.split('\n')) {
+      if (line.startsWith('data: ')) events.push(JSON.parse(line.slice(6)));
+    }
+  }
+  return events;
+}
+
+function makeChatTask(overrides: {
+  id?: string;
+  username?: string;
+  createdAt?: string;
+  personaChat?: Record<string, any>;
+  responsePipeline?: Record<string, any>;
+  metadata?: Record<string, any>;
+} = {}): import('../../queue/types.js').QueuedTask {
+  const isCard = overrides.responsePipeline !== undefined;
+  return {
+    id: overrides.id ?? `task-${Math.random().toString(36).slice(2, 10)}`,
+    type: 'user_message',
+    handler: isCard ? 'chat.response-pipeline' : 'chat.persona',
+    state: 'leased',
+    priority: 'critical',
+    source: 'user',
+    username: overrides.username ?? username,
+    resource: 'local-llm',
+    createdAt: overrides.createdAt ?? '2026-12-01T10:00:00.000Z',
+    attempt: 1,
+    maxAttempts: 1,
+    input: isCard
+      ? { kind: 'response-pipeline', responsePipeline: overrides.responsePipeline }
+      : {
+          kind: 'persona-chat',
+          personaChat: {
+            message: 'Hello',
+            mode: 'conversation',
+            sessionId: `fixture-${Math.random()}`,
+            ...overrides.personaChat,
+          },
+        },
+    metadata: overrides.metadata,
+  };
+}
+
+async function runChatTurnForTest(
+  kind: 'persona-chat' | 'response-pipeline',
+  task: import('../../queue/types.js').QueuedTask,
+  signal?: AbortSignal,
+): Promise<{ result?: Record<string, any>; error?: any; events: Array<{ type: string; data: Record<string, any> }> }> {
+  const chunks: string[] = [];
+  try {
+    const result = await executeChatTurn(kind, task, {
+      signal: signal ?? new AbortController().signal,
+      emit: chunk => chunks.push(chunk),
+      enqueue: () => { throw new Error('unused'); },
+    });
+    return { result, events: parseSseFrames(chunks) };
+  } catch (error) {
+    return { error, events: parseSseFrames(chunks) };
+  }
+}
 
 test('editor stream reports failure without a subsequent graph-complete event and sanitizes raw OS paths', async () => {
   returnedState = failed;
@@ -129,13 +189,15 @@ test('editor stream reports failure without a subsequent graph-complete event an
   assert.ok(events.every(event => !event.includes('event: graph_complete')));
 });
 
-test('persona chat does not turn earlier generated text into successful completion after global failure', () => withUserContext(requestUser, async () => {
+test('persona chat does not turn earlier generated text into successful completion after global failure', async () => {
   returnedState = failed;
-  const result = await handlePersonaChat(request());
-  assert.equal(result.status, 500);
-  assert.equal(result.error, 'Graph execution failed');
-  assert.ok(!String(result.error).includes(root), '500 error must not leak host filesystem paths');
-}));
+  const { error, events } = await runChatTurnForTest('persona-chat', makeChatTask());
+  assert.equal(error?.status, 500);
+  assert.equal(error?.message, 'Graph execution failed');
+  assert.ok(!String(error?.message).includes(root), '500 error must not leak host filesystem paths');
+  assert.ok(events.some(event => event.type === 'error' && event.data.message === 'Graph execution failed'));
+  assert.ok(events.every(event => event.type !== 'answer'));
+});
 
 test('response pipeline preserves the global error when no node failed', () => {
   assert.throws(() => extractResponsePipelineResult(failed, graph), error => error instanceof Error
@@ -144,13 +206,15 @@ test('response pipeline preserves the global error when no node failed', () => {
 
 test('Response Pipeline streaming handler reports global failure cleanly without answer event or path leak', async () => {
   returnedState = failed;
-  const response = streamResponsePipeline(
-    { message: 'An answer', cardType: 'curiosity_response', cardData: { questionId: 'fixture-question' }, sessionId: 'fixture-response' },
-    username,
-  );
-  assert.equal(response.headers.get('Cache-Control'), 'no-store');
-  const raw = await response.text();
-  const events = raw.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+  const { error, events } = await runChatTurnForTest('response-pipeline', makeChatTask({
+    responsePipeline: {
+      message: 'An answer',
+      cardType: 'curiosity_response',
+      cardData: { questionId: 'fixture-question' },
+      sessionId: 'fixture-response',
+    },
+  }));
+  assert.equal(error?.status, 500);
   const errorEvent = events.find(event => event.type === 'error');
   assert.ok(errorEvent, `Expected error event, got: ${JSON.stringify(events)}`);
   assert.equal(errorEvent.data.message, 'Response pipeline failed');
@@ -192,26 +256,29 @@ test('editor waiting response preserves saved execution identity and is not comp
   assert.match(editor, /Execution saved and waiting/);
 });
 
-test('completed and waiting conversational text remains deliverable', () => withUserContext(requestUser, async () => {
+test('completed and waiting conversational text remains deliverable', async () => {
   for (const status of ['completed', 'waiting'] as const) {
     returnedState = { ...failed, status, error: undefined };
-    const result = await handlePersonaChat(request());
-    assert.equal(result.status, 200);
-    assert.equal((result.data as any)?.response, 'A generated response before persistence failed.');
+    const { result, error, events } = await runChatTurnForTest('persona-chat', makeChatTask());
+    assert.equal(error, undefined);
+    assert.equal(result?.status, 200);
+    assert.equal(result?.response, 'A generated response before persistence failed.');
+    assert.equal(events.find(e => e.type === 'answer')?.data.response, 'A generated response before persistence failed.');
   }
-}));
+});
 
-test('waiting without a response is a saved execution, not a missing-output failure', () => withUserContext(requestUser, async () => {
+test('waiting without a response is a saved execution, not a missing-output failure', async () => {
   returnedState = { ...failed, status: 'waiting', error: undefined, nodes: new Map(), executionId: 'waiting-silent' };
-  const result = await handlePersonaChat(request());
-  assert.equal(result.status, 200);
-  assert.equal(result.data.response, '');
-  assert.ok(result.data.events.some((event: any) => event.data?.step === 'graph_waiting'
+  const { result, error, events } = await runChatTurnForTest('persona-chat', makeChatTask());
+  assert.equal(error, undefined);
+  assert.equal(result?.status, 200);
+  assert.equal(result?.response, '');
+  assert.ok(events.some(event => event.data?.step === 'graph_waiting'
     && event.data.executionId === 'waiting-silent'));
-  assert.ok(result.data.events.every((event: any) => event.type !== 'error' && event.type !== 'answer'));
-}));
+  assert.ok(events.every(event => event.type !== 'error' && event.type !== 'answer'));
+});
 
-test('chat distinguishes a committed input handoff from missing output and failed delivery', () => withUserContext(requestUser, async () => {
+test('chat distinguishes a committed input handoff from missing output and failed delivery', async () => {
   for (const state of ['completed', 'skipped', 'failed'] as const) {
     const selection = { executionId: 'existing-execution', kind: 'user_steering' };
     returnedState = { ...failed, status: state === 'failed' ? 'failed' : 'completed',
@@ -220,53 +287,46 @@ test('chat distinguishes a committed input handoff from missing output and faile
         ['editable-handoff-id', { nodeId: 'editable-handoff-id', definition: { type: 'execution_event_out' },
           status: state === 'skipped' ? 'skipped' : 'completed', inputs: { selection, message: 'Hello' }, outputs: { sent: true } }],
       ]) };
-    for (const stream of [false, true]) {
-      const req = request();
-      req.body.stream = stream;
-      const response = await handlePersonaChat(req);
-      const events: any[] = stream ? [] : response.data?.events ?? [];
-      if (stream) for await (const chunk of response.stream!) events.push(JSON.parse(chunk.slice(6).trim()));
-      if (state === 'completed') {
-        assert.equal(response.status, 200);
-        assert.ok(events.some(event => event.type === 'progress' && event.data.step === 'input_forwarded'
-          && event.data.executionId === selection.executionId));
-        assert.ok(events.every(event => event.type !== 'answer' && event.type !== 'error'), 'No fabricated speech or completion');
-      } else {
-        const message = state === 'failed' ? returnedState.error!.message : 'Graph executed but produced no response';
-        if (stream) assert.ok(events.some(event => event.type === 'error' && event.data.message === message));
-        else { assert.equal(response.status, 500); assert.equal(response.error, message); }
-        assert.ok(events.every(event => event.data?.step !== 'input_forwarded'));
-      }
+    const { result, error, events } = await runChatTurnForTest('persona-chat', makeChatTask());
+    if (state === 'completed') {
+      assert.equal(error, undefined);
+      assert.equal(result?.status, 200);
+      assert.ok(events.some(event => event.type === 'progress' && event.data.step === 'input_forwarded'
+        && event.data.executionId === selection.executionId));
+      assert.ok(events.every(event => event.type !== 'answer' && event.type !== 'error'), 'No fabricated speech or completion');
+    } else {
+      const message = state === 'failed' ? returnedState.error!.message : 'Graph executed but produced no response';
+      assert.equal(error?.status, 500);
+      assert.equal(error?.message, message);
+      assert.ok(events.some(event => event.type === 'error' && event.data.message === message));
+      assert.ok(events.every(event => event.data?.step !== 'input_forwarded'));
     }
   }
-}));
+});
 
-test('existing conversational chunks remain streamed but a later failure is not a successful answer', () => withUserContext(requestUser, async () => {
+test('existing conversational chunks remain streamed but a later failure is not a successful answer', async () => {
   streamChunk = 'An earlier generated chunk.';
   try {
     for (const status of ['completed', 'failed'] as const) {
       returnedState = { ...failed, status, error: status === 'failed' ? failed.error : undefined };
-      const req = request();
-      req.body.stream = true;
-      const result = await handlePersonaChat(req);
-      const events: any[] = [];
-      for await (const chunk of result.stream!) events.push(JSON.parse(chunk.slice(6).trim()));
+      const { events } = await runChatTurnForTest('persona-chat', makeChatTask());
       assert.ok(events.some(event => event.type === 'progress' && event.data.message === streamChunk));
       assert.equal(events.some(event => event.type === 'answer'), status === 'completed');
       assert.equal(events.some(event => event.type === 'error' && event.data.message === 'Graph execution failed'), status === 'failed');
     }
   } finally { streamChunk = ''; }
-}));
+});
 
-test('existing conversational cancellation remains a cancellation event', () => withUserContext(requestUser, async () => {
+test('existing conversational cancellation remains a cancellation event', async () => {
   returnedState = { ...failed, error: new Error('CANCELLATION_REQUESTED') };
-  const result = await handlePersonaChat(request());
-  assert.equal(result.status, 200);
-  assert.ok(result.data.events.some((event: any) => event.type === 'cancelled'));
-  assert.ok(result.data.events.every((event: any) => event.type !== 'answer' && event.type !== 'error'));
-}));
+  const { result, error, events } = await runChatTurnForTest('persona-chat', makeChatTask());
+  assert.equal(error, undefined);
+  assert.equal(result?.status, 200);
+  assert.ok(events.some(event => event.type === 'cancelled'));
+  assert.ok(events.every(event => event.type !== 'answer' && event.type !== 'error'));
+});
 
-test('handlePersonaChat aborts in-flight runGraph AbortSignal immediately when req.signal aborts', () => withUserContext(requestUser, async () => {
+test('executeChatTurn aborts in-flight runGraph AbortSignal immediately when context.signal aborts', async () => {
   const reqAbort = new AbortController();
   let observedSignal: AbortSignal | undefined;
   let signalAbortedDuringCall = false;
@@ -275,7 +335,7 @@ test('handlePersonaChat aborts in-flight runGraph AbortSignal immediately when r
 
   runGraphOverride = async (params) => {
     observedSignal = params.signal;
-    assert.ok(observedSignal, 'runGraph must receive an AbortSignal from persona-chat');
+    assert.ok(observedSignal, 'runGraph must receive an AbortSignal from executeChatTurn');
     assert.equal(observedSignal.aborted, false);
     markStarted();
     return new Promise<GraphExecutionState>((_resolve, reject) => {
@@ -287,36 +347,23 @@ test('handlePersonaChat aborts in-flight runGraph AbortSignal immediately when r
   };
 
   try {
-    const req = request();
-    req.body.stream = true;
-    req.signal = reqAbort.signal;
-    const response = await handlePersonaChat(req);
-    assert.equal(response.status, 200);
-    assert.ok(response.stream);
-
-    const events: Array<{ type: string; data: any }> = [];
-    const collectPromise = (async () => {
-      for await (const chunk of response.stream!) {
-        for (const line of chunk.split('\n')) {
-          if (line.startsWith('data: ')) events.push(JSON.parse(line.slice(6)));
-        }
-      }
-    })();
-
+    const turnPromise = runChatTurnForTest('persona-chat', makeChatTask(), reqAbort.signal);
     await started;
     reqAbort.abort('User stopped chat');
-    assert.equal(observedSignal?.aborted, true, 'req.signal abort must propagate synchronously to runGraph AbortSignal');
-    await collectPromise;
+    assert.equal(observedSignal?.aborted, true, 'context.signal abort must propagate synchronously to runGraph AbortSignal');
+    const { result, error, events } = await turnPromise;
 
+    assert.equal(error, undefined);
+    assert.equal(result?.status, 200);
     assert.equal(signalAbortedDuringCall, true);
     assert.ok(events.some(event => event.type === 'cancelled'), `Expected cancelled event, got: ${JSON.stringify(events)}`);
     assert.ok(events.every(event => event.type !== 'answer' && event.type !== 'error'));
   } finally {
     runGraphOverride = null;
   }
-}));
+});
 
-test('handlePersonaChat cancels cleanly when req.signal is pre-aborted before graph execution starts', () => withUserContext(requestUser, async () => {
+test('executeChatTurn cancels cleanly when context.signal is pre-aborted before graph execution starts', async () => {
   const reqAbort = new AbortController();
   reqAbort.abort('Cancelled before start');
   let runGraphCalled = false;
@@ -327,86 +374,75 @@ test('handlePersonaChat cancels cleanly when req.signal is pre-aborted before gr
   };
 
   try {
-    const req = request();
-    req.body.stream = true;
-    req.signal = reqAbort.signal;
-    const response = await handlePersonaChat(req);
-    assert.equal(response.status, 200);
-    assert.ok(response.stream);
-
-    const events: Array<{ type: string; data: any }> = [];
-    for await (const chunk of response.stream!) {
-      for (const line of chunk.split('\n')) {
-        if (line.startsWith('data: ')) events.push(JSON.parse(line.slice(6)));
-      }
-    }
-
-    assert.equal(runGraphCalled, false, 'runGraph must not start when req.signal is already aborted');
+    const { result, error, events } = await runChatTurnForTest('persona-chat', makeChatTask(), reqAbort.signal);
+    assert.equal(error, undefined);
+    assert.equal(result?.status, 200);
+    assert.equal(runGraphCalled, false, 'runGraph must not start when context.signal is already aborted');
     assert.ok(events.some(event => event.type === 'cancelled'), `Expected cancelled event, got: ${JSON.stringify(events)}`);
     assert.ok(events.every(event => event.type !== 'answer' && event.type !== 'error'));
   } finally {
     runGraphOverride = null;
   }
-}));
+});
 
-test('handlePersonaChat enforces 401, guest read-only emulation isolation, and desireId validation', async () => {
-  const unauthRes = await handlePersonaChat({
-    ...request(),
-    user: { isAuthenticated: false, userId: 'anonymous', username: 'anonymous', role: 'guest' },
-  });
-  assert.equal(unauthRes.status, 401);
+test('executeChatTurn enforces auth, guest read-only non-durable emulation isolation, desireId validation, and clean context keys', async () => {
+  const unauthRes = await runChatTurnForTest('persona-chat', makeChatTask({ username: 'anonymous' }));
+  assert.equal(unauthRes.error?.status, 401);
 
-  const guestUser = { isAuthenticated: true, userId: 'guest-id', username: 'guest', role: 'guest' as const };
-  const guestInnerRes = await handlePersonaChat({
-    ...request(),
-    user: guestUser,
-    body: { message: 'Private thought', mode: 'inner', stream: false, sessionId: 'guest-inner' },
-  });
-  assert.equal(guestInnerRes.status, 403);
+  const guestInnerRes = await runChatTurnForTest('persona-chat', makeChatTask({
+    username: 'guest',
+    personaChat: { message: 'Private thought', mode: 'inner', sessionId: 'guest-inner' },
+  }));
+  assert.equal(guestInnerRes.error?.status, 403);
 
-  const badDesireRes = await handlePersonaChat({
-    ...request(),
-    body: { message: 'Reply', mode: 'conversation', stream: false, sessionId: 'bad-desire', replyToDesireId: '../escape' },
-  });
-  assert.equal(badDesireRes.status, 400);
+  const badDesireRes = await runChatTurnForTest('persona-chat', makeChatTask({
+    personaChat: { message: 'Reply', mode: 'conversation', sessionId: 'bad-desire', replyToDesireId: '../escape' },
+  }));
+  assert.equal(badDesireRes.error?.status, 400);
 
   let capturedContext: Record<string, any> | undefined;
+  let capturedDurable: boolean | undefined;
   runGraphOverride = async (params) => {
     capturedContext = params.context;
+    capturedDurable = params.durable;
     return { ...failed, status: 'completed', error: undefined };
   };
   try {
-    const guestConvRes = await handlePersonaChat({
-      ...request(),
-      user: guestUser,
-      body: {
+    const guestConvRes = await runChatTurnForTest('persona-chat', makeChatTask({
+      id: 'guest-turn-1',
+      username: 'guest',
+      createdAt: '2026-12-01T11:22:33.000Z',
+      personaChat: {
         message: 'Hello as guest',
         mode: 'conversation',
-        stream: false,
         sessionId: 'guest-conv',
         replyToDesireId: 'desire-chat-answer',
       },
-    });
-    assert.equal(guestConvRes.status, 200);
+    }));
+    assert.equal(guestConvRes.error, undefined);
+    assert.equal(guestConvRes.result?.status, 200);
+    assert.equal(capturedDurable, false, 'guest turns must execute non-durably so zero execution rows are persisted');
     assert.equal(capturedContext?.cognitiveMode, 'emulation');
     assert.equal(capturedContext?.allowMemoryWrites, false);
     assert.equal(capturedContext?.recordPersonaMemory, false);
     assert.equal(capturedContext?.useOperator, false);
-    assert.equal(capturedContext?.desireContext, null);
     assert.equal(capturedContext?.replyToDesireId, undefined);
+    assert.equal(capturedContext?.idempotencyKey, 'chat:guest-turn-1');
+    assert.equal(capturedContext?.memoryTimestamp, '2026-12-01T11:22:33.000Z');
+    for (const deadKey of ['contextPackage', 'contextInfo', 'yoloMode', 'desireContext', 'conversationHistory']) {
+      assert.equal(deadKey in (capturedContext ?? {}), false, `Dead context key must not be passed: ${deadKey}`);
+    }
   } finally {
     runGraphOverride = null;
   }
 
-  // Response pipeline API rejects guests with 403 and unauthenticated with 401 before opening stream
-  const guestPipeline = await handleResponsePipelineApi({
-    method: 'POST',
-    path: '/api/response-pipeline',
-    user: guestUser,
-    body: { message: 'Hi', cardType: 'curiosity_response', cardData: { questionId: 'q1' }, sessionId: 's1' },
-  });
-  assert.equal(guestPipeline.status, 403);
-  assert.equal(guestPipeline.stream, undefined);
+  // Response pipeline rejects guests with 403 before emitting anything
+  const guestPipeline = await runChatTurnForTest('response-pipeline', makeChatTask({
+    username: 'guest',
+    responsePipeline: { message: 'Hi', cardType: 'curiosity_response', cardData: { questionId: 'q1' }, sessionId: 's1' },
+  }));
+  assert.equal(guestPipeline.error?.status, 403);
+  assert.equal(guestPipeline.events.length, 0);
 
   const emptyUserExec = await handleExecuteGraphStream({
     method: 'POST',
@@ -418,7 +454,7 @@ test('handlePersonaChat enforces 401, guest read-only emulation isolation, and d
   assert.equal(emptyUserExec.stream, undefined);
 });
 
-test('execute-graph-stream and response-pipeline abort in-flight runs on mid-stream revocation, cancel cleanly, and resolve cognitive mode explicitly without ALS', async () => {
+test('execute-graph-stream aborts on mid-stream revocation and card replies resolve cognitive mode explicitly without ALS', async () => {
   const { createSession, deleteSession, closeSessionDatabase } = await import('../../sessions.js');
   const { saveCognitiveMode } = await import('../../cognitive-mode.js');
   saveCognitiveMode('environment', username, username);
@@ -462,56 +498,18 @@ test('execute-graph-stream and response-pipeline abort in-flight runs on mid-str
     runGraphOverride = null;
   }
 
-  // 2. Mid-stream session revocation aborts in-flight response-pipeline AND resolves cognitiveMode explicitly without ALS
-  const pipeSession = createSession(username, 'owner');
+  // 2. Card replies resolve cognitiveMode explicitly without ALS and propagate cancellation via context.signal
+  const pipeAbort = new AbortController();
   let pipeSignal: AbortSignal | undefined;
   let observedCognitiveMode: string | undefined;
+  let observedIsCardResponse: boolean | undefined;
   let markPipeStarted!: () => void;
   const pipeStarted = new Promise<void>(resolve => { markPipeStarted = resolve; });
   runGraphOverride = async (params) => {
     pipeSignal = params.signal;
     observedCognitiveMode = params.context?.cognitiveMode;
+    observedIsCardResponse = params.context?.isCardResponse;
     markPipeStarted();
-    return new Promise<GraphExecutionState>((_resolve, reject) => {
-      const activeIo = setTimeout(() => reject(new Error('Expected revocation abort')), 5000);
-      params.signal?.addEventListener('abort', () => {
-        clearTimeout(activeIo);
-        reject(new DOMException('Revoked', 'AbortError'));
-      }, { once: true });
-    });
-  };
-  try {
-    // Deliberately called WITHOUT withUserContext to prove loadCognitiveMode(username) works without ALS
-    const res = await handleResponsePipelineApi({
-      method: 'POST',
-      path: '/api/response-pipeline',
-      sessionId: pipeSession.id,
-      user: requestUser,
-      metadata: { streamHeartbeatMs: 15 },
-      body: { message: 'Answering', cardType: 'curiosity_response', cardData: { questionId: 'q-mid' }, sessionId: 'mid-revoke-pipe' },
-    });
-    assert.equal(res.status, 200);
-    const frames: string[] = [];
-    const readerPromise = (async () => {
-      for await (const chunk of res.stream!) frames.push(chunk);
-    })();
-    await pipeStarted;
-    assert.equal(observedCognitiveMode, 'environment', 'streamResponsePipeline must read saved cognitiveMode by explicit username without ALS');
-    deleteSession(pipeSession.id);
-    await readerPromise;
-    assert.equal(pipeSignal?.aborted, true, 'mid-stream session revocation must abort in-flight response-pipeline run');
-    assert.ok(frames.some(frame => frame.includes('Session expired or revoked')));
-  } finally {
-    runGraphOverride = null;
-  }
-
-  // 3. Breaking out of responseToChunks cancels ReadableStream and aborts in-flight runGraph
-  let cancelSignal: AbortSignal | undefined;
-  let markCancelStarted!: () => void;
-  const cancelStarted = new Promise<void>(resolve => { markCancelStarted = resolve; });
-  runGraphOverride = async (params) => {
-    cancelSignal = params.signal;
-    markCancelStarted();
     return new Promise<GraphExecutionState>((_resolve, reject) => {
       const activeIo = setTimeout(() => reject(new Error('Expected cancellation abort')), 5000);
       params.signal?.addEventListener('abort', () => {
@@ -521,27 +519,25 @@ test('execute-graph-stream and response-pipeline abort in-flight runs on mid-str
     });
   };
   try {
-    const res = await handleResponsePipelineApi({
-      method: 'POST',
-      path: '/api/response-pipeline',
-      user: requestUser,
-      body: { message: 'Answering', cardType: 'curiosity_response', cardData: { questionId: 'q-cancel' }, sessionId: 'cancel-pipe' },
-    });
-    assert.equal(res.status, 200);
-    for await (const chunk of res.stream!) {
-      if (chunk.includes('loading')) {
-        await cancelStarted;
-        break;
-      }
-    }
-    assert.equal(cancelSignal?.aborted, true, 'breaking out of response-pipeline stream must cancel ReadableStream and abort runGraph');
+    // Deliberately called WITHOUT withUserContext to prove loadCognitiveMode(username) works without ALS
+    const pipePromise = runChatTurnForTest('response-pipeline', makeChatTask({
+      responsePipeline: { message: 'Answering', cardType: 'curiosity_response', cardData: { questionId: 'q-mid' }, sessionId: 'mid-cancel-pipe' },
+    }), pipeAbort.signal);
+    await pipeStarted;
+    assert.equal(observedCognitiveMode, 'environment', 'card reply turn must read saved cognitiveMode by explicit username without ALS');
+    assert.equal(observedIsCardResponse, true, 'card reply turn must set isCardResponse: true');
+    pipeAbort.abort('Cancelled by coordinator');
+    const pipeOutcome = await pipePromise;
+    assert.equal(pipeSignal?.aborted, true, 'aborting context.signal must abort in-flight card reply runGraph');
+    assert.equal(pipeOutcome.error, undefined);
+    assert.ok(pipeOutcome.events.some(event => event.type === 'cancelled'));
   } finally {
     runGraphOverride = null;
     closeSessionDatabase();
   }
 });
 
-test('chat replies still persist Agency clarifying answers after proposal observer retirement', () => withUserContext(requestUser, async () => {
+test('chat replies still persist Agency clarifying answers after proposal observer retirement', async () => {
   const agency = await import('../../agency/index.js');
   const now = new Date().toISOString();
   const desire: import('../../agency/types.js').Desire = {
@@ -555,35 +551,34 @@ test('chat replies still persist Agency clarifying answers after proposal observ
   await agency.saveDesire(desire, username);
   returnedState = { ...failed, status: 'completed', error: undefined };
   for (const answer of ['The first answer', 'A repeated reply']) {
-    const req = request();
-    req.body.message = answer;
-    req.body.replyToDesireId = desire.id;
-    assert.equal((await handlePersonaChat(req)).status, 200);
+    const outcome = await runChatTurnForTest('persona-chat', makeChatTask({
+      personaChat: { message: answer, mode: 'conversation', replyToDesireId: desire.id },
+    }));
+    assert.equal(outcome.error, undefined);
+    assert.equal(outcome.result?.status, 200);
     const saved = await agency.loadDesire(desire.id, username);
     assert.equal(saved?.clarifyingQuestions?.answers.length, 1);
     assert.equal(saved?.clarifyingQuestions?.answers[0].answer, 'The first answer');
     assert.ok(saved?.clarifyingQuestions?.completedAt);
     assert.equal(saved?.metrics.userInputCount, 1);
   }
-}));
+});
 
 test.after(() => {
   streamingMock.restore(); usersMock.restore(); coreMock.restore(); runtimeMock.restore(); eventBus.disconnect();
 });
 
-test('Inner response stream reports the actual saved reflection identity and preserves raw presentation', () => withUserContext(requestUser, async () => {
+test('Inner response stream reports the actual saved reflection identity and preserves raw presentation', async () => {
   const previous = returnedState;
   returnedState = { status: 'completed', startTime: 1, nodes: new Map([
     ['response', { nodeId: 'response', status: 'completed', definition: { type: 'stream_writer' },
       outputs: { output: '<think>Preserved inner reasoning</think>Inner reply' } }],
   ]) };
   try {
-    const response = await handlePersonaChat({ ...request(), body: { message: 'An inner thought', mode: 'inner',
-      sessionId: 'inner-identity-fixture', stream: true } });
-    const events: Array<{ type: string; data: Record<string, any> }> = [];
-    for await (const chunk of response.stream!) {
-      for (const line of chunk.split('\n')) if (line.startsWith('data: ')) events.push(JSON.parse(line.slice(6)));
-    }
+    const { error, events } = await runChatTurnForTest('persona-chat', makeChatTask({
+      personaChat: { message: 'An inner thought', mode: 'inner', sessionId: 'inner-identity-fixture' },
+    }));
+    assert.equal(error, undefined);
     const answer = events.find(event => event.type === 'answer')!.data;
     assert.equal(answer.response, '<think>Preserved inner reasoning</think>Inner reply');
     assert.equal(answer.responseEntry.mode, 'inner');
@@ -592,9 +587,9 @@ test('Inner response stream reports the actual saved reflection identity and pre
     assert.equal(saved.role, 'reflection');
     assert.equal(saved.content, answer.response);
   } finally { returnedState = previous; }
-}));
+});
 
-test('environment-mode embodied_tool_wait completion emits clean answer SSE frame for null and direct bridgeRecord', () => withUserContext(requestUser, async () => {
+test('environment-mode embodied_tool_wait completion emits clean answer SSE frame for null and direct bridgeRecord', async () => {
   const { loadCognitiveMode, saveCognitiveMode } = await import('../../cognitive-mode.js');
   const previousMode = loadCognitiveMode(username).currentMode;
   const previousState = returnedState;
@@ -614,17 +609,12 @@ test('environment-mode embodied_tool_wait completion emits clean answer SSE fram
         }],
       ]),
     };
-    const nullBridgeRes = await handlePersonaChat({
-      ...request(),
-      body: { message: 'Look around and speak', mode: 'conversation', sessionId: 'env-null-bridge', stream: true },
-    });
-    assert.equal(nullBridgeRes.status, 200);
-    const nullBridgeEvents: Array<{ type: string; data: Record<string, any> }> = [];
-    for await (const chunk of nullBridgeRes.stream!) {
-      for (const line of chunk.split('\n')) {
-        if (line.startsWith('data: ')) nullBridgeEvents.push(JSON.parse(line.slice(6)));
-      }
-    }
+    const nullBridgeOutcome = await runChatTurnForTest('persona-chat', makeChatTask({
+      personaChat: { message: 'Look around and speak', mode: 'conversation', sessionId: 'env-null-bridge' },
+    }));
+    assert.equal(nullBridgeOutcome.error, undefined);
+    assert.equal(nullBridgeOutcome.result?.status, 200);
+    const nullBridgeEvents = nullBridgeOutcome.events;
     assert.ok(
       nullBridgeEvents.every(event => event.type !== 'error'),
       `Expected no error event for null bridgeRecord, got: ${JSON.stringify(nullBridgeEvents)}`,
@@ -655,17 +645,12 @@ test('environment-mode embodied_tool_wait completion emits clean answer SSE fram
         }],
       ]),
     };
-    const directBridgeRes = await handlePersonaChat({
-      ...request(),
-      body: { message: 'Wave hello', mode: 'conversation', sessionId: 'env-direct-bridge', stream: true },
-    });
-    assert.equal(directBridgeRes.status, 200);
-    const directBridgeEvents: Array<{ type: string; data: Record<string, any> }> = [];
-    for await (const chunk of directBridgeRes.stream!) {
-      for (const line of chunk.split('\n')) {
-        if (line.startsWith('data: ')) directBridgeEvents.push(JSON.parse(line.slice(6)));
-      }
-    }
+    const directBridgeOutcome = await runChatTurnForTest('persona-chat', makeChatTask({
+      personaChat: { message: 'Wave hello', mode: 'conversation', sessionId: 'env-direct-bridge' },
+    }));
+    assert.equal(directBridgeOutcome.error, undefined);
+    assert.equal(directBridgeOutcome.result?.status, 200);
+    const directBridgeEvents = directBridgeOutcome.events;
     assert.ok(
       directBridgeEvents.every(event => event.type !== 'error'),
       `Expected no error event for direct bridgeRecord, got: ${JSON.stringify(directBridgeEvents)}`,
@@ -680,4 +665,4 @@ test('environment-mode embodied_tool_wait completion emits clean answer SSE fram
     returnedState = previousState;
     saveCognitiveMode(previousMode, username, username);
   }
-}));
+});

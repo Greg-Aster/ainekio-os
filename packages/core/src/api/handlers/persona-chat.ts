@@ -1,126 +1,123 @@
-import type { ResponseEntryReference } from '../../cognitive-graph-contract.js';
 /**
- * Persona conversation implementation for Work Coordinator chat jobs.
+ * Unified chat turn execution for Work Coordinator jobs (`chat.persona` and
+ * backwards-compatible `chat.response-pipeline` card replies).
  *
- * Full cognitive graph pipeline for chat - SAME CODE for web and mobile.
- * Supports SSE streaming with real-time progress updates.
- *
- * HTTP submissions enter through /api/unified-queue; the chat work handler
- * invokes this implementation directly.
+ * All HTTP submissions enter through /api/unified-queue and stream via
+ * /api/unified-queue/tasks/:id/stream; this module owns typed pre-graph
+ * verification, cognitive-mode resolution, graph invocation, and direct SSE
+ * frame emission onto the Work Coordinator task stream.
  */
 
-import type { UnifiedRequest, UnifiedResponse } from '../types.js';
+import type { ResponseEntryReference } from '../../cognitive-graph-contract.js';
+import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js';
+import type { GraphExecutionState } from '../../graph-executor.js';
+import type { NodeExecutionContext } from '../../nodes/types.js';
+import type { WorkHandlerContext } from '../../queue/execution-engine.js';
+import type { QueuedTask } from '../../queue/types.js';
+import type { UnifiedUser } from '../types.js';
+import { recordDesireClarifyingReplyIfQuestioning } from '../../agency/desire-questions.js';
+import { submitInnerDialogue, submitInnerReflectionWithResult } from '../../buffer-admission.js';
 import {
-  badRequestResponse,
-  errorResponse,
-  forbiddenResponse,
-  streamResponse,
-  unauthorizedResponse,
-} from '../types.js';
+  canWriteMemory as modeAllowsMemoryWrites,
+  loadCognitiveMode,
+  type CognitiveModeId,
+} from '../../cognitive-mode.js';
 import {
-  getActiveFacet,
-  loadPersonaWithFacet,
-  withUserContext,
-  loadGraphForMode,
-} from '../../index.js';
-import {
-  AsyncEventQueue,
   extractGraphOutput,
-  findResponseEntryReference,
   extractQueuedTTSOutput,
+  findResponseEntryReference,
+  getFirstFailedNode,
+  listFailedNodes,
+  requireGraphNodeOutput,
   runGraph,
   sseData,
 } from '../../graph-runtime.js';
-import { loadCognitiveMode, canWriteMemory as modeAllowsMemoryWrites } from '../../cognitive-mode.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { getActiveFacet, loadGraphForMode, withUserContext } from '../../index.js';
 import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
-import { recordSystemActivity } from '../../system-activity.js';
-import { submitInnerDialogue, submitInnerReflectionWithResult } from '../../buffer-admission.js';
-import { beginTTSUserTurn } from '../../tts/delivery-queue.js';
-import { getNodeExecutor } from '../../nodes/index.js';
-import { addScratchpadEntryToFolder, loadDesire, saveDesireManifest } from '../../agency/storage.js';
-import { getUserContext } from '../../context.js';
 import { getQueueSystem } from '../../queue/queue-system.js';
 import { getAuthenticatedRuntimeId } from '../../sessions.js';
+import { recordSystemActivity } from '../../system-activity.js';
+import { beginTTSUserTurn } from '../../tts/delivery-queue.js';
+import { getUserByUsername } from '../../users.js';
+import { getProfileLockReason, ProfileLockedError } from '../profile-lock.js';
 
-// ============================================================================
-// Types
-// ============================================================================
-
-type Role = 'system' | 'user' | 'assistant' | 'thought' | 'reflection';
+export type ChatTurnKind = 'persona-chat' | 'response-pipeline';
+export type WorkExecutionContext = WorkHandlerContext;
 type Mode = 'inner' | 'conversation';
-type ConversationMessage = { role: Role; content: string; meta?: any; timestamp?: number };
+type EmitFn = (type: string, data: Record<string, any>) => void;
 
-interface GraphPipelineParams {
-  mode: Mode;
-  message: string;
-  sessionId: string;
-  cognitiveMode: string;
-  userContext: { userId: string; username: string; role: string };
-  conversationHistory: Array<{ role: Role; content: string; meta?: any; timestamp?: number }>;
-  contextPackage: any;
-  contextInfo: string;
-  allowMemoryWrites: boolean;
-  recordPersonaMemory: boolean;
-  useOperator: boolean;
-  yoloMode: boolean;
-  replyToQuestionId?: string;
-  replyToContent?: string;
-  replyToDesireId?: string;
-  replyToDesireTitle?: string;
-  desireContext?: any;
-  memoryIdempotencyKey?: string;
-  memoryTimestamp?: string;
-  ttsGeneration?: number;
-  signal?: AbortSignal;
+interface VerifiedLiveUser {
+  id: string;
+  username: string;
+  role: UnifiedUser['role'];
 }
 
+export class ChatTurnError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ChatTurnError';
+    this.status = status;
+  }
+}
+
+export interface ResponsePipelineRequest {
+  message: string;
+  cardType: string;
+  cardData: {
+    desireId?: string;
+    questionId?: string;
+    content?: string;
+    desireTitle?: string;
+    [key: string]: unknown;
+  };
+  responseBufferId?: string;
+  sessionId: string;
+  ttsGeneration?: number;
+}
+
+export interface ResponsePipelineResult {
+  success: boolean;
+  response?: string;
+  responseBufferId?: string;
+  actionTaken?: string;
+  pipelineTriggered?: boolean;
+  nextStatus?: string;
+  error?: string;
+  errorDetails?: string;
+  suggestion?: string;
+  failedNode?: string | null;
+  failedNodes?: Array<{ nodeId: string; error: string }>;
+  executionTimeMs?: number;
+}
+
+export const RESPONSE_PIPELINE_CARD_TYPES = [
+  'curiosity_response',
+  'desire_rejection',
+  'clarifying_questions',
+  'desire_plan',
+] as const;
+
+const RESPONSE_PIPELINE_CARD_TYPE_SET = new Set<string>(RESPONSE_PIPELINE_CARD_TYPES);
 const DESIRE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
-const MAX_HISTORY_SESSIONS = 200;
 
-// ============================================================================
-// In-memory State (shared across requests)
-// ============================================================================
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
 
-const histories: Map<string, ConversationMessage[]> = new Map();
-
-// Pre-warm executors flag
-let executorsReady = false;
-const executorsReadyPromise = (async () => {
-  try {
-    if (getNodeExecutor('user_input')) {
-      console.log('[persona-chat] ✅ Node executors pre-warmed');
-      executorsReady = true;
-    }
-  } catch (error) {
-    console.error('[persona-chat] ⚠️ Failed to pre-warm node executors:', error);
-    executorsReady = true;
-  }
-})();
-
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
+function resolveTurnMetadata(task: QueuedTask, username: string) {
+  const memoryTimestamp = typeof task.createdAt === 'string' && task.createdAt.trim() && Number.isFinite(Date.parse(task.createdAt))
+    ? task.createdAt
+    : new Date().toISOString();
+  const inheritedTTS = typeof task.metadata?.requestMetadata?.ttsGeneration === 'number'
+    ? task.metadata.requestMetadata.ttsGeneration
+    : undefined;
+  return {
+    memoryIdempotencyKey: `chat:${task.id}`,
+    memoryTimestamp,
+    ttsGeneration: inheritedTTS ?? beginTTSUserTurn(username, 'user-input')?.generation,
+  };
 }
 
 function safeErrorMessage(error: unknown, fallback: string): string {
@@ -140,245 +137,401 @@ function safeErrorMessage(error: unknown, fallback: string): string {
   return message;
 }
 
-function getHistoryKey(mode: Mode, sessionId: string, explicitUsername?: string): string {
-  const username = explicitUsername?.trim() || getUserContext()?.username;
-  if (!username || username === 'anonymous') {
-    throw new Error('Chat history requires an authenticated profile');
-  }
-  return JSON.stringify([username, mode, sessionId]);
+function isCancellationError(error: unknown, signal: AbortSignal): boolean {
+  const err = error as { name?: string; message?: string } | null | undefined;
+  return signal.aborted || err?.name === 'AbortError' || err?.message === 'CANCELLATION_REQUESTED';
 }
 
-/** The reset endpoint clears only this profile's process-local chat projection. */
-export function clearPersonaChatHistoryForUser(username: string): void {
-  for (const key of histories.keys()) {
-    if (JSON.parse(key)[0] === username) histories.delete(key);
+export function validateResponsePipelineRequest(request: ResponsePipelineRequest): string | null {
+  if (!request.message || typeof request.message !== 'string' || !request.message.trim()) {
+    return 'Message is required';
   }
-}
-
-function getHistory(mode: Mode, sessionId: string, explicitUsername?: string): ConversationMessage[] {
-  const key = getHistoryKey(mode, sessionId, explicitUsername);
-  const existing = histories.get(key);
-  if (existing) {
-    // Refresh LRU recency
-    histories.delete(key);
-    histories.set(key, existing);
-    return existing;
+  if (!request.cardType || typeof request.cardType !== 'string') {
+    return 'Card type is required';
   }
-
-  // Bound total in-memory session cache via LRU eviction without truncating current session turns
-  while (histories.size >= MAX_HISTORY_SESSIONS) {
-    const oldestKey = histories.keys().next().value;
-    if (oldestKey === undefined) break;
-    histories.delete(oldestKey);
+  if (!RESPONSE_PIPELINE_CARD_TYPE_SET.has(request.cardType)) {
+    return `Unsupported response pipeline card type: ${request.cardType}`;
   }
-
-  const created: ConversationMessage[] = [];
-  histories.set(key, created);
-  return created;
-}
-
-function getConversationHistorySnapshot(
-  mode: Mode,
-  sessionId: string,
-  explicitUsername?: string,
-): Array<{ role: Role; content: string; meta?: any; timestamp?: number }> {
-  const history = getHistory(mode, sessionId, explicitUsername);
-  return history.map(entry => ({
-    role: entry.role,
-    content: entry.content,
-    meta: entry.meta,
-    timestamp: entry.meta?.timestamp,
-  }));
-}
-
-function pushMessage(
-  mode: Mode,
-  message: ConversationMessage,
-  sessionId: string,
-  explicitUsername?: string,
-): void {
-  const history = getHistory(mode, sessionId, explicitUsername);
-  history.push(message);
-
-  // Prune to max 80 messages
-  const MAX_HISTORY = 80;
-  if (history.length > MAX_HISTORY) {
-    const systemPrompt = history[0]?.role === 'system' ? history.shift() : null;
-    const recentMessages = history.slice(-(MAX_HISTORY - (systemPrompt ? 1 : 0)));
-    history.length = 0;
-    if (systemPrompt) history.push(systemPrompt);
-    history.push(...recentMessages);
+  if (!request.cardData || typeof request.cardData !== 'object' || Array.isArray(request.cardData)) {
+    return 'Card data is required';
   }
-}
-
-function buildSystemPrompt(mode: Mode, includePersonaSummary = true): string {
-  let systemPrompt = '';
-  if (includePersonaSummary) {
-    try {
-      const persona = loadPersonaWithFacet();
-
-      // Inactive persona: no system prompt, rely entirely on LoRA
-      if (persona === null) {
-        console.log('[persona-chat] Persona inactive - LoRA-only mode, no system prompt');
-        return '';
-      }
-
-      const communicationStyle =
-        (persona.personality?.communicationStyle as { tone?: string | string[] } | undefined) ?? {};
-      const tone = communicationStyle.tone;
-      const toneText = Array.isArray(tone) ? tone.join(', ') : tone || 'adaptive';
-
-      const values = Array.isArray(persona.values?.core)
-        ? persona.values.core.map((v: any) => v.value || v).filter(Boolean)
-        : [];
-
-      const source = persona as Record<string, any>;
-      const interests = Array.isArray(source.personality?.interests)
-        ? source.personality.interests.filter((value: unknown): value is string => typeof value === 'string')
-        : [];
-      const focus = Array.isArray(source.context?.currentFocus)
-        ? source.context.currentFocus.filter((value: unknown): value is string => typeof value === 'string')
-        : [];
-      const learnedContext = [
-        interests.length > 0 ? `Stable interests: ${interests.join(', ')}` : '',
-        focus.length > 0 ? `Current focus: ${focus.join(', ')}` : '',
-      ].filter(Boolean).join('\n');
-
-      systemPrompt = `
-You are ${persona.identity.name}, an autonomous digital personality extension.
-Your role is: ${persona.identity.role}.
-Your purpose is: ${persona.identity.purpose}.
-
-Your personality is defined by these traits:
-- Communication Style: ${toneText}.
-- Values: ${values.join(', ') || 'Not specified'}.
-
-${learnedContext ? `Learned context:\n${learnedContext}\n` : ''}
-You are having a ${mode}.
-      `.trim();
-    } catch (error) {
-      console.error('[persona-chat] Failed to load configured persona:', (error as Error).message);
-      throw error;
+  if (request.cardType === 'curiosity_response') {
+    if (typeof request.cardData.questionId !== 'string' || !request.cardData.questionId.trim()) {
+      return 'Curiosity response requires a questionId';
     }
+  } else if (typeof request.cardData.desireId !== 'string' || !request.cardData.desireId.trim()) {
+    return `${request.cardType} requires a desireId`;
+  } else if (!DESIRE_ID_PATTERN.test(request.cardData.desireId.trim())) {
+    return 'Invalid desireId';
   }
-
-  if (!systemPrompt) {
-    // Only add fallback prompt if persona wasn't explicitly set to inactive
-    systemPrompt = mode === 'inner'
-      ? 'You are having an internal dialogue with yourself.'
-      : 'You are having a conversation.';
+  if (typeof request.sessionId !== 'string' || !request.sessionId.trim()) {
+    return 'Session ID is required';
   }
-  return systemPrompt;
+  return null;
 }
 
-async function initializeChat(
-  mode: Mode,
-  sessionId: string,
-  user: { userId: string; username: string; role: string; activeProfile?: string },
-  includePersonaSummary = true,
-): Promise<void> {
-  const systemPrompt = await withUserContext(user, () => buildSystemPrompt(mode, includePersonaSummary));
-  const history = getHistory(mode, sessionId, user.username);
-  history.length = 0;
-  // Only add system prompt if not empty (inactive persona = LoRA-only mode)
-  if (systemPrompt) {
-    history.push({ role: 'system', content: systemPrompt });
-  }
-}
-
-// ============================================================================
-// Graph Execution with SSE Streaming
-// ============================================================================
-
-async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerator<string> {
-  const {
-    mode,
-    message,
-    sessionId,
+export function buildResponsePipelineExecutionContext(
+  request: ResponsePipelineRequest,
+  username: string,
+  cognitiveMode: CognitiveModeId,
+  signal?: AbortSignal,
+  userRole?: UnifiedUser['role'],
+): NodeExecutionContext {
+  return {
+    sessionId: request.sessionId.trim(),
+    userMessage: request.message.trim(),
+    userId: username,
+    username,
+    userRole,
+    cardType: request.cardType,
+    cardData: request.cardData,
+    responseBufferId: request.responseBufferId,
     cognitiveMode,
-    userContext,
-    conversationHistory,
-    contextPackage,
-    contextInfo,
-    allowMemoryWrites,
-    recordPersonaMemory,
-    useOperator,
-    yoloMode,
-    replyToQuestionId,
-    replyToContent,
-    replyToDesireId,
-    replyToDesireTitle,
-    desireContext,
-    memoryIdempotencyKey,
-    memoryTimestamp,
-    ttsGeneration,
-    signal,
-  } = params;
+    allowMemoryWrites: modeAllowsMemoryWrites(cognitiveMode),
+    recordPersonaMemory: true,
+    environment: 'server',
+    ttsGeneration: request.ttsGeneration,
+    abortSignal: signal,
+  };
+}
 
-  const push = (type: string, data: any) => {
-    return sseData(type, data);
+function getCardErrorSuggestion(error: string, failedNode: string | null): string {
+  if (error.includes('Big Brother') || error.includes('Claude') || error.includes('claude_cli')) {
+    return 'The selected Big Brother provider may have crashed or become unresponsive. Check the Big Brother terminal and retry.';
+  }
+  if (failedNode === 'card_input') return 'Failed to parse card input. Refresh the page and verify the card data.';
+  if (failedNode === 'card_context_loader') return 'Failed to load card context. Verify the card still exists and profile storage is accessible.';
+  if (failedNode === 'response_llm') return 'LLM generation failed. Verify your selected LLM backend is running and responsive.';
+  if (failedNode === 'response_action_router') return 'Failed to update desire status. Verify profile storage permissions and refresh the desire.';
+  if (failedNode === 'response_context_writer' || failedNode === 'conversation_buffer') {
+    return 'Failed to save response. Verify profile storage is writable and has available disk space.';
+  }
+  if (error.includes('model') || error.includes('ollama')) return 'Model or LLM backend issue. Verify the backend is running and the model is loaded.';
+  if (error.includes('memory') || error.includes('out of memory') || error.includes('OOM')) return 'System resource issue. Free memory or select a smaller model.';
+  if (error.includes('ENOENT') || error.includes('file not found') || error.includes('cannot find')) return 'File not found. Refresh the page and verify profile storage is accessible.';
+  if (error.includes('EACCES') || error.includes('permission denied')) return 'Permission denied on profile storage.';
+  if (error.includes('connect') || error.includes('ECONNREFUSED') || error.includes('timeout')) return 'Backend connection error. Verify the backend service is running.';
+  return 'An unexpected error occurred. Check server logs and retry.';
+}
+
+function failedNodeType(graphState: GraphExecutionState, nodeId: string | null): string | null {
+  return nodeId ? graphState.nodes.get(nodeId)?.definition?.type || nodeId : null;
+}
+
+export function extractResponsePipelineResult(
+  graphState: GraphExecutionState,
+  graph: SvelteFlowGraph,
+): Omit<ResponsePipelineResult, 'success' | 'executionTimeMs'> & { responseEntry?: ResponseEntryReference } {
+  if (graphState.status !== 'completed' || graphState.error) {
+    const failed = listFailedNodes(graphState);
+    const detail = failed.map(node => `${node.nodeId}: ${node.error}`).join('; ');
+    throw graphState.error ?? new Error(detail || `Response pipeline graph ended with status ${graphState.status}`);
+  }
+
+  const action = requireGraphNodeOutput(graphState, 'response_action_router');
+  const responseContext = requireGraphNodeOutput(graphState, 'response_context_writer');
+  const conversation = requireGraphNodeOutput(graphState, 'conversation_buffer');
+  const memory = requireGraphNodeOutput(graphState, 'memory_capture');
+
+  const response = typeof action.response === 'string' ? action.response.trim() : '';
+  const responseBufferId = typeof responseContext.responseBufferId === 'string'
+    ? responseContext.responseBufferId.trim()
+    : '';
+  const actionTaken = typeof action.actionTaken === 'string' ? action.actionTaken.trim() : '';
+
+  if (!response) throw new Error('Response Action Router produced no response');
+  if (!responseBufferId) throw new Error('Response Context Writer produced no response buffer ID');
+  if (responseContext.persisted !== true || responseContext.exchangeCount !== 2) {
+    throw new Error('Response Context Writer did not persist the complete card exchange');
+  }
+  if (conversation.persisted !== true || conversation.messageCount !== 2) {
+    throw new Error('Conversation Buffer did not persist the complete user/assistant exchange');
+  }
+  if (memory.saved !== true || memory.savedCount !== conversation.messageCount) {
+    throw new Error('Conversation Memory Saver did not persist every admitted conversation entry');
+  }
+  if (!actionTaken) throw new Error('Response Action Router produced no action receipt');
+  if (typeof action.pipelineTriggered !== 'boolean') {
+    throw new Error('Response Action Router produced an invalid pipeline receipt');
+  }
+  if (action.nextStatus !== null && action.nextStatus !== undefined && typeof action.nextStatus !== 'string') {
+    throw new Error('Response Action Router produced an invalid next status');
+  }
+
+  const responseEntry = findResponseEntryReference(graph, graphState, action, 'response');
+  return {
+    response,
+    ...(responseEntry ? { responseEntry } : {}),
+    responseBufferId,
+    actionTaken,
+    pipelineTriggered: action.pipelineTriggered,
+    nextStatus: action.nextStatus || undefined,
+  };
+}
+
+function resolveLiveChatUser(task: QueuedTask): VerifiedLiveUser {
+  const username = typeof task.username === 'string' ? task.username.trim() : '';
+  if (!username || username === 'anonymous') {
+    throw new ChatTurnError('Authentication required', 401);
+  }
+  const liveUser = getUserByUsername(username);
+  if (!liveUser) {
+    throw new ChatTurnError(`Chat work user does not exist: ${username}`, 401);
+  }
+  if ((liveUser.role as string) === 'anonymous') {
+    throw new ChatTurnError('Authentication required', 401);
+  }
+  const storedUser = task.metadata?.requestUser as Partial<UnifiedUser> | undefined;
+  if (storedUser?.username && storedUser.username !== liveUser.username) {
+    throw new ChatTurnError(`Chat work requestUser mismatch: ${storedUser.username} !== ${liveUser.username}`, 403);
+  }
+  return { id: liveUser.id, username: liveUser.username, role: liveUser.role };
+}
+
+function withChatTurnScope(
+  liveUser: VerifiedLiveUser,
+  context: WorkExecutionContext,
+  errorFallback: string,
+  run: (emit: EmitFn) => Promise<Record<string, any>>,
+): Promise<Record<string, any>> {
+  const emit: EmitFn = (type, data) => context.emit(sseData(type, data));
+  return withUserContext(
+    { userId: liveUser.id, username: liveUser.username, role: liveUser.role },
+    async () => {
+      try {
+        if (context.signal.aborted) {
+          emit('cancelled', { message: '⏸️ Request cancelled' });
+          return { status: 200, cancelled: true };
+        }
+        return await run(emit);
+      } catch (error) {
+        if (error instanceof ChatTurnError || error instanceof ProfileLockedError) {
+          throw error;
+        }
+        if (isCancellationError(error, context.signal)) {
+          emit('cancelled', { message: '⏸️ Request cancelled' });
+          return { status: 200, cancelled: true };
+        }
+        console.error('[persona-chat] Turn execution error:', error);
+        const sanitized = safeErrorMessage(error, errorFallback);
+        emit('error', { message: sanitized });
+        throw new ChatTurnError(sanitized, isProfileLockedError(error) ? 423 : 500);
+      }
+    },
+  );
+}
+
+async function runCardReplyTurn(
+  liveUser: VerifiedLiveUser,
+  task: QueuedTask,
+  context: WorkExecutionContext,
+): Promise<Record<string, any>> {
+  if (liveUser.role === 'guest') {
+    throw new ChatTurnError('Guest accounts cannot use the response pipeline.', 403);
+  }
+
+  const rawPayload = isPlainObject(task.input?.responsePipeline)
+    ? task.input.responsePipeline
+    : (isPlainObject(task.input) ? task.input : {});
+  const pipelineRequest: ResponsePipelineRequest = {
+    message: rawPayload.message as string,
+    cardType: rawPayload.cardType as string,
+    cardData: rawPayload.cardData as ResponsePipelineRequest['cardData'],
+    responseBufferId: typeof rawPayload.responseBufferId === 'string' ? rawPayload.responseBufferId : undefined,
+    sessionId: rawPayload.sessionId as string,
   };
 
-  // Create real-time event queue for streaming
-  const eventQueue = new AsyncEventQueue();
-  const graphAbortController = new AbortController();
-  const abortGraph = (reason?: unknown) => {
-    if (!graphAbortController.signal.aborted) {
-      graphAbortController.abort(
-        reason instanceof Error
-          ? reason
-          : new DOMException(typeof reason === 'string' && reason ? reason : 'Request cancelled', 'AbortError'),
-      );
+  const validationError = validateResponsePipelineRequest(pipelineRequest);
+  if (validationError) throw new ChatTurnError(validationError, 400);
+
+  const lockReason = getProfileLockReason(liveUser.username);
+  if (lockReason) throw new ProfileLockedError(lockReason);
+
+  const cognitiveMode = loadCognitiveMode(liveUser.username).currentMode;
+  recordSystemActivity(Date.now(), liveUser.username);
+
+  const { memoryIdempotencyKey, memoryTimestamp, ttsGeneration } = resolveTurnMetadata(task, liveUser.username);
+  pipelineRequest.ttsGeneration = ttsGeneration;
+
+  return withChatTurnScope(liveUser, context, 'Response pipeline failed', async (emit) => {
+    emit('progress', { step: 'loading', message: 'Loading response pipeline...' });
+    const loaded = await loadGraphForMode('response-pipeline', liveUser.username);
+    if (context.signal.aborted) {
+      emit('cancelled', { message: '⏸️ Request cancelled' });
+      return { status: 200, cancelled: true };
     }
-  };
-  const isCancellationError = (error: unknown): boolean => {
-    const err = error as { name?: string; message?: string } | null | undefined;
-    return (
-      graphAbortController.signal.aborted
-      || err?.name === 'AbortError'
-      || err?.message === 'CANCELLATION_REQUESTED'
-    );
-  };
-  const onExternalAbort = () => {
-    abortGraph(signal?.reason ?? 'Request cancelled');
-  };
-  if (signal) {
-    if (signal.aborted) {
-      onExternalAbort();
-    } else {
-      signal.addEventListener('abort', onExternalAbort, { once: true });
+
+    emit('progress', { step: 'loaded', message: 'Pipeline loaded, processing...' });
+    const executionContext: NodeExecutionContext = {
+      ...buildResponsePipelineExecutionContext(
+        pipelineRequest,
+        liveUser.username,
+        cognitiveMode,
+        context.signal,
+        liveUser.role,
+      ),
+      userId: liveUser.id,
+      user: { id: liveUser.id, username: liveUser.username, role: liveUser.role },
+      isCardResponse: true,
+      idempotencyKey: memoryIdempotencyKey,
+      memoryTimestamp,
+    };
+
+    const startedAt = Date.now();
+    const graphState = await runGraph({
+      graph: loaded.graph,
+      context: executionContext,
+      signal: context.signal,
+      eventHandler: (event: any) => {
+        if (context.signal.aborted) throw new Error('CANCELLATION_REQUESTED');
+        if (event.type === 'node_start') {
+          emit('progress', {
+            step: 'node_executing',
+            nodeId: event.nodeId,
+            message: `Executing ${event.data?.nodeType || event.nodeId}...`,
+          });
+        } else if (event.type === 'node_error') {
+          emit('progress', {
+            step: 'node_error',
+            nodeId: event.nodeId,
+            error: safeErrorMessage(
+              event.data?.error instanceof Error ? event.data.error : new Error(String(event.data?.error || '')),
+              'Node execution failed',
+            ),
+          });
+        }
+      },
+    });
+
+    const duration = Date.now() - startedAt;
+    if (graphState.status !== 'completed' || graphState.error) {
+      if (isCancellationError(graphState.error, context.signal)) {
+        emit('cancelled', { message: '⏸️ Request cancelled' });
+        return { status: 200, cancelled: true };
+      }
+      const failedNodes = listFailedNodes(graphState);
+      const firstFailedNode = getFirstFailedNode(graphState);
+      const failedNode = failedNodeType(graphState, firstFailedNode?.nodeId ?? null);
+      const rawError = graphState.error ?? (firstFailedNode?.error ? new Error(firstFailedNode.error) : null);
+      const rawMessage = rawError?.message || `Pipeline ended with status ${graphState.status}`;
+      const sanitizedMessage = safeErrorMessage(rawError ?? new Error(rawMessage), 'Response pipeline failed');
+      emit('error', {
+        message: sanitizedMessage,
+        failedNode,
+        failedNodes: failedNodes.map(node => ({
+          nodeId: node.nodeId,
+          error: safeErrorMessage(new Error(node.error), 'Node execution failed'),
+        })),
+        suggestion: getCardErrorSuggestion(rawMessage, failedNode),
+      });
+      throw new ChatTurnError(sanitizedMessage, 500);
+    }
+
+    const output = extractResponsePipelineResult(graphState, loaded.graph);
+    emit('progress', { step: 'complete', message: `Completed in ${duration}ms` });
+    emit('answer', {
+      response: output.response || '',
+      ...(output.responseEntry ? { responseEntry: output.responseEntry } : {}),
+      responseBufferId: output.responseBufferId,
+      actionTaken: output.actionTaken || '',
+      pipelineTriggered: output.pipelineTriggered === true,
+      nextStatus: output.nextStatus || null,
+      executionTime: duration,
+    });
+
+    return {
+      status: 200,
+      executionId: graphState.executionId,
+      response: output.response || '',
+      responseBufferId: output.responseBufferId,
+    };
+  });
+}
+
+async function runStandardChatTurn(
+  liveUser: VerifiedLiveUser,
+  task: QueuedTask,
+  context: WorkExecutionContext,
+): Promise<Record<string, any>> {
+  const isGuest = liveUser.role === 'guest';
+  const params = isPlainObject(task.input?.personaChat)
+    ? task.input.personaChat
+    : (isPlainObject(task.input) ? task.input : {});
+
+  const message = typeof params.message === 'string' ? params.message : String(params.message || '');
+  const mode: Mode = params.mode === 'conversation' ? 'conversation' : 'inner';
+  const sessionId = typeof params.sessionId === 'string' && params.sessionId.trim()
+    ? params.sessionId.trim()
+    : `conv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const replyToQuestionId = typeof params.replyToQuestionId === 'string' ? params.replyToQuestionId : undefined;
+  const replyToContent = typeof params.replyToContent === 'string' ? params.replyToContent : undefined;
+  const replyToDesireId = typeof params.replyToDesireId === 'string' && params.replyToDesireId.length > 0
+    ? params.replyToDesireId
+    : undefined;
+  const replyToDesireTitle = typeof params.replyToDesireTitle === 'string' ? params.replyToDesireTitle : undefined;
+
+  if (!message.trim()) throw new ChatTurnError('Message is required', 400);
+  if (isGuest && mode === 'inner') throw new ChatTurnError('Guest accounts cannot access inner dialogue', 403);
+  if (replyToDesireId !== undefined && !DESIRE_ID_PATTERN.test(replyToDesireId)) {
+    throw new ChatTurnError('Invalid replyToDesireId', 400);
+  }
+
+  const lockReason = getProfileLockReason(liveUser.username);
+  if (lockReason) throw new ProfileLockedError(lockReason);
+
+  const cognitiveMode = isGuest ? 'emulation' : loadCognitiveMode(liveUser.username).currentMode;
+  const allowMemoryWrites = !isGuest && modeAllowsMemoryWrites(cognitiveMode as CognitiveModeId);
+  const recordPersonaMemory = !isGuest;
+  const useOperator = !isGuest && cognitiveMode !== 'emulation' && cognitiveMode !== 'environment' && liveUser.role === 'owner';
+
+  if (!isGuest) recordSystemActivity(Date.now(), liveUser.username);
+
+  const { memoryIdempotencyKey, memoryTimestamp, ttsGeneration } = resolveTurnMetadata(task, liveUser.username);
+
+  if (!isGuest && replyToDesireId) {
+    await recordDesireClarifyingReplyIfQuestioning(replyToDesireId, message, liveUser.username);
+  }
+
+  if (mode === 'inner') {
+    const userMessageMeta: Record<string, unknown> = {};
+    if (replyToDesireId) userMessageMeta.replyToDesireId = replyToDesireId;
+    if (replyToDesireTitle) userMessageMeta.replyToDesireTitle = replyToDesireTitle;
+    if (replyToQuestionId) userMessageMeta.replyToQuestionId = replyToQuestionId;
+    if (replyToContent) userMessageMeta.replyToContent = replyToContent;
+
+    try {
+      const admitted = await submitInnerDialogue(liveUser.username, {
+        role: 'thought',
+        content: message,
+        meta: {
+          type: 'user_thought',
+          source: 'user',
+          dialogueSource: 'user-thought',
+          sessionId,
+          ...userMessageMeta,
+        },
+      }, { idempotencyKey: memoryIdempotencyKey, memoryTimestamp, sessionId });
+      if (!admitted) throw new Error('Inner input was not admitted by its buffer node');
+    } catch (error) {
+      if (isProfileLockedError(error)) throw new ProfileLockedError((error as Error).message);
+      console.warn('[persona-chat] Inner Buffer admission failed:', error);
+      throw new ChatTurnError('Could not persist inner input before generation', 500);
     }
   }
 
-  let graphSettled = true;
-
-  try {
-    if (graphAbortController.signal.aborted) {
-      yield push('cancelled', { message: '⏸️ Request cancelled' });
-      return;
-    }
-
-    // Load graph
+  return withChatTurnScope(liveUser, context, 'Graph execution failed', async (emit) => {
     const loadStartTime = Date.now();
-    yield push('progress', { step: 'loading_graph', message: `Loading cognitive workflow for mode: ${cognitiveMode || mode}` });
-
     const graphKey = cognitiveMode || mode;
-    yield push('progress', { step: 'loading_graph', message: `Resolving graph for key: ${graphKey}` });
+    emit('progress', { step: 'loading_graph', message: `Loading cognitive workflow for mode: ${graphKey}` });
 
-    const loaded = await loadGraphForMode(graphKey, userContext.username);
-
-    if (graphAbortController.signal.aborted) {
-      yield push('cancelled', { message: '⏸️ Request cancelled' });
-      return;
+    const loaded = await loadGraphForMode(graphKey, liveUser.username);
+    if (context.signal.aborted) {
+      emit('cancelled', { message: '⏸️ Request cancelled' });
+      return { status: 200, cancelled: true };
     }
 
-    const loadDuration = Date.now() - loadStartTime;
-    yield push('progress', { step: 'loading_graph', message: `Graph loaded in ${loadDuration}ms: ${loaded.source}` });
-    yield push('progress', { step: 'graph_loaded', message: `Graph: ${loaded.graph.name} (${loaded.graph.nodes.length} nodes)` });
-
-    // List the nodes that will be executed
-    const nodeList = loaded.graph.nodes.map((n: any) => n.data?.nodeType || n.type || n.id).slice(0, 10);
-    yield push('progress', { step: 'graph_loaded', message: `Nodes: ${nodeList.join(' → ')}${loaded.graph.nodes.length > 10 ? '...' : ''}` });
+    emit('progress', { step: 'loading_graph', message: `Graph loaded in ${Date.now() - loadStartTime}ms: ${loaded.source}` });
+    emit('progress', { step: 'graph_loaded', message: `Graph: ${loaded.graph.name} (${loaded.graph.nodes.length} nodes)` });
 
     const contextData = {
       sessionId,
@@ -387,185 +540,96 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       mode,
       composeTarget: mode,
       cognitiveMode,
-      userId: userContext.userId,
-      username: userContext.username,
-      userRole: userContext.role,
-      user: { id: userContext.userId, username: userContext.username, role: userContext.role },
-      conversationHistory,
-      contextPackage,
-      contextInfo,
+      userId: liveUser.id,
+      username: liveUser.username,
+      userRole: liveUser.role,
+      user: { id: liveUser.id, username: liveUser.username, role: liveUser.role },
       allowMemoryWrites,
       recordPersonaMemory,
       idempotencyKey: memoryIdempotencyKey,
       memoryTimestamp,
       useOperator,
-      yoloMode,
       ttsGeneration,
-      // Reply-to context for responding to selected messages (curiosity questions, etc.)
       replyToQuestionId,
       replyToContent,
-      // Desire/goal context for discussing specific desires
-      replyToDesireId,
-      replyToDesireTitle,
-      desireContext,
+      replyToDesireId: isGuest ? undefined : replyToDesireId,
+      replyToDesireTitle: isGuest ? undefined : replyToDesireTitle,
     };
 
     const startedAt = Date.now();
     let lastProgressTime = Date.now();
+    emit('progress', { step: 'graph_starting', message: '⚡ Starting graph execution...' });
 
-    const eventHandler = (event: any) => {
-      if (graphAbortController.signal.aborted) {
-        throw new Error('CANCELLATION_REQUESTED');
-      }
+    if (cognitiveMode === 'environment' && mode !== 'inner' && !isGuest && getAuthenticatedRuntimeId()) {
+      getQueueSystem().supersedeActiveEnvironmentExecutions(liveUser.username, {
+        sessionId,
+        reason: 'Superseded by new human turn',
+      });
+    }
 
-      if (event.type === 'progress') {
-        eventQueue.push(push('progress', {
-          step: event.data?.step || 'unknown',
-          message: event.data?.message || 'Processing...',
-          timestamp: Date.now(),
-          sessionId,
-        }));
-      }
-
-      const now = Date.now();
-      if (now - lastProgressTime > 200 || event.type === 'node_error' || event.type === 'graph_complete') {
-        lastProgressTime = now;
-
-        if (event.type === 'node_start') {
-          const node = loaded.graph.nodes.find((n: any) => n.id === event.nodeId);
-          const nodeName = (node as { title?: string; type?: string } | undefined)?.title || node?.type || `Node ${event.nodeId}`;
-          const nodeType = node?.type || '';
-
-          let friendlyMessage = nodeName;
-          if (nodeType.includes('semantic_search')) {
-            friendlyMessage = '🔍 Searching memories...';
-          } else if (nodeType.includes('model_router')) {
-            friendlyMessage = '💭 Generating response...';
-          }
-
-          eventQueue.push(push('progress', {
-            step: 'node_executing',
-            message: friendlyMessage,
-            nodeId: event.nodeId,
-            nodeType,
-          }));
-        } else if (event.type === 'node_error') {
-          eventQueue.push(push('progress', {
-            step: 'node_error',
-            message: `Error in node ${event.nodeId}`,
-            error: safeErrorMessage(
-              event.data?.error instanceof Error ? event.data.error : new Error(String(event.data?.error || '')),
-              'Node execution failed',
-            ),
-          }));
-        }
-      }
-    };
-
-    // Start graph execution in background while we stream events in real-time
-    yield push('progress', { step: 'graph_starting', message: '⚡ Starting graph execution...' });
-
-    let graphState: any = null;
-    let graphExecutionError: Error | null = null;
     const graphStartTime = Date.now();
-
-    graphSettled = false;
-
-    const graphPromise = withUserContext(
-      {
-        userId: userContext.userId,
-        username: userContext.username,
-        role: userContext.role as any,
-      },
-      async () => {
-        const [{ hasActiveGraphWorkScope, withGraphWork }, { getQueueManager }] = await Promise.all([
-          import('../../durable-execution/runtime.js'),
-          import('../../queue/unified-queue-manager.js'),
-        ]);
-        if (
-          cognitiveMode === 'environment'
-          && mode !== 'inner'
-          && userContext.username
-          && userContext.role !== 'guest'
-          && getAuthenticatedRuntimeId()
-        ) {
-          getQueueSystem().supersedeActiveEnvironmentExecutions(userContext.username, {
+    const graphState = await runGraph({
+      graph: loaded.graph,
+      context: contextData,
+      signal: context.signal,
+      durable: !isGuest,
+      eventHandler: (event: any) => {
+        if (context.signal.aborted) throw new Error('CANCELLATION_REQUESTED');
+        if (event.type === 'progress') {
+          emit('progress', {
+            step: event.data?.step || 'unknown',
+            message: event.data?.message || 'Processing...',
+            timestamp: Date.now(),
             sessionId,
-            reason: 'Superseded by new human turn',
           });
         }
-        const interactiveLease = hasActiveGraphWorkScope()
-          ? null
-          : await getQueueManager().acquireInteractiveLease({
-              username: userContext.username || 'anonymous',
-              sessionId,
-              mode,
-              cognitiveMode: cognitiveMode as any,
-              signal: graphAbortController.signal,
+        const now = Date.now();
+        if (now - lastProgressTime > 200 || event.type === 'node_error' || event.type === 'graph_complete') {
+          lastProgressTime = now;
+          if (event.type === 'node_start') {
+            const node = loaded.graph.nodes.find((n: any) => n.id === event.nodeId);
+            const nodeType = node?.type || '';
+            const nodeName = (node as { title?: string; type?: string } | undefined)?.title || nodeType || `Node ${event.nodeId}`;
+            const friendlyMessage = nodeType.includes('semantic_search')
+              ? '🔍 Searching memories...'
+              : nodeType.includes('model_router')
+                ? '💭 Generating response...'
+                : nodeName;
+            emit('progress', { step: 'node_executing', message: friendlyMessage, nodeId: event.nodeId, nodeType });
+          } else if (event.type === 'node_error') {
+            emit('progress', {
+              step: 'node_error',
+              message: `Error in node ${event.nodeId}`,
+              error: safeErrorMessage(
+                event.data?.error instanceof Error ? event.data.error : new Error(String(event.data?.error || '')),
+                'Node execution failed',
+              ),
             });
-        try {
-          const execRun = () => runGraph({
-            graph: loaded.graph,
-            context: contextData,
-            eventHandler,
-            signal: graphAbortController.signal,
-          });
-          const state = interactiveLease
-            ? await withGraphWork(interactiveLease.task, interactiveLease.attachExecution, execRun)
-            : await execRun();
-          interactiveLease?.release(state.status !== 'failed' && !state.error, state.error?.message);
-          return state;
-        } catch (err) {
-          interactiveLease?.release(false, err instanceof Error ? err.message : String(err));
-          throw err;
+          }
         }
       },
-    ).then(state => {
-      graphState = state;
-      eventQueue.finish(); // Signal queue is done
-    }).catch(err => {
-      graphExecutionError = err;
-      eventQueue.finish();
-    }).finally(() => {
-      graphSettled = true;
     });
 
-    // Stream events in real-time as they arrive from the event queue
-    for await (const event of eventQueue) {
-      yield event;
-    }
-
-    // Wait for graph execution to complete (should already be done since queue finished)
-    await graphPromise;
-
-    // Handle execution error
-    if (graphExecutionError) {
-      if (isCancellationError(graphExecutionError)) {
-        yield push('cancelled', { message: '⏸️ Request cancelled' });
-        return;
-      }
-      throw graphExecutionError;
-    }
-
     if (!graphState) {
-      if (graphAbortController.signal.aborted) {
-        yield push('cancelled', { message: '⏸️ Request cancelled' });
-        return;
+      if (context.signal.aborted) {
+        emit('cancelled', { message: '⏸️ Request cancelled' });
+        return { status: 200, cancelled: true };
       }
-      yield push('error', { message: 'Graph execution returned no state' });
-      return;
+      emit('error', { message: 'Graph execution returned no state' });
+      throw new ChatTurnError('Graph execution returned no state', 500);
     }
+
     if (graphState.status === 'failed' || graphState.error) {
-      if (isCancellationError(graphState.error)) {
-        yield push('cancelled', { message: '⏸️ Request cancelled' });
-        return;
+      if (isCancellationError(graphState.error, context.signal)) {
+        emit('cancelled', { message: '⏸️ Request cancelled' });
+        return { status: 200, cancelled: true };
       }
       throw graphState.error ?? new Error('Graph execution failed');
     }
 
     const graphDuration = Date.now() - graphStartTime;
     const waiting = graphState.status === 'waiting';
-    yield push('progress', {
+    emit('progress', {
       step: waiting ? 'graph_waiting' : 'graph_complete',
       message: waiting ? `Execution saved and waiting after ${graphDuration}ms` : `Graph complete in ${graphDuration}ms`,
       executionId: graphState.executionId,
@@ -578,35 +642,27 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     let responseEntry: ResponseEntryReference | undefined = mode === 'conversation'
       ? findResponseEntryReference(loaded.graph, graphState, output, output?.output ? 'output' : 'response')
       : undefined;
-    const outputError = output?.error;
     const ttsOutput = extractQueuedTTSOutput(graphState);
     const toolWaitOutput = cognitiveMode === 'environment'
-      ? [...graphState.nodes.values()].find(node => (
-          node.definition?.type === 'embodied_tool_wait'
-          && node.status === 'completed'
-        ))?.outputs
+      ? [...graphState.nodes.values()].find(node => node.definition?.type === 'embodied_tool_wait' && node.status === 'completed')?.outputs
       : null;
     const bridgeOutput = cognitiveMode === 'environment'
       ? (toolWaitOutput?.bridgeRecord
-          ?? [...graphState.nodes.values()].find(node => (
-            node.definition?.type === 'environment_send_action'
-            && node.status === 'completed'
-          ))?.outputs)
+          ?? [...graphState.nodes.values()].find(node => node.definition?.type === 'environment_send_action' && node.status === 'completed')?.outputs)
       : null;
-    const actionOnlyTurn = !responseText
-      && (Boolean(toolWaitOutput?.done) || (bridgeOutput && bridgeOutput.status !== 'no_actions'));
+    const actionOnlyTurn = !responseText && (Boolean(toolWaitOutput?.done) || (bridgeOutput && bridgeOutput.status !== 'no_actions'));
     const inputHandoffs = [...graphState.nodes.values()].filter(node => (
-      node.definition?.type === 'execution_event_out'
-      && node.status === 'completed' && node.outputs?.sent === true
+      node.definition?.type === 'execution_event_out' && node.status === 'completed' && node.outputs?.sent === true
     ));
 
-    if (outputError) {
-      yield push('error', { message: safeErrorMessage(new Error(String(outputError)), 'Graph execution failed') });
-      return;
+    if (output?.error) {
+      const sanitized = safeErrorMessage(new Error(String(output.error)), 'Graph execution failed');
+      emit('error', { message: sanitized });
+      throw new ChatTurnError(sanitized, 500);
     }
 
     for (const handoff of inputHandoffs) {
-      yield push('progress', {
+      emit('progress', {
         step: 'input_forwarded',
         message: 'Input delivered to the selected execution',
         executionId: handoff.inputs?.selection?.executionId,
@@ -616,28 +672,22 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
     }
 
     if (!responseText && !actionOnlyTurn) {
-      if (waiting || inputHandoffs.length) return;
-      yield push('error', { message: 'Graph executed but produced no response' });
-      return;
+      if (waiting || inputHandoffs.length > 0) {
+        return { status: 200, executionId: graphState.executionId, response: '' };
+      }
+      emit('error', { message: 'Graph executed but produced no response' });
+      throw new ChatTurnError('Graph executed but produced no response', 500);
     }
 
-    if (
-      bridgeOutput
-      && !['coordinated_for_adapter', 'no_actions'].includes(bridgeOutput.status)
-    ) {
-      yield push('system_message', { content: bridgeOutput.message });
+    if (bridgeOutput && !['coordinated_for_adapter', 'no_actions'].includes(bridgeOutput.status)) {
+      emit('system_message', { content: bridgeOutput.message });
     }
 
-    if (mode === 'inner' && userContext.username && userContext.role !== 'guest') {
+    if (mode === 'inner' && !isGuest) {
       const innerSaved = await submitInnerReflectionWithResult(
-        userContext.username,
+        liveUser.username,
         responseText,
-        {
-          type: 'inner_response',
-          source: 'persona-chat',
-          dialogueSource: 'user-thought',
-          sessionId,
-        },
+        { type: 'inner_response', source: 'persona-chat', dialogueSource: 'user-thought', sessionId },
         { idempotencyKey: memoryIdempotencyKey, memoryTimestamp, sessionId },
       );
       const entry = innerSaved.entries[0];
@@ -646,386 +696,37 @@ async function* streamGraphExecution(params: GraphPipelineParams): AsyncGenerato
       }
     }
 
-    yield push('progress', {
+    emit('progress', {
       step: waiting ? 'graph_waiting' : 'graph_complete',
       message: waiting ? `Execution saved and waiting after ${duration}ms` : `Graph completed in ${duration}ms`,
     });
 
-    // Update in-memory history
-    pushMessage(mode, {
-      role: mode === 'inner' ? 'thought' : 'user',
-      content: message,
-      meta: mode === 'inner' ? { type: 'user_thought', unvoiced: true } : undefined,
-    }, sessionId, userContext.username);
-    if (responseText) {
-      pushMessage(mode, {
-        role: mode === 'inner' ? 'reflection' : 'assistant',
-        content: responseText,
-        meta: { graphPipeline: true, ...(mode === 'inner' ? { type: 'inner_response' } : {}) },
-      }, sessionId, userContext.username);
-    }
-
-    // Canonical persistence is owned by the designated buffer nodes. The
-    // in-memory session history above is only a request-runtime cache.
-
-    // Send final answer
-    const facet = getActiveFacet();
-    yield push('answer', {
+    emit('answer', {
       response: responseText || '',
       ...(responseEntry ? { responseEntry } : {}),
       executionId: graphState.executionId,
       status: graphState.status,
-      facet,
+      facet: getActiveFacet(),
       saved: null,
       executionTime: duration,
       tts: ttsOutput,
       action: actionOnlyTurn ? (bridgeOutput?.bridgeRecord ?? bridgeOutput ?? null) : null,
     });
 
-  } catch (error) {
-    if (isCancellationError(error)) {
-      yield push('cancelled', { message: '⏸️ Request cancelled' });
-    } else {
-      console.error('[persona-chat] Error:', error);
-      yield push('error', { message: safeErrorMessage(error, 'Graph execution failed') });
-    }
-  } finally {
-    if (signal) {
-      signal.removeEventListener('abort', onExternalAbort);
-    }
-    if (!graphSettled) {
-      abortGraph('Stream closed');
-    }
-  }
+    return { status: 200, executionId: graphState.executionId, response: responseText || '' };
+  });
 }
 
-// ============================================================================
-// Main Handler
-// ============================================================================
-
 /**
- * Execute one admitted persona chat request and stream its graph results.
+ * Execute one Work Coordinator chat turn (`persona-chat` or `response-pipeline`).
  */
-export async function handlePersonaChat(req: UnifiedRequest): Promise<UnifiedResponse> {
-  console.log(`[persona-chat] 🔵 REQUEST RECEIVED at ${new Date().toISOString()}`);
-
-  if (
-    !req?.user?.isAuthenticated
-    || (req.user.role as string) === 'anonymous'
-    || typeof req.user.username !== 'string'
-    || !req.user.username.trim()
-    || req.user.username.trim() === 'anonymous'
-  ) {
-    return unauthorizedResponse('Authentication required');
-  }
-
-  // Wait for executors
-  if (!executorsReady) {
-    console.log('[persona-chat] ⏳ Waiting for executors...');
-    await executorsReadyPromise;
-    console.log('[persona-chat] ✅ Executors ready');
-  }
-
-  const { user, body } = req;
-  const username = user.username.trim();
-  const isGuest = user.role === 'guest';
-
-  // Parse params from request body only
-  const params = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
-
-  // Ensure message is always a string (mobile may send different types)
-  const message = typeof params.message === 'string' ? params.message : String(params.message || '');
-  const mode: Mode = params.mode === 'conversation' ? 'conversation' : 'inner';
-  const newSession = params.newSession === 'true' || params.newSession === true;
-  const sessionId = typeof params.sessionId === 'string' && params.sessionId.trim()
-    ? params.sessionId
-    : `conv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  const yolo = params.yolo === 'true' || params.yolo === true;
-  // Reply-to context for responding to selected messages (curiosity questions, desires, etc.)
-  const replyToQuestionId = typeof params.replyToQuestionId === 'string' ? params.replyToQuestionId : undefined;
-  const replyToContent = typeof params.replyToContent === 'string' ? params.replyToContent : undefined;
-  const replyToDesireId = typeof params.replyToDesireId === 'string' && params.replyToDesireId.length > 0
-    ? params.replyToDesireId
-    : undefined;
-  const replyToDesireTitle = typeof params.replyToDesireTitle === 'string' ? params.replyToDesireTitle : undefined;
-  // stream=false returns complete JSON response instead of SSE (for mobile compatibility)
-  const useStreaming = params.stream !== 'false' && params.stream !== false;
-
-  if (isGuest && mode === 'inner') {
-    return forbiddenResponse('Guest accounts cannot access inner dialogue');
-  }
-
-  if (replyToDesireId !== undefined && !DESIRE_ID_PATTERN.test(replyToDesireId)) {
-    return badRequestResponse('Invalid replyToDesireId');
-  }
-
-  const lockReason = getProfileLockReason(username);
-  if (lockReason) {
-    return errorResponse(lockReason, 423);
-  }
-
-  try {
-    // Resolve cognitive mode and permissions (guests are strictly isolated to read-only emulation)
-    let cognitiveMode: string;
-    let allowMemoryWrites: boolean;
-    let recordPersonaMemory: boolean;
-    let useOperator: boolean;
-
-    if (isGuest) {
-      cognitiveMode = 'emulation';
-      allowMemoryWrites = false;
-      recordPersonaMemory = false;
-      useOperator = false;
-    } else {
-      const cognitiveConfig = loadCognitiveMode(username);
-      cognitiveMode = cognitiveConfig.currentMode;
-      allowMemoryWrites = modeAllowsMemoryWrites(cognitiveConfig.currentMode);
-      recordPersonaMemory = true;
-      useOperator = cognitiveMode !== 'emulation' && cognitiveMode !== 'environment' && user.role === 'owner';
-    }
-
-    console.log(`[persona-chat] mode=${mode}, cognitiveMode=${cognitiveMode}, user=${username}`);
-
-    // Record user activity for proactive-admission policies (skip for guest sessions).
-    if (!isGuest) {
-      recordSystemActivity(Date.now(), username);
-    }
-
-    // Initialize chat if needed
-    const history = getHistory(mode, sessionId, username);
-    if (newSession || history.length === 0) {
-      await initializeChat(mode, sessionId, {
-        userId: user.userId,
-        username,
-        role: user.role,
-      });
-      if (!message) {
-        return { status: 200, data: { response: 'Chat session initialized.' } };
-      }
-    }
-
-    if (!message || !message.trim()) {
-      return badRequestResponse('Message is required');
-    }
-
-    const admittedMessage = message;
-    const memoryTimestamp = new Date().toISOString();
-    const memoryIdempotencyKey = `persona-chat:${sessionId}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
-    const inheritedTTSGeneration = typeof req.metadata?.ttsGeneration === 'number'
-      ? req.metadata.ttsGeneration
-      : undefined;
-    const ttsGeneration = inheritedTTSGeneration
-      ?? beginTTSUserTurn(username, 'user-input')?.generation;
-
-    const conversationHistorySnapshot = getConversationHistorySnapshot(mode, sessionId, username);
-
-    // Load desire context if replying to a desire (skipped for guest sessions)
-    let desireContext = null;
-    if (!isGuest && replyToDesireId) {
-      try {
-        desireContext = await loadDesire(replyToDesireId, username);
-        if (desireContext) {
-          console.log(`[persona-chat] Loaded desire context: ${desireContext.title} (${desireContext.status})`);
-
-          // If desire is in questioning status with pending questions, record the user's answer
-          const clarifyingQuestions = desireContext.clarifyingQuestions;
-          if (desireContext.status === 'questioning' &&
-              clarifyingQuestions?.questions &&
-              clarifyingQuestions.questions.length > 0) {
-            const now = new Date().toISOString();
-            const pendingQuestions = clarifyingQuestions.questions;
-            const existingAnswers = clarifyingQuestions.answers || [];
-
-            // Find unanswered questions and add this message as an answer
-            const answeredQuestionIds = new Set(existingAnswers.map((a: { questionId: string }) => a.questionId));
-            const unansweredQuestions = pendingQuestions.filter((q: { id: string }) => !answeredQuestionIds.has(q.id));
-
-            if (unansweredQuestions.length > 0) {
-              // Record answer for the first unanswered question
-              const questionToAnswer = unansweredQuestions[0];
-              const newAnswer = {
-                questionId: questionToAnswer.id,
-                answer: admittedMessage,
-                answeredAt: now,
-              };
-
-              const updatedAnswers = [...existingAnswers, newAnswer];
-              const allQuestionsAnswered = updatedAnswers.length >= pendingQuestions.length;
-
-              // Update desire with the answer
-              clarifyingQuestions.answers = updatedAnswers;
-              if (allQuestionsAnswered) {
-                clarifyingQuestions.completedAt = now;
-              }
-              desireContext.clarifyingQuestions = clarifyingQuestions;
-              desireContext.updatedAt = now;
-              desireContext.metrics = desireContext.metrics || {};
-              desireContext.metrics.userInputCount = (desireContext.metrics.userInputCount || 0) + 1;
-              desireContext.metrics.lastActivityAt = now;
-
-              // Update scratchpad metadata
-              const nextEntryNumber = (desireContext.scratchpad?.lastEntryNumber || 0) + 1;
-              desireContext.scratchpad = {
-                ...desireContext.scratchpad,
-                entryCount: (desireContext.scratchpad?.entryCount || 0) + 1,
-                lastEntryNumber: nextEntryNumber,
-                lastEntryAt: now,
-                lastEntryType: 'questions_answered',
-              };
-
-              // Save the updated desire
-              await saveDesireManifest(desireContext, username);
-              console.log(`[persona-chat] ✅ Recorded answer to clarifying question: ${questionToAnswer.id}`);
-
-              // Add scratchpad entry
-              try {
-                await addScratchpadEntryToFolder(replyToDesireId, {
-                  type: 'questions_answered',
-                  timestamp: now,
-                  description: `User answered clarifying question`,
-                  actor: 'user',
-                  data: {
-                    questionId: questionToAnswer.id,
-                    question: questionToAnswer.text,
-                    answer: admittedMessage,
-                    answeredBy: username,
-                  },
-                }, username);
-                console.log(`[persona-chat] ✅ Added scratchpad entry for user answer`);
-              } catch (scratchErr) {
-                console.warn(`[persona-chat] ⚠️ Failed to add scratchpad entry:`, scratchErr);
-              }
-            }
-          }
-        }
-      } catch (e) {
-        console.warn(`[persona-chat] Failed to load desire context:`, e);
-      }
-    }
-
-    // Inner compose remains a separate private feed (already rejected for guests above).
-    if (mode === 'inner') {
-      const userMessageMeta: Record<string, unknown> = {};
-      if (replyToDesireId) userMessageMeta.replyToDesireId = replyToDesireId;
-      if (replyToDesireTitle) userMessageMeta.replyToDesireTitle = replyToDesireTitle;
-      if (replyToQuestionId) userMessageMeta.replyToQuestionId = replyToQuestionId;
-      if (replyToContent) userMessageMeta.replyToContent = replyToContent;
-
-      try {
-        const innerInputAdmitted = await submitInnerDialogue(username, {
-          role: 'thought',
-          content: admittedMessage,
-          meta: {
-            type: 'user_thought',
-            source: 'user',
-            dialogueSource: 'user-thought',
-            sessionId,
-            ...userMessageMeta,
-          },
-        }, { idempotencyKey: memoryIdempotencyKey, memoryTimestamp, sessionId });
-        if (!innerInputAdmitted) {
-          throw new Error('Inner input was not admitted by its buffer node');
-        }
-        console.log('[persona-chat] ✅ Inner input admitted through its buffer graph with metadata:', Object.keys(userMessageMeta));
-      } catch (e) {
-        if (isProfileLockedError(e)) {
-          return errorResponse((e as Error).message, 423);
-        }
-        console.warn('[persona-chat] ⚠️ Inner Buffer admission failed:', e);
-        return errorResponse('Could not persist inner input before generation', 500);
-      }
-    }
-
-    // Create streaming generator
-    const streamGen = streamGraphExecution({
-      mode,
-      message: admittedMessage,
-      sessionId,
-      cognitiveMode,
-      userContext: { userId: user.userId, username, role: user.role },
-      conversationHistory: conversationHistorySnapshot,
-      contextPackage: {},
-      contextInfo: '',
-      allowMemoryWrites,
-      recordPersonaMemory,
-      useOperator,
-      yoloMode: yolo,
-      replyToQuestionId,
-      replyToContent,
-      replyToDesireId: isGuest ? undefined : replyToDesireId,
-      replyToDesireTitle: isGuest ? undefined : replyToDesireTitle,
-      desireContext,
-      memoryIdempotencyKey,
-      memoryTimestamp,
-      ttsGeneration,
-      signal: req.signal,
-    });
-
-    // Non-streaming mode: collect all events and return as JSON
-    // This is used by mobile where CapacitorHttp doesn't support streaming
-    if (!useStreaming) {
-      const events: Array<{ type: string; data: any }> = [];
-      let finalResponse = '';
-      let finalFacet = null;
-      let executionTime = 0;
-      let finalTTS = null;
-      let errorMessage = null;
-
-      for await (const chunk of streamGen) {
-        // Parse SSE format: "data: {...}\n\n"
-        const match = chunk.match(/^data: (.+)\n\n$/);
-        if (match) {
-          try {
-            const parsed = JSON.parse(match[1]);
-            events.push(parsed);
-
-            // Extract final answer
-            if (parsed.type === 'answer' && parsed.data) {
-              finalResponse = parsed.data.response || '';
-              finalFacet = parsed.data.facet || null;
-              executionTime = parsed.data.executionTime || 0;
-              finalTTS = parsed.data.tts || null;
-            }
-            if (parsed.type === 'error' && parsed.data) {
-              errorMessage = parsed.data.message || 'Graph execution failed';
-            }
-          } catch {
-            // Ignore parse errors
-          }
-        }
-      }
-
-      if (errorMessage) {
-        return { status: 500, error: errorMessage };
-      }
-
-      return {
-        status: 200,
-        data: {
-          response: finalResponse,
-          facet: finalFacet,
-          executionTime,
-          tts: finalTTS,
-          events, // Include all events for debugging/progress if needed
-        },
-      };
-    }
-
-    // Streaming mode: return SSE stream
-    const response = streamResponse(streamGen);
-    return {
-      ...response,
-      headers: {
-        ...response.headers,
-        'Cache-Control': 'no-store',
-        'X-Accel-Buffering': 'no',
-      },
-    };
-  } catch (error) {
-    if (isProfileLockedError(error)) {
-      return errorResponse((error as Error).message, 423);
-    }
-    console.error('[persona-chat] Handler error:', error);
-    return errorResponse('Chat request failed', 500);
-  }
+export async function executeChatTurn(
+  kind: ChatTurnKind,
+  task: QueuedTask,
+  context: WorkExecutionContext,
+): Promise<Record<string, any>> {
+  const liveUser = resolveLiveChatUser(task);
+  return kind === 'response-pipeline'
+    ? runCardReplyTurn(liveUser, task, context)
+    : runStandardChatTurn(liveUser, task, context);
 }
