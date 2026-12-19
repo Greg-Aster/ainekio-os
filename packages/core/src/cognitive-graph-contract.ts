@@ -28,6 +28,20 @@ export interface GraphNodeActivation {
   when?: Array<GraphOutputCondition & { nodeId: string }>;
 }
 
+export type GraphExecutionMode = 'superstep-graph' | 'capability-loop';
+
+/** Canonical Zone-0 tool ordering shared by Core capability resolution and the browser inspector. */
+export const CANONICAL_EMBODIED_TOOL_NAMES = [
+  'sense_environment',
+  'move_body',
+  'control_posture_or_expression',
+  'speak_aloud',
+  'delegate_operator',
+  'complete_or_park_objective',
+] as const;
+
+export type CanonicalEmbodiedToolName = (typeof CANONICAL_EMBODIED_TOOL_NAMES)[number];
+
 export interface GraphSchedulerContract {
   version: 1;
   activation: 'demand';
@@ -37,6 +51,14 @@ export interface GraphSchedulerContract {
   maxLoopIterations: number;
   /** Explicit input tail to resume when new input arrives as this invocation finishes. */
   eventInputNodeId?: string;
+  /** Execution runtime mode; defaults to 'superstep-graph' when omitted. */
+  executionMode?: GraphExecutionMode;
+}
+
+export function resolveGraphExecutionMode(
+  scheduler?: Pick<GraphSchedulerContract, 'executionMode'> | null,
+): GraphExecutionMode {
+  return scheduler?.executionMode === 'capability-loop' ? 'capability-loop' : 'superstep-graph';
 }
 
 export const DEFAULT_GRAPH_SCHEDULER: GraphSchedulerContract = {

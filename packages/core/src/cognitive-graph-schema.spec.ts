@@ -250,3 +250,38 @@ test('M1: edge.data.perIteration is validated as boolean and included in executi
       && error.errors.some(message => message.includes('perIteration')),
   );
 });
+
+test('Scope 4: scheduler.executionMode and Orange tool_capability fan-in validate cleanly', async () => {
+  const toolDef = nodeRegistry.get('tool_capability');
+  assert.ok(toolDef, 'tool_capability must be registered in nodeRegistry');
+  assert.equal(toolDef.category, 'skill');
+  assert.equal(toolDef.color, '#fb923c');
+
+  const execResult = await toolDef.execute({}, {}, { toolName: 'sense_environment' });
+  assert.deepEqual(execResult, { tool: { toolName: 'sense_environment' } });
+
+  const scope4Graph = {
+    ...graph([
+      { id: 'hist', type: 'contextNode', position: { x: 0, y: 0 }, data: { label: 'History', nodeType: 'conversation_history', properties: {} } },
+      { id: 't1', type: 'skillNode', position: { x: 0, y: 120 }, data: { label: 'Sense', nodeType: 'tool_capability', properties: { toolName: 'sense_environment' } } },
+      { id: 't2', type: 'skillNode', position: { x: 0, y: 240 }, data: { label: 'Speak', nodeType: 'tool_capability', properties: { toolName: 'speak_aloud' } } },
+      { id: 'llm', type: 'llmNode', position: { x: 300, y: 120 }, data: { label: 'Model', nodeType: 'model_router', properties: { role: 'persona' } } },
+    ], [
+      { id: 'e-h', source: 'hist', sourceHandle: 'history', target: 'llm', targetHandle: 'messages' },
+      { id: 'e-t1', source: 't1', sourceHandle: 'tool', target: 'llm', targetHandle: 'tools' },
+      { id: 'e-t2', source: 't2', sourceHandle: 'tool', target: 'llm', targetHandle: 'tools' },
+    ]),
+    scheduler: { ...DEFAULT_GRAPH_SCHEDULER, executionMode: 'capability-loop' as const },
+  };
+  const validated = validateSvelteFlowGraph(scope4Graph);
+  assert.equal(validated.scheduler.executionMode, 'capability-loop');
+
+  assert.throws(
+    () => validateSvelteFlowGraph({
+      ...scope4Graph,
+      scheduler: { ...DEFAULT_GRAPH_SCHEDULER, executionMode: 'invalid-mode' as any },
+    }),
+    (error: unknown) => error instanceof GraphValidationError
+      && error.errors.some(message => message.includes('executionMode')),
+  );
+});

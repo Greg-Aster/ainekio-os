@@ -15,12 +15,18 @@ import type {
 import { DEFAULT_GRAPH_SCHEDULER } from './cognitive-graph-contract.js';
 
 export type {
+  CanonicalEmbodiedToolName,
   GraphConditionValue,
+  GraphExecutionMode,
   GraphNodeActivation,
   GraphOutputCondition,
   GraphSchedulerContract,
 } from './cognitive-graph-contract.js';
-export { DEFAULT_GRAPH_SCHEDULER } from './cognitive-graph-contract.js';
+export {
+  CANONICAL_EMBODIED_TOOL_NAMES,
+  DEFAULT_GRAPH_SCHEDULER,
+  resolveGraphExecutionMode,
+} from './cognitive-graph-contract.js';
 
 const LOG_PREFIX = '[cognitive-graph-schema]';
 
@@ -294,6 +300,13 @@ export function validateSvelteFlowGraph(graph: any): SvelteFlowGraph {
     }
     if (!Number.isInteger(scheduler.maxLoopIterations) || scheduler.maxLoopIterations < 0 || scheduler.maxLoopIterations > 100) {
       errors.push('Scheduler maxLoopIterations must be an integer from 0 to 100 (0 continues until the loop exits)');
+    }
+    if (
+      scheduler.executionMode !== undefined
+      && scheduler.executionMode !== 'superstep-graph'
+      && scheduler.executionMode !== 'capability-loop'
+    ) {
+      errors.push('Scheduler executionMode must be "superstep-graph" or "capability-loop"');
     }
   }
 

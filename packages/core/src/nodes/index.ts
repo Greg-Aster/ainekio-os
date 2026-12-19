@@ -107,6 +107,9 @@ import * as robotStatusNodes from './robot-status/index.js';
 // Response Pipeline nodes
 import * as responseNodes from './response/index.js';
 
+// Tool Capability nodes (Scope 4)
+import * as toolNodes from './tools/index.js';
+
 // ============================================================================
 // COLLECT ALL NODES
 // ============================================================================
@@ -147,6 +150,7 @@ export const allNodes: NodeDefinition[] = collectNodes(
   robotOperatorNodes,
   robotStatusNodes,
   responseNodes,
+  toolNodes,
 );
 
 // ============================================================================

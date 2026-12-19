@@ -18,7 +18,7 @@ export const modelRouterDefinition: Omit<NodeDefinition, 'execute' | 'color' | '
     { name: 'jsonSchema', type: 'object', optional: true, description: 'Upstream structured-output contract applied only in JSON mode' },
     { name: 'precomputedResponse', type: 'string', optional: true, description: 'Exact deterministic output that bypasses model inference when connected' },
     { name: 'enableThinking', type: 'boolean', optional: true, description: 'Optional reasoning override; a connection takes precedence over Reasoning.' },
-    { name: 'tools', type: 'array', optional: true, description: 'Optional OpenAI-compatible tool definitions exposed to the model.' },
+    { name: 'tools', type: 'any', optional: true, description: 'Attached native tool capabilities (Scope 4) or OpenAI-compatible tool definition array.' },
     { name: 'toolChoice', type: 'any', optional: true, description: 'Optional tool selection directive (auto, required, none, or explicit function).' },
     { name: 'parallelToolCalls', type: 'boolean', optional: true, description: 'Optional override controlling whether the model may emit multiple tool calls in one turn.' },
     { name: 'cachePrompt', type: 'boolean', optional: true, description: 'Optional KV prefix-cache override forwarded to llama.cpp.' },
