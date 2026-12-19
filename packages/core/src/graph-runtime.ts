@@ -8,7 +8,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import type { ResponseEntryReference } from './cognitive-graph-contract.js'
+import { resolveGraphExecutionMode, type ResponseEntryReference } from './cognitive-graph-contract.js'
 import type { SvelteFlowGraph, SvelteFlowNode } from './cognitive-graph-schema.js'
 import {
   executeGraph,
@@ -22,6 +22,7 @@ import { ROOT } from './path-builder.js'
 import type { DurableGraphOptions } from './durable-execution/graph-contract.js'
 import { runDurableGraph } from './durable-execution/runtime.js'
 import { openExecutionStore } from './durable-execution/storage.js'
+import { runReasoningTurn } from './reasoning-loop/run-reasoning-turn.js'
 
 export interface GraphRunParams {
   graph: SvelteFlowGraph;
@@ -103,6 +104,9 @@ export function namedSse(event: string, data: any): string {
 }
 
 export async function runGraph(params: GraphRunParams): Promise<GraphExecutionState> {
+  if (resolveGraphExecutionMode(params.graph.scheduler) === 'capability-loop') {
+    return runReasoningTurn(params)
+  }
   if (params.execution) {
     return executeGraph(params.graph, params.context, params.eventHandler, params.signal, params.execution)
   }
@@ -155,6 +159,18 @@ export function findResponseEntryReference(
   output: Record<string, any> | null,
   outputPort: 'output' | 'response',
 ): ResponseEntryReference | undefined {
+  if (resolveGraphExecutionMode(graph.scheduler) === 'capability-loop') {
+    const directEntry = output?.responseEntry
+    if (
+      directEntry
+      && typeof directEntry === 'object'
+      && (directEntry.mode === 'conversation' || directEntry.mode === 'inner')
+      && typeof directEntry.id === 'string'
+      && directEntry.id
+    ) {
+      return { mode: directEntry.mode, id: directEntry.id }
+    }
+  }
   const selected = [...state.nodes].filter(([, node]) => node.status === 'completed' && node.outputs === output)
   if (selected.length !== 1) return undefined
   const passthrough: Record<string, { outputs: readonly string[]; input: string }> = {

@@ -79,6 +79,10 @@ function isNodeMuted(node: SvelteFlowNode): boolean {
   return node.data.muted === true || node.data.properties?.muted === true;
 }
 
+function normalizeNodeType(nodeType: string | undefined): string {
+  return typeof nodeType === 'string' ? nodeType.replace(/^[a-z_]+\//, '') : '';
+}
+
 function getToolCapabilityName(node: SvelteFlowNode): string | undefined {
   const raw = (node.data as Record<string, unknown>).toolName ?? node.data.properties?.toolName
     ?? (node.data.properties?.toolDefinition as ToolDefinition | undefined)?.function?.name;
@@ -86,7 +90,7 @@ function getToolCapabilityName(node: SvelteFlowNode): string | undefined {
 }
 
 function isToolCapabilityNode(node: SvelteFlowNode): boolean {
-  return Boolean(getToolCapabilityName(node) || node.data.nodeType === 'tool_capability' || node.type === 'toolNode');
+  return Boolean(getToolCapabilityName(node) || normalizeNodeType(node.data.nodeType) === 'tool_capability' || node.type === 'toolNode');
 }
 
 function selectModelNode(graph: SvelteFlowGraph): SvelteFlowNode {
@@ -142,6 +146,15 @@ function traverseGraph(
 function resolveToolDef(name: string, node?: SvelteFlowNode): ToolDefinition | null {
   const custom = node?.data.properties?.toolDefinition as ToolDefinition | undefined;
   if (custom?.type === 'function' && typeof custom.function?.name === 'string') return structuredClone(custom);
+  const customJson = node?.data.properties?.customSchemaJson;
+  if (typeof customJson === 'string' && customJson.trim()) {
+    try {
+      const parsed = JSON.parse(customJson) as ToolDefinition;
+      if (parsed?.type === 'function' && typeof parsed.function?.name === 'string') return parsed;
+    } catch {
+      // Fall through to canonical registry lookup if customSchemaJson is invalid.
+    }
+  }
   const canonical = CANONICAL_TOOL_REGISTRY.get(name);
   return canonical ? structuredClone(canonical) : null;
 }
