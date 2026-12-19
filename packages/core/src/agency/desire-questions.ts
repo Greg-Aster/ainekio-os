@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
 
+import { addScratchpadEntryToFolder, loadDesire, saveDesireManifest } from './storage.js';
 import type { ClarifyingQuestion, Desire } from './types.js';
+
+export interface RecordDesireClarifyingReplyResult {
+  recorded: boolean;
+  desireId: string;
+  questionId?: string;
+  completed?: boolean;
+}
 
 export const DEFAULT_QUESTION_PROMPT_TEMPLATE = `You are helping gather context before creating an execution plan for a goal/desire.
 
@@ -138,4 +146,89 @@ export function parseDesireQuestionsResponse(response: string): ClarifyingQuesti
       required: candidate.required,
     };
   });
+}
+
+/**
+ * Record a human chat reply as the answer to the next unanswered clarifying
+ * question when the target desire is currently in `questioning` status.
+ */
+export async function recordDesireClarifyingReplyIfQuestioning(
+  desireId: string,
+  answer: string,
+  username: string,
+): Promise<RecordDesireClarifyingReplyResult> {
+  try {
+    const desire = await loadDesire(desireId, username);
+    if (!desire) {
+      return { recorded: false, desireId };
+    }
+
+    const clarifyingQuestions = desire.clarifyingQuestions;
+    if (
+      desire.status !== 'questioning'
+      || !clarifyingQuestions?.questions
+      || clarifyingQuestions.questions.length === 0
+    ) {
+      return { recorded: false, desireId };
+    }
+
+    const pendingQuestions = clarifyingQuestions.questions;
+    const existingAnswers = clarifyingQuestions.answers || [];
+    const answeredQuestionIds = new Set(existingAnswers.map(entry => entry.questionId));
+    const unansweredQuestions = pendingQuestions.filter(question => !answeredQuestionIds.has(question.id));
+    if (unansweredQuestions.length === 0) {
+      return { recorded: false, desireId };
+    }
+
+    const now = new Date().toISOString();
+    const questionToAnswer = unansweredQuestions[0];
+    const updatedAnswers = [
+      ...existingAnswers,
+      {
+        questionId: questionToAnswer.id,
+        answer,
+        answeredAt: now,
+      },
+    ];
+    const allQuestionsAnswered = updatedAnswers.length >= pendingQuestions.length;
+
+    clarifyingQuestions.answers = updatedAnswers;
+    if (allQuestionsAnswered) {
+      clarifyingQuestions.completedAt = now;
+    }
+    desire.clarifyingQuestions = clarifyingQuestions;
+    desire.updatedAt = now;
+    desire.metrics = desire.metrics || {};
+    desire.metrics.userInputCount = (desire.metrics.userInputCount || 0) + 1;
+    desire.metrics.lastActivityAt = now;
+
+    await saveDesireManifest(desire, username);
+
+    try {
+      await addScratchpadEntryToFolder(desireId, {
+        type: 'questions_answered',
+        timestamp: now,
+        description: 'User answered clarifying question',
+        actor: 'user',
+        data: {
+          questionId: questionToAnswer.id,
+          question: questionToAnswer.text,
+          answer,
+          answeredBy: username,
+        },
+      }, username);
+    } catch (scratchErr) {
+      console.warn('[agency] Failed to add clarifying-question scratchpad entry:', scratchErr);
+    }
+
+    return {
+      recorded: true,
+      desireId,
+      questionId: questionToAnswer.id,
+      completed: allQuestionsAnswered,
+    };
+  } catch (error) {
+    console.warn('[agency] Failed to record clarifying reply for desire:', error);
+    return { recorded: false, desireId };
+  }
 }

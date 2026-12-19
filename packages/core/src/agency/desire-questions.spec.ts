@@ -1,11 +1,43 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+
+const previousRoot = process.env.METAHUMAN_ROOT;
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-desire-questions-'));
+process.env.METAHUMAN_ROOT = tempRoot;
+
+const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+const { eventBus } = await import('../infrastructure/event-bus/client.js');
+eventBus.disconnect();
+const { setAuditEnabled } = await import('../audit.js');
+setAuditEnabled(false);
+
+const username = 'question-fixture';
+fs.mkdirSync(path.join(tempRoot, 'profiles', username), { recursive: true });
+registerProfileStorageConfigGetter(candidate => (
+  candidate === username ? { path: path.join(tempRoot, 'profiles', username), type: 'internal' } : undefined
+));
 
 import type { Desire } from './types.js';
-import {
+const {
   needsClarifyingQuestions,
   parseDesireQuestionsResponse,
-} from './desire-questions.js';
+  recordDesireClarifyingReplyIfQuestioning,
+} = await import('./desire-questions.js');
+const {
+  listScratchpadEntries,
+  loadDesire,
+  saveDesire,
+} = await import('./storage.js');
+
+after(() => {
+  eventBus.disconnect();
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+  if (previousRoot === undefined) delete process.env.METAHUMAN_ROOT;
+  else process.env.METAHUMAN_ROOT = previousRoot;
+});
 
 function desire(overrides: Partial<Desire> = {}): Desire {
   return {
@@ -89,4 +121,63 @@ test('question response parser accepts only the explicit model contract', () => 
     () => parseDesireQuestionsResponse('[{"text":"When?","type":"unsupported","required":true}]'),
     /unsupported type/,
   );
+});
+
+test('recordDesireClarifyingReplyIfQuestioning updates manifest, metrics, and scratchpad in order and stops when completed', async () => {
+  const missing = await recordDesireClarifyingReplyIfQuestioning('desire-does-not-exist', 'Hello', username);
+  assert.deepEqual(missing, { recorded: false, desireId: 'desire-does-not-exist' });
+
+  const nonQuestioning = desire({ id: 'desire-planning', status: 'planning' });
+  await saveDesire(nonQuestioning, username);
+  assert.deepEqual(
+    await recordDesireClarifyingReplyIfQuestioning(nonQuestioning.id, 'Not questioning', username),
+    { recorded: false, desireId: nonQuestioning.id },
+  );
+
+  const target = desire({
+    id: 'desire-clarify-two',
+    status: 'questioning',
+    metrics: {
+      userInputCount: 0,
+      lastActivityAt: '2026-08-25T00:00:00.000Z',
+    } as Desire['metrics'],
+    clarifyingQuestions: {
+      phase: 'before_planning',
+      questions: [
+        { id: 'q-1', text: 'When should we start?', type: 'free_text', required: true },
+        { id: 'q-2', text: 'Any constraints?', type: 'free_text', required: false },
+      ],
+      answers: [],
+    },
+  });
+  await saveDesire(target, username);
+
+  const first = await recordDesireClarifyingReplyIfQuestioning(target.id, 'Tomorrow morning', username);
+  assert.deepEqual(first, { recorded: true, desireId: target.id, questionId: 'q-1', completed: false });
+  const afterFirst = await loadDesire(target.id, username);
+  assert.equal(afterFirst?.clarifyingQuestions?.answers.length, 1);
+  assert.equal(afterFirst?.clarifyingQuestions?.answers[0].answer, 'Tomorrow morning');
+  assert.equal(afterFirst?.clarifyingQuestions?.completedAt, undefined);
+  assert.equal(afterFirst?.metrics.userInputCount, 1);
+  assert.equal(afterFirst?.scratchpad?.entryCount, 1);
+  assert.equal(afterFirst?.scratchpad?.lastEntryType, 'questions_answered');
+
+  const second = await recordDesireClarifyingReplyIfQuestioning(target.id, 'Keep it offline', username);
+  assert.deepEqual(second, { recorded: true, desireId: target.id, questionId: 'q-2', completed: true });
+  const afterSecond = await loadDesire(target.id, username);
+  assert.equal(afterSecond?.clarifyingQuestions?.answers.length, 2);
+  assert.equal(afterSecond?.clarifyingQuestions?.answers[1].answer, 'Keep it offline');
+  assert.ok(afterSecond?.clarifyingQuestions?.completedAt);
+  assert.equal(afterSecond?.metrics.userInputCount, 2);
+  assert.equal(afterSecond?.scratchpad?.entryCount, 2);
+
+  // Repeated reply after all questions are answered is a no-op
+  const third = await recordDesireClarifyingReplyIfQuestioning(target.id, 'Extra reply', username);
+  assert.deepEqual(third, { recorded: false, desireId: target.id });
+  const afterThird = await loadDesire(target.id, username);
+  assert.equal(afterThird?.clarifyingQuestions?.answers.length, 2);
+  assert.equal(afterThird?.metrics.userInputCount, 2);
+
+  const scratchpadEntries = await listScratchpadEntries(target.id, username);
+  assert.equal(scratchpadEntries.length, 2);
 });
