@@ -9,6 +9,8 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { UnifiedQueueManager, getQueueManager } from './unified-queue-manager.js';
 import { ExecutionEngine } from './execution-engine.js';
+import { isHumanVoiceObservationTask } from './execution-engine-lifecycle.js';
+export { isHumanVoiceObservationTask } from './execution-engine-lifecycle.js';
 import { TriggerManager } from './trigger-manager.js';
 import { getTriggerConfigService, type TriggerConfigRead } from './trigger-config-service.js';
 import type {
@@ -119,54 +121,6 @@ export function buildRobotOperatorManualTaskInput(
   };
 }
 
-export function isHumanVoiceObservationTask(
-  input: Pick<TaskInput, 'type' | 'handler' | 'source' | 'input' | 'metadata'>,
-): { isHumanVoice: boolean; sessionId?: string } {
-  const resolvedHandler = input.handler ?? (input.type === 'environment_observation' ? 'environment.observation' : undefined);
-  if (input.type !== 'environment_observation' || resolvedHandler !== 'environment.observation') {
-    return { isHumanVoice: false };
-  }
-  if (input.source === 'autonomy') {
-    return { isHumanVoice: false };
-  }
-  const rawInput = input.input && typeof input.input === 'object'
-    ? input.input as Record<string, any>
-    : undefined;
-  if (!rawInput) {
-    return { isHumanVoice: false };
-  }
-  const producer = input.metadata && typeof input.metadata === 'object'
-    ? (input.metadata as Record<string, unknown>).producer
-    : undefined;
-  if (
-    rawInput.triggeredBy === 'robot-autonomy-controller'
-    || rawInput.robotOperatorContext?.stimulusAgent === 'robot-autonomy-controller'
-    || rawInput.robotOperatorContext?.robotObserver?.triggerSource === 'autonomy'
-    || producer === 'robot-autonomy-controller'
-  ) {
-    return { isHumanVoice: false };
-  }
-  const observation = rawInput.observation && typeof rawInput.observation === 'object'
-    ? rawInput.observation as Record<string, any>
-    : rawInput;
-  const hasPlayerSpeechText = Array.isArray(observation.text)
-    && observation.text.some(
-      (event: unknown) =>
-        Boolean(event)
-        && typeof event === 'object'
-        && (event as { source?: unknown }).source === 'player'
-        && typeof (event as { text?: unknown }).text === 'string'
-        && (event as { text: string }).text.trim().length > 0,
-    );
-  if (!hasPlayerSpeechText) {
-    return { isHumanVoice: false };
-  }
-  const sessionId = typeof observation.sessionId === 'string' && observation.sessionId.trim()
-    ? observation.sessionId.trim()
-    : undefined;
-  return { isHumanVoice: true, sessionId };
-}
-
 const PHYSICAL_DISRUPTION_BODY_EVENT_KINDS = new Set(['tipped', 'rapid_movement', 'servo_stall']);
 
 export function isPhysicalDisruptionBodyEventTask(
@@ -251,14 +205,27 @@ function cancelExecutionInQueue(
   onCancelled?.(executionId);
 }
 
+function resolveEnvironmentObservationTaskSessionId(task: QueuedTask): string {
+  const metaSession = typeof task.metadata?.sessionId === 'string' ? task.metadata.sessionId.trim() : '';
+  if (metaSession) return metaSession;
+  const obsSession = typeof task.input?.observation?.sessionId === 'string' ? task.input.observation.sessionId.trim() : '';
+  if (obsSession) return obsSession;
+  return typeof task.input?.sessionId === 'string' ? task.input.sessionId.trim() : '';
+}
+
+export interface SupersedeEnvironmentExecutionOptions {
+  sessionId?: string;
+  reason?: string;
+  excludeExecutionIds?: readonly string[];
+  excludeTaskIds?: readonly string[];
+  isBridgeSession?: boolean;
+  preserveQueuedHumanVoice?: boolean;
+}
+
 export function supersedeActiveEnvironmentExecutionsInQueue(
   queueManager: UnifiedQueueManager,
   username: string,
-  options?: {
-    sessionId?: string;
-    reason?: string;
-    excludeExecutionIds?: readonly string[];
-  },
+  options?: SupersedeEnvironmentExecutionOptions,
   onCancelled?: (executionId: string) => void,
 ): string[] {
   const trimmedUser = typeof username === 'string' ? username.trim() : '';
@@ -269,13 +236,17 @@ export function supersedeActiveEnvironmentExecutionsInQueue(
     subcategory: 'sessions',
     relativePath: 'executions.sqlite',
   });
-  if (!resolved.success || !resolved.path || resolved.usingFallback || !fs.existsSync(resolved.path)) {
-    return [];
-  }
+  const hasExecutionsDb = Boolean(
+    resolved.success && resolved.path && !resolved.usingFallback && fs.existsSync(resolved.path),
+  );
 
   const effectiveReason = options?.reason?.trim() || 'Superseded by new human turn';
   const excludeSet = new Set(
     (options?.excludeExecutionIds ?? [])
+      .filter((id): id is string => typeof id === 'string' && Boolean(id.trim())),
+  );
+  const excludeTaskSet = new Set(
+    (options?.excludeTaskIds ?? [])
       .filter((id): id is string => typeof id === 'string' && Boolean(id.trim())),
   );
   const knownBridgeSessions = new Set(
@@ -297,126 +268,128 @@ export function supersedeActiveEnvironmentExecutionsInQueue(
     robotId?: string;
   }> = [];
 
-  const store = openExecutionStore(trimmedUser);
-  try {
-    const activeRecords = store.active(trimmedUser).filter(record =>
-      ['running', 'waiting'].includes(record.status) && !excludeSet.has(record.executionId),
-    );
-    const activeIdSet = new Set(activeRecords.map(record => record.executionId));
-
-    for (const record of activeRecords) {
-      const entry = store.entryOrNull(record.executionId) as Record<string, any> | null;
-      const entryGraph = entry?.graph && typeof entry.graph === 'object'
-        ? entry.graph as Record<string, any>
-        : null;
-      const entryContext = entry?.context && typeof entry.context === 'object'
-        ? entry.context as Record<string, any>
-        : null;
-      const graphNodeVersions = entryGraph?.nodeVersions && typeof entryGraph.nodeVersions === 'object'
-        ? entryGraph.nodeVersions as Record<string, unknown>
-        : null;
-      const defNodeVersions = record.definition?.nodeVersions && typeof record.definition.nodeVersions === 'object'
-        ? record.definition.nodeVersions as Record<string, unknown>
-        : null;
-
-      const isDirectReasoningLoop = record.executionKind === 'reasoning_turn' || record.executionKind === 'embodied_loop';
-      const hasEnvironmentLoopNodes = Boolean(
-        isDirectReasoningLoop
-        || (graphNodeVersions && ('environment_event_request' in graphNodeVersions || 'embodied_tool_wait' in graphNodeVersions))
-        || (defNodeVersions && ('environment_event_request' in defNodeVersions || 'embodied_tool_wait' in defNodeVersions)),
+  if (hasExecutionsDb) {
+    const store = openExecutionStore(trimmedUser);
+    try {
+      const activeRecords = store.active(trimmedUser).filter(record =>
+        ['running', 'waiting'].includes(record.status) && !excludeSet.has(record.executionId),
       );
+      const activeIdSet = new Set(activeRecords.map(record => record.executionId));
 
-      const isChildActiveTask = (
-        record.executionKind === 'active_task'
-        || entryGraph?.cognitiveMode === 'robot-active-task'
-        || entryContext?.cognitiveMode === 'robot-active-task'
-        || record.definition?.graphId === 'Robot Active Task Mode'
-        || (
-          Boolean(defNodeVersions && ('environment_active_task_step' in defNodeVersions || 'environment_active_task_wait' in defNodeVersions))
-          && !hasEnvironmentLoopNodes
-        )
-      );
+      for (const record of activeRecords) {
+        const entry = store.entryOrNull(record.executionId) as Record<string, any> | null;
+        const entryGraph = entry?.graph && typeof entry.graph === 'object'
+          ? entry.graph as Record<string, any>
+          : null;
+        const entryContext = entry?.context && typeof entry.context === 'object'
+          ? entry.context as Record<string, any>
+          : null;
+        const graphNodeVersions = entryGraph?.nodeVersions && typeof entryGraph.nodeVersions === 'object'
+          ? entryGraph.nodeVersions as Record<string, unknown>
+          : null;
+        const defNodeVersions = record.definition?.nodeVersions && typeof record.definition.nodeVersions === 'object'
+          ? record.definition.nodeVersions as Record<string, unknown>
+          : null;
 
-      if (isChildActiveTask) {
-        const parentDispatch = store.executionWork(record.executionId);
-        const parentId = parentDispatch?.executionId
-          || (typeof entryContext?.parentExecutionId === 'string' ? entryContext.parentExecutionId.trim() : '');
-        if (parentId) {
-          const parentRecord = activeIdSet.has(parentId) ? { status: 'running' as const } : store.find(parentId);
-          if (parentRecord && ['running', 'waiting'].includes(parentRecord.status)) {
-            continue;
-          }
-        }
-      } else {
-        const isControllerOrCuratorGraph = !hasEnvironmentLoopNodes && [
-          'Active Operator',
-          'robot-autonomy-controller',
-          'Environment Training Curator',
-          'Big Brother Tool Workflow',
-        ].includes(record.definition?.graphId ?? '');
-        if (isControllerOrCuratorGraph) continue;
-
-        const isEnvironmentMode = (
-          entryGraph?.cognitiveMode === 'environment'
-          || entryContext?.cognitiveMode === 'environment'
-          || hasEnvironmentLoopNodes
+        const isDirectReasoningLoop = record.executionKind === 'reasoning_turn' || record.executionKind === 'embodied_loop';
+        const hasEnvironmentLoopNodes = Boolean(
+          isDirectReasoningLoop
+          || (graphNodeVersions && ('environment_event_request' in graphNodeVersions || 'embodied_tool_wait' in graphNodeVersions))
+          || (defNodeVersions && ('environment_event_request' in defNodeVersions || 'embodied_tool_wait' in defNodeVersions)),
         );
-        const isAutonomyContemplation = !isEnvironmentMode && isAutonomousExecution(store, record.executionId);
-        if (!isEnvironmentMode && !isAutonomyContemplation) continue;
+
+        const isChildActiveTask = (
+          record.executionKind === 'active_task'
+          || entryGraph?.cognitiveMode === 'robot-active-task'
+          || entryContext?.cognitiveMode === 'robot-active-task'
+          || record.definition?.graphId === 'Robot Active Task Mode'
+          || (
+            Boolean(defNodeVersions && ('environment_active_task_step' in defNodeVersions || 'environment_active_task_wait' in defNodeVersions))
+            && !hasEnvironmentLoopNodes
+          )
+        );
+
+        if (isChildActiveTask) {
+          const parentDispatch = store.executionWork(record.executionId);
+          const parentId = parentDispatch?.executionId
+            || (typeof entryContext?.parentExecutionId === 'string' ? entryContext.parentExecutionId.trim() : '');
+          if (parentId) {
+            const parentRecord = activeIdSet.has(parentId) ? { status: 'running' as const } : store.find(parentId);
+            if (parentRecord && ['running', 'waiting'].includes(parentRecord.status)) {
+              continue;
+            }
+          }
+        } else {
+          const isControllerOrCuratorGraph = !hasEnvironmentLoopNodes && [
+            'Active Operator',
+            'robot-autonomy-controller',
+            'Environment Training Curator',
+            'Big Brother Tool Workflow',
+          ].includes(record.definition?.graphId ?? '');
+          if (isControllerOrCuratorGraph) continue;
+
+          const isEnvironmentMode = (
+            entryGraph?.cognitiveMode === 'environment'
+            || entryContext?.cognitiveMode === 'environment'
+            || hasEnvironmentLoopNodes
+          );
+          const isAutonomyContemplation = !isEnvironmentMode && isAutonomousExecution(store, record.executionId);
+          if (!isEnvironmentMode && !isAutonomyContemplation) continue;
+        }
+
+        const existingTask = store.task(record.executionId);
+        const robotCtx = entryContext?.robotOperatorContext && typeof entryContext.robotOperatorContext === 'object'
+          ? entryContext.robotOperatorContext as Record<string, any>
+          : null;
+        const envObs = entryContext?.environmentObservation && typeof entryContext.environmentObservation === 'object'
+          ? entryContext.environmentObservation as Record<string, any>
+          : null;
+
+        const resolvedExecSessionId = (typeof robotCtx?.sessionId === 'string' && robotCtx.sessionId.trim() ? robotCtx.sessionId.trim() : '')
+          || (typeof envObs?.sessionId === 'string' && envObs.sessionId.trim() ? envObs.sessionId.trim() : '')
+          || (typeof existingTask?.personResume?.sessionId === 'string' && existingTask.personResume.sessionId.trim()
+            ? existingTask.personResume.sessionId.trim()
+            : '')
+          || (typeof entryContext?.sessionId === 'string' && knownBridgeSessions.has(entryContext.sessionId.trim())
+            ? entryContext.sessionId.trim()
+            : '');
+
+        if (
+          requestedIsKnownBridgeSession
+          && resolvedExecSessionId
+          && knownBridgeSessions.has(resolvedExecSessionId)
+          && resolvedExecSessionId !== requestedSessionId
+        ) {
+          continue;
+        }
+
+        const isAutonomous = Boolean(
+          isAutonomousExecution(store, record.executionId)
+          || entryContext?.autonomy === true,
+        );
+
+        if (isAutonomous && existingTask && typeof existingTask.objective === 'string' && existingTask.objective.trim()) {
+          const rawRobotId = typeof envObs?.state?.body?.robotId === 'string' && envObs.state.body.robotId.trim()
+            ? envObs.state.body.robotId.trim()
+            : undefined;
+          parkedObjectivesToRecord.push({
+            objectiveId: (typeof existingTask.objectiveId === 'string' && existingTask.objectiveId.trim())
+              ? existingTask.objectiveId.trim()
+              : record.executionId,
+            executionId: record.executionId,
+            objective: existingTask.objective.trim(),
+            parkedAt: new Date().toISOString(),
+            reason: effectiveReason,
+            ...(resolvedExecSessionId ? { sessionId: resolvedExecSessionId } : {}),
+            ...(rawRobotId ? { robotId: rawRobotId } : {}),
+          });
+        }
+
+        targetExecutionIds.push(record.executionId);
       }
-
-      const existingTask = store.task(record.executionId);
-      const robotCtx = entryContext?.robotOperatorContext && typeof entryContext.robotOperatorContext === 'object'
-        ? entryContext.robotOperatorContext as Record<string, any>
-        : null;
-      const envObs = entryContext?.environmentObservation && typeof entryContext.environmentObservation === 'object'
-        ? entryContext.environmentObservation as Record<string, any>
-        : null;
-
-      const resolvedExecSessionId = (typeof robotCtx?.sessionId === 'string' && robotCtx.sessionId.trim() ? robotCtx.sessionId.trim() : '')
-        || (typeof envObs?.sessionId === 'string' && envObs.sessionId.trim() ? envObs.sessionId.trim() : '')
-        || (typeof existingTask?.personResume?.sessionId === 'string' && existingTask.personResume.sessionId.trim()
-          ? existingTask.personResume.sessionId.trim()
-          : '')
-        || (typeof entryContext?.sessionId === 'string' && knownBridgeSessions.has(entryContext.sessionId.trim())
-          ? entryContext.sessionId.trim()
-          : '');
-
-      if (
-        requestedIsKnownBridgeSession
-        && resolvedExecSessionId
-        && knownBridgeSessions.has(resolvedExecSessionId)
-        && resolvedExecSessionId !== requestedSessionId
-      ) {
-        continue;
-      }
-
-      const isAutonomous = Boolean(
-        isAutonomousExecution(store, record.executionId)
-        || entryContext?.autonomy === true,
-      );
-
-      if (isAutonomous && existingTask && typeof existingTask.objective === 'string' && existingTask.objective.trim()) {
-        const rawRobotId = typeof envObs?.state?.body?.robotId === 'string' && envObs.state.body.robotId.trim()
-          ? envObs.state.body.robotId.trim()
-          : undefined;
-        parkedObjectivesToRecord.push({
-          objectiveId: (typeof existingTask.objectiveId === 'string' && existingTask.objectiveId.trim())
-            ? existingTask.objectiveId.trim()
-            : record.executionId,
-          executionId: record.executionId,
-          objective: existingTask.objective.trim(),
-          parkedAt: new Date().toISOString(),
-          reason: effectiveReason,
-          ...(resolvedExecSessionId ? { sessionId: resolvedExecSessionId } : {}),
-          ...(rawRobotId ? { robotId: rawRobotId } : {}),
-        });
-      }
-
-      targetExecutionIds.push(record.executionId);
+    } finally {
+      store.close();
     }
-  } finally {
-    store.close();
   }
 
   for (const parked of parkedObjectivesToRecord) {
@@ -436,32 +409,114 @@ export function supersedeActiveEnvironmentExecutionsInQueue(
   }
 
   for (const task of queueManager.getAllTasks()) {
+    if (excludeTaskSet.has(task.id)) continue;
     if (task.username !== trimmedUser) continue;
     if (['completed', 'failed', 'cancelled', 'expired'].includes(task.state)) continue;
-    if (task.source !== 'autonomy') continue;
-    if (isRobotAutonomyWorkItem(task)) continue;
     if (task.type === 'environment_command' || task.handler === 'environment.visual-read') continue;
     if (task.input?.sleepWorkflow || task.type === 'sleep_workflow') continue;
-    const spawnedByRobotAutonomy = (
-      task.metadata?.producer === 'robot-autonomy-controller'
-      || task.metadata?.requestedBy === 'robot-autonomy-controller'
-      || task.input?.triggeredBy === 'robot-autonomy-controller'
-      || task.input?.triggeredBy === 'agent-follow-on'
-    );
-    if (!spawnedByRobotAutonomy) continue;
-    for (const execId of taskExecutionIds(task)) {
-      if (excludeSet.has(execId) || cancelledSet.has(execId)) continue;
-      try {
-        cancelExecutionInQueue(queueManager, trimmedUser, execId, effectiveReason, onCancelled);
-        cancelledIds.push(execId);
-        cancelledSet.add(execId);
-      } catch (error) {
-        console.error(`[QueueSystem] Failed to cancel autonomy execution ${execId} for task ${task.id}:`, error);
+
+    if (task.source === 'autonomy') {
+      if (isRobotAutonomyWorkItem(task)) continue;
+      const spawnedByRobotAutonomy = (
+        task.metadata?.producer === 'robot-autonomy-controller'
+        || task.metadata?.requestedBy === 'robot-autonomy-controller'
+        || task.input?.triggeredBy === 'robot-autonomy-controller'
+        || task.input?.triggeredBy === 'agent-follow-on'
+      );
+      if (!spawnedByRobotAutonomy) continue;
+    } else if (
+      task.source === 'environment'
+      && task.type === 'environment_observation'
+      && (task.handler ?? 'environment.observation') === 'environment.observation'
+    ) {
+      if (options?.preserveQueuedHumanVoice && isHumanVoiceObservationTask(task).isHumanVoice) continue;
+      if (task.state === 'leased' && taskExecutionIds(task).some(execId => excludeSet.has(execId))) continue;
+      const taskSessionId = resolveEnvironmentObservationTaskSessionId(task);
+      if (
+        requestedSessionId
+        && taskSessionId
+        && taskSessionId !== requestedSessionId
+        && (options?.isBridgeSession === true || (requestedIsKnownBridgeSession && knownBridgeSessions.has(taskSessionId)))
+      ) {
+        continue;
+      }
+    } else {
+      continue;
+    }
+
+    if (hasExecutionsDb) {
+      for (const execId of taskExecutionIds(task)) {
+        if (excludeSet.has(execId) || cancelledSet.has(execId)) continue;
+        try {
+          cancelExecutionInQueue(queueManager, trimmedUser, execId, effectiveReason, onCancelled);
+          cancelledIds.push(execId);
+          cancelledSet.add(execId);
+        } catch (error) {
+          console.error(`[QueueSystem] Failed to cancel superseded execution ${execId} for task ${task.id}:`, error);
+        }
       }
     }
     queueManager.cancel(task.id, effectiveReason);
   }
   return cancelledIds;
+}
+
+function applyEnqueueEnvironmentSupersession(
+  input: TaskInput,
+  supersede: (username: string, options?: SupersedeEnvironmentExecutionOptions) => void,
+): void {
+  const username = typeof input.username === 'string' ? input.username.trim() : '';
+  if (!username || username === 'anonymous' || username === 'guest') return;
+  const resolvedHandler = input.handler ?? (input.type === 'user_message' ? 'chat.persona' : undefined);
+  if (input.type === 'user_message' && resolvedHandler === 'chat.persona') {
+    const rawInput = input.input && typeof input.input === 'object'
+      ? input.input as Record<string, any>
+      : undefined;
+    const chatInput = rawInput?.personaChat && typeof rawInput.personaChat === 'object'
+      ? rawInput.personaChat as Record<string, any>
+      : undefined;
+    const rawMode = typeof chatInput?.mode === 'string'
+      ? chatInput.mode
+      : (typeof rawInput?.mode === 'string' ? rawInput.mode : undefined);
+    const chatMode = rawMode ?? 'conversation';
+    let effectiveCognitiveMode = input.cognitiveMode || input.originatingCognitiveMode;
+    if (!effectiveCognitiveMode) {
+      try {
+        effectiveCognitiveMode = readRecordedCognitiveMode(username);
+      } catch {
+        effectiveCognitiveMode = undefined;
+      }
+    }
+    if (chatMode !== 'inner' && effectiveCognitiveMode === 'environment') {
+      const sessionId = typeof chatInput?.sessionId === 'string'
+        ? chatInput.sessionId
+        : (typeof rawInput?.sessionId === 'string' ? rawInput.sessionId : undefined);
+      supersede(username, {
+        sessionId,
+        reason: 'Superseded by new human turn',
+      });
+    }
+    return;
+  }
+
+  const voiceObservation = isHumanVoiceObservationTask(input);
+  if (voiceObservation.isHumanVoice) {
+    supersede(username, {
+      sessionId: voiceObservation.sessionId,
+      reason: 'Superseded by newer human voice turn on robot session',
+      isBridgeSession: Boolean(voiceObservation.sessionId),
+    });
+  } else {
+    const disruption = isPhysicalDisruptionBodyEventTask(input);
+    if (disruption.isPhysicalDisruption) {
+      supersede(username, {
+        sessionId: disruption.sessionId || undefined,
+        reason: `Interrupted by physical body event (${disruption.kind})`,
+        isBridgeSession: Boolean(disruption.sessionId),
+        preserveQueuedHumanVoice: true,
+      });
+    }
+  }
 }
 
 export class QueueSystem extends EventEmitter {
@@ -723,59 +778,9 @@ export class QueueSystem extends EventEmitter {
     if (!this.initialize()) {
       throw new Error(this.lastError || 'Work coordinator is not configured');
     }
-    const username = typeof input.username === 'string' ? input.username.trim() : '';
-    const resolvedHandler = input.handler ?? (input.type === 'user_message' ? 'chat.persona' : undefined);
-    if (
-      input.type === 'user_message'
-      && resolvedHandler === 'chat.persona'
-      && username
-      && username !== 'anonymous'
-      && username !== 'guest'
-    ) {
-      const rawInput = input.input && typeof input.input === 'object'
-        ? input.input as Record<string, any>
-        : undefined;
-      const chatInput = rawInput?.personaChat && typeof rawInput.personaChat === 'object'
-        ? rawInput.personaChat as Record<string, any>
-        : undefined;
-      const rawMode = typeof chatInput?.mode === 'string'
-        ? chatInput.mode
-        : (typeof rawInput?.mode === 'string' ? rawInput.mode : undefined);
-      const chatMode = rawMode ?? 'conversation';
-      let effectiveCognitiveMode = input.cognitiveMode || input.originatingCognitiveMode;
-      if (!effectiveCognitiveMode) {
-        try {
-          effectiveCognitiveMode = readRecordedCognitiveMode(username);
-        } catch {
-          effectiveCognitiveMode = undefined;
-        }
-      }
-      if (chatMode !== 'inner' && effectiveCognitiveMode === 'environment') {
-        const sessionId = typeof chatInput?.sessionId === 'string'
-          ? chatInput.sessionId
-          : (typeof rawInput?.sessionId === 'string' ? rawInput.sessionId : undefined);
-        this.supersedeActiveEnvironmentExecutions(username, {
-          sessionId,
-          reason: 'Superseded by new human turn',
-        });
-      }
-    } else if (username && username !== 'anonymous' && username !== 'guest') {
-      const voiceObservation = isHumanVoiceObservationTask(input);
-      if (voiceObservation.isHumanVoice) {
-        this.supersedeActiveEnvironmentExecutions(username, {
-          sessionId: voiceObservation.sessionId,
-          reason: 'Superseded by newer human voice turn on robot session',
-        });
-      } else {
-        const disruption = isPhysicalDisruptionBodyEventTask(input);
-        if (disruption.isPhysicalDisruption) {
-          this.supersedeActiveEnvironmentExecutions(username, {
-            sessionId: disruption.sessionId || undefined,
-            reason: `Interrupted by physical body event (${disruption.kind})`,
-          });
-        }
-      }
-    }
+    applyEnqueueEnvironmentSupersession(input, (username, options) => {
+      this.supersedeActiveEnvironmentExecutions(username, options);
+    });
     return this.queueManager.enqueue(input);
   }
 
@@ -883,11 +888,7 @@ export class QueueSystem extends EventEmitter {
 
   supersedeActiveEnvironmentExecutions(
     username: string,
-    options?: {
-      sessionId?: string;
-      reason?: string;
-      excludeExecutionIds?: readonly string[];
-    },
+    options?: SupersedeEnvironmentExecutionOptions,
   ): string[] {
     return supersedeActiveEnvironmentExecutionsInQueue(
       this.queueManager,
@@ -994,6 +995,24 @@ export class QueueSystem extends EventEmitter {
 }
 
 let instance: QueueSystem | null = null;
+
+/**
+ * Single enqueue path applying environment supersession whether the full
+ * QueueSystem coordinator is started or a standalone UnifiedQueueManager is
+ * driving an isolated test harness.
+ */
+export function enqueueCoordinatorTask(
+  input: TaskInput,
+  queueManager = getQueueManager(),
+): QueuedTask {
+  if (instance && instance.queue === queueManager) {
+    return instance.enqueue(input);
+  }
+  applyEnqueueEnvironmentSupersession(input, (username, options) => {
+    supersedeActiveEnvironmentExecutionsInQueue(queueManager, username, options);
+  });
+  return queueManager.enqueue(input);
+}
 
 export function getQueueSystem(): QueueSystem {
   if (!instance) instance = new QueueSystem();

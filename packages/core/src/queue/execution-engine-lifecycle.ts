@@ -4,7 +4,7 @@
  */
 
 import type { UnifiedQueueManager } from './unified-queue-manager.js';
-import { WorkOutcomeUnknownError, type QueuedTask } from './types.js';
+import { WorkOutcomeUnknownError, type QueuedTask, type TaskInput } from './types.js';
 import { advanceSleepWorkflow } from './sleep-workflow.js';
 import { audit } from '../audit.js';
 import { deliverDurableWorkReceipt } from '../durable-execution/work-results.js';
@@ -22,13 +22,66 @@ import { GraphConfigurationError } from '../graph-streaming.js';
 
 export class MissingWorkHandlerError extends Error {}
 
+export function isHumanVoiceObservationTask(
+  input: Pick<TaskInput, 'type' | 'handler' | 'source' | 'input' | 'metadata'>,
+): { isHumanVoice: boolean; sessionId?: string } {
+  const resolvedHandler = input.handler ?? (input.type === 'environment_observation' ? 'environment.observation' : undefined);
+  if (input.type !== 'environment_observation' || resolvedHandler !== 'environment.observation') {
+    return { isHumanVoice: false };
+  }
+  if (input.source === 'autonomy') {
+    return { isHumanVoice: false };
+  }
+  const rawInput = input.input && typeof input.input === 'object'
+    ? input.input as Record<string, any>
+    : undefined;
+  if (!rawInput) {
+    return { isHumanVoice: false };
+  }
+  const producer = input.metadata && typeof input.metadata === 'object'
+    ? (input.metadata as Record<string, unknown>).producer
+    : undefined;
+  if (
+    rawInput.triggeredBy === 'robot-autonomy-controller'
+    || rawInput.robotOperatorContext?.stimulusAgent === 'robot-autonomy-controller'
+    || rawInput.robotOperatorContext?.robotObserver?.triggerSource === 'autonomy'
+    || producer === 'robot-autonomy-controller'
+  ) {
+    return { isHumanVoice: false };
+  }
+  const observation = rawInput.observation && typeof rawInput.observation === 'object'
+    ? rawInput.observation as Record<string, any>
+    : rawInput;
+  const hasPlayerSpeechText = Array.isArray(observation.text)
+    && observation.text.some(
+      (event: unknown) =>
+        Boolean(event)
+        && typeof event === 'object'
+        && (event as { source?: unknown }).source === 'player'
+        && typeof (event as { text?: unknown }).text === 'string'
+        && (event as { text: string }).text.trim().length > 0,
+    );
+  if (!hasPlayerSpeechText) {
+    return { isHumanVoice: false };
+  }
+  const sessionId = typeof observation.sessionId === 'string' && observation.sessionId.trim()
+    ? observation.sessionId.trim()
+    : undefined;
+  return { isHumanVoice: true, sessionId };
+}
+
 export function preemptRunningBackgroundTaskForUserMessage(
   queueManager: UnifiedQueueManager,
   incoming: QueuedTask,
 ): void {
-  if (incoming?.type === 'user_message' && incoming.priority === 'critical') {
+  const isCriticalVoiceTurn = incoming?.priority === 'critical'
+    && isHumanVoiceObservationTask(incoming).isHumanVoice;
+  const isCriticalUserTurn = (incoming?.type === 'user_message' && incoming.priority === 'critical')
+    || isCriticalVoiceTurn;
+  if (isCriticalUserTurn) {
     const runningBackgroundTask = queueManager.getAllTasks().find(task =>
-      task.state === 'leased'
+      task.id !== incoming.id
+      && task.state === 'leased'
       && (
         task.resource === incoming.resource
         || (
@@ -38,9 +91,12 @@ export function preemptRunningBackgroundTaskForUserMessage(
       )
       && task.source !== 'user'
       && task.priority !== 'critical'
+      && !isHumanVoiceObservationTask(task).isHumanVoice
       && !task.cancellationRequestedAt);
     if (runningBackgroundTask) {
-      const preemptReason = `Preempted by critical user message ${incoming.id}`;
+      const preemptReason = isCriticalVoiceTurn
+        ? `Preempted by critical human voice turn ${incoming.id}`
+        : `Preempted by critical user message ${incoming.id}`;
       if (
         runningBackgroundTask.username
         && runningBackgroundTask.handler !== 'graph.resume'

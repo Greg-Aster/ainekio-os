@@ -110,6 +110,9 @@ export type SupersedeActiveEnvironmentExecutions = (
     sessionId?: string;
     reason?: string;
     excludeExecutionIds?: readonly string[];
+    excludeTaskIds?: readonly string[];
+    isBridgeSession?: boolean;
+    preserveQueuedHumanVoice?: boolean;
   },
 ) => string[];
 
@@ -307,6 +310,8 @@ export async function executeEnvironmentObservation(
       sessionId: voiceTurn.sessionId,
       reason: 'Superseded by newer human voice turn on robot session',
       excludeExecutionIds: task.graphExecutions,
+      excludeTaskIds: [task.id],
+      isBridgeSession: Boolean(voiceTurn.sessionId),
     };
     if (supersedeActiveEnvironmentExecutions) {
       supersedeActiveEnvironmentExecutions(user.username, supersedeOptions);
@@ -318,6 +323,9 @@ export async function executeEnvironmentObservation(
       sessionId: disruption.sessionId || undefined,
       reason: `Interrupted by physical body event (${disruption.kind})`,
       excludeExecutionIds: task.graphExecutions,
+      excludeTaskIds: [task.id],
+      isBridgeSession: Boolean(disruption.sessionId),
+      preserveQueuedHumanVoice: true,
     };
     if (supersedeActiveEnvironmentExecutions) {
       supersedeActiveEnvironmentExecutions(user.username, supersedeOptions);

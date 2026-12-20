@@ -451,6 +451,10 @@ export class UnifiedQueueManager {
       || new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime());
   }
 
+  private isInteractiveChatHandler(handler?: string): boolean {
+    return handler === 'chat.persona.stream' || handler === 'chat.persona';
+  }
+
   private sharesLocalLlmLane(task: Pick<QueuedTask, 'handler' | 'resource'>): boolean {
     return (task.handler === 'graph.resume' || task.handler === 'environment.conversation')
       && task.resource !== 'local-llm';
@@ -478,7 +482,10 @@ export class UnifiedQueueManager {
         if (now - new Date(llmLane.lastExecutionAt).getTime() < llmLane.config.cooldownMs) return false;
       }
     }
-    if (task.handler !== 'chat.persona.stream' && this.laneFor(task.resource, task.type) === 'local-llm') {
+    if (
+      task.handler !== 'chat.persona.stream'
+      && (this.laneFor(task.resource, task.type) === 'local-llm' || this.sharesLocalLlmLane(task))
+    ) {
       const yieldsToInteractive = [...this.tasks.values()].some(other =>
         other.id !== task.id
         && other.state === 'queued'
@@ -584,6 +591,88 @@ export class UnifiedQueueManager {
     const current = lease && this.bodyOwners.get(bodyOwnerKey(lease.bodyId, lease.channel));
     return !this.unconfirmedCommit && Boolean(lease && current
       && lease.generation === current.generation && lease.executionId === current.executionId);
+  }
+
+  /**
+   * Reserves single-slot `local-llm` capacity ONLY for the bounded duration of
+   * `fn()` (e.g. Big Brother's post-CLI persona result synthesis), without
+   * holding `local-llm` while external tool processes are running.
+   */
+  async withLocalLlmCapacity<T>(
+    fn: () => Promise<T>,
+    options?: { signal?: AbortSignal; priority?: Priority },
+  ): Promise<T> {
+    const signal = options?.signal;
+    const effectivePriority: Priority = options?.priority ?? 'high';
+    const checkAvailability = (now = Date.now()): { ok: true } | { ok: false; cooldownWaitMs?: number } => {
+      if (this.paused) return { ok: false };
+      const llmLane = this.resources.get('local-llm')!;
+      if (llmLane.currentRunning >= llmLane.config.maxConcurrent) return { ok: false };
+      if (llmLane.lastExecutionAt && llmLane.config.cooldownMs > 0) {
+        const elapsed = now - new Date(llmLane.lastExecutionAt).getTime();
+        if (elapsed < llmLane.config.cooldownMs) {
+          return { ok: false, cooldownWaitMs: Math.max(1, llmLane.config.cooldownMs - elapsed) };
+        }
+      }
+      const higherPriorityQueued = [...this.tasks.values()].some(other =>
+        other.state === 'queued'
+        && !other.cancellationRequestedAt
+        && (
+          this.isInteractiveChatHandler(other.handler)
+          || this.laneFor(other.resource, other.type) === 'local-llm'
+          || this.sharesLocalLlmLane(other)
+        )
+        && PRIORITY_VALUES[other.priority] < PRIORITY_VALUES[effectivePriority]);
+      return higherPriorityQueued ? { ok: false } : { ok: true };
+    };
+
+    while (true) {
+      signal?.throwIfAborted();
+      const avail = checkAvailability();
+      if (avail.ok) break;
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const cleanup = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          this.removeEventListener(onEvent);
+          signal?.removeEventListener('abort', onAbort);
+        };
+        const onEvent = () => {
+          if (checkAvailability().ok) {
+            cleanup();
+            resolve();
+          }
+        };
+        const onAbort = () => {
+          cleanup();
+          reject(signal?.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
+        };
+        this.addEventListener(onEvent);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        if (avail.cooldownWaitMs !== undefined) {
+          timer = setTimeout(() => { cleanup(); resolve(); }, avail.cooldownWaitMs);
+          timer.unref?.();
+        }
+        if (signal?.aborted) onAbort();
+      });
+    }
+
+    const llmLane = this.resources.get('local-llm')!;
+    llmLane.currentRunning += 1;
+    this.emit({ type: 'lane_blocked', lane: 'local-llm' });
+    try {
+      return await fn();
+    } finally {
+      const releaseLane = this.resources.get('local-llm');
+      if (releaseLane) {
+        releaseLane.currentRunning = Math.max(0, releaseLane.currentRunning - 1);
+        releaseLane.lastExecutionAt = new Date().toISOString();
+      }
+      this.emit({ type: 'lane_unblocked', lane: 'local-llm' });
+    }
   }
 
   assertBodyLease(taskId: string): BodyLease {

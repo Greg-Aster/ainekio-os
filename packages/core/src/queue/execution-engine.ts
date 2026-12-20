@@ -69,6 +69,9 @@ export interface ExecutionEngineOptions {
       sessionId?: string;
       reason?: string;
       excludeExecutionIds?: readonly string[];
+      excludeTaskIds?: readonly string[];
+      isBridgeSession?: boolean;
+      preserveQueuedHumanVoice?: boolean;
     },
   ) => string[];
 }

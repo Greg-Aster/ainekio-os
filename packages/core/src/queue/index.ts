@@ -55,8 +55,12 @@ export {
 export {
   QueueSystem,
   buildRobotOperatorManualTaskInput,
+  enqueueCoordinatorTask,
   ensureQueueSystemStarted,
   getQueueSystem,
+  isHumanVoiceObservationTask,
+  isPhysicalDisruptionBodyEventTask,
+  supersedeActiveEnvironmentExecutionsInQueue,
 } from './queue-system.js';
 export {
   authorizeWorkSubmission,

@@ -467,3 +467,200 @@ test('clearing pending work affects only its profile and preserves running work'
   assert.equal(system.cancelPending('other-profile', 'Clear other profile'), 2)
   assert.equal(tasks[1]!.running.state, 'leased')
 })
+
+test('interactive SSE yield, chat.persona scheduling priority, and withLocalLlmCapacity serialize local-llm without holding it idle', async () => {
+  const manager = new UnifiedQueueManager()
+  const background = manager.enqueue({
+    type: 'generic',
+    handler: 'environment.conversation',
+    resource: 'environment-conversation',
+    source: 'environment',
+    priority: 'normal',
+    username: 'fixture',
+    input: {},
+  })
+  const queuedStream = manager.enqueue({
+    type: 'user_message',
+    handler: 'chat.persona.stream',
+    resource: 'local-llm',
+    source: 'user',
+    priority: 'critical',
+    username: 'fixture',
+    input: { personaChat: { message: 'hello stream' } },
+  })
+  assert.equal(manager.claim(background.id), null, 'sharesLocalLlmLane yields to queued critical chat.persona.stream')
+  assert.equal(
+    manager.getNextExecutable(task => task.handler !== 'chat.persona.stream'),
+    null,
+    'ExecutionEngine cannot steal local-llm via sharesLocalLlmLane while chat.persona.stream is queued',
+  )
+  manager.cancel(queuedStream.id, 'done stream test')
+
+  const queuedChat = manager.enqueue({
+    type: 'user_message',
+    handler: 'chat.persona',
+    resource: 'local-llm',
+    source: 'user',
+    priority: 'critical',
+    username: 'fixture',
+    input: { personaChat: { message: 'hello' } },
+  })
+  assert.equal(manager.getNextExecutable()?.id, queuedChat.id, 'getNextExecutable schedules critical chat.persona ahead of sharesLocalLlmLane')
+
+  let entered = false
+  let releaseFn!: () => void
+  const heldPromise = manager.withLocalLlmCapacity(async () => {
+    entered = true
+    await new Promise<void>(resolve => { releaseFn = resolve })
+    return 'synthesized'
+  }, { priority: 'high' })
+
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(entered, false, 'withLocalLlmCapacity yields to queued critical chat.persona')
+
+  assert.ok(manager.claim(queuedChat.id), 'critical chat.persona claims local-llm')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(entered, false, 'withLocalLlmCapacity waits while local-llm is occupied')
+
+  manager.complete(queuedChat.id, true, {})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(entered, true, 'withLocalLlmCapacity acquires local-llm once chat completes')
+  assert.equal(manager.claim(background.id), null, 'withLocalLlmCapacity blocks competing sharesLocalLlmLane claim')
+
+  releaseFn()
+  assert.equal(await heldPromise, 'synthesized')
+  assert.ok(manager.claim(background.id), 'releasing withLocalLlmCapacity unblocks sharesLocalLlmLane')
+  manager.complete(background.id, true, {})
+})
+
+test('critical human voice observation preempts background local-llm work and supersedes stale queued observations', async () => {
+  const { preemptRunningBackgroundTaskForUserMessage } = await import('./execution-engine-lifecycle.js')
+  const { enqueueCoordinatorTask } = await import('./queue-system.js')
+
+  const manager = new UnifiedQueueManager()
+  const runningBodyEvent = manager.enqueue({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    resource: 'local-llm',
+    source: 'environment',
+    priority: 'high',
+    username: 'voice-owner',
+    cognitiveMode: 'environment',
+    input: { observation: { sessionId: 'ainekio-01', metadata: { perceptionEvent: 'body_event' } } },
+    metadata: { sessionId: 'ainekio-01' },
+  })
+  assert.ok(manager.claim(runningBodyEvent.id))
+
+  const staleQueuedObs = manager.enqueue({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    resource: 'local-llm',
+    source: 'environment',
+    priority: 'high',
+    username: 'voice-owner',
+    cognitiveMode: 'environment',
+    input: {
+      observation: {
+        sessionId: 'ainekio-01',
+        text: [{ source: 'player', text: 'earlier stale utterance' }],
+      },
+    },
+    metadata: { sessionId: 'ainekio-01' },
+  })
+  const otherSessionObs = manager.enqueue({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    resource: 'local-llm',
+    source: 'environment',
+    priority: 'high',
+    username: 'voice-owner',
+    cognitiveMode: 'environment',
+    input: {
+      observation: {
+        sessionId: 'ainekio-02',
+        text: [{ source: 'player', text: 'other robot session' }],
+      },
+    },
+    metadata: { sessionId: 'ainekio-02' },
+  })
+
+  const freshVoice = enqueueCoordinatorTask({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    resource: 'local-llm',
+    source: 'environment',
+    priority: 'critical',
+    username: 'voice-owner',
+    cognitiveMode: 'environment',
+    input: {
+      observation: {
+        sessionId: 'ainekio-01',
+        text: [{ source: 'player', text: 'fresh spoken turn' }],
+      },
+    },
+    metadata: { sessionId: 'ainekio-01' },
+  }, manager)
+
+  assert.equal(manager.getTask(staleQueuedObs.id)?.state, 'cancelled', 'stale same-session queued observation is superseded')
+  assert.equal(manager.getTask(otherSessionObs.id)?.state, 'queued', 'distinct robot session observation is preserved')
+
+  preemptRunningBackgroundTaskForUserMessage(manager, freshVoice)
+  assert.ok(
+    Boolean(manager.getTask(runningBodyEvent.id)?.cancellationRequestedAt || manager.getTask(runningBodyEvent.id)?.state === 'cancelled'),
+    'critical human voice observation preempts running non-user local-llm work',
+  )
+
+  // Physical disruption supersedes non-voice observations without dropping queued human speech
+  const manager2 = new UnifiedQueueManager()
+  const queuedVoice = manager2.enqueue({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    resource: 'local-llm',
+    source: 'environment',
+    priority: 'critical',
+    username: 'voice-owner',
+    cognitiveMode: 'environment',
+    input: {
+      observation: {
+        sessionId: 'ainekio-01',
+        text: [{ source: 'player', text: 'keep my question' }],
+      },
+    },
+    metadata: { sessionId: 'ainekio-01' },
+  })
+  const queuedPassiveObs = manager2.enqueue({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    resource: 'local-llm',
+    source: 'environment',
+    priority: 'high',
+    username: 'voice-owner',
+    cognitiveMode: 'environment',
+    input: {
+      observation: {
+        sessionId: 'ainekio-01',
+        metadata: { perceptionEvent: 'visual_frame' },
+      },
+    },
+    metadata: { sessionId: 'ainekio-01' },
+  })
+  enqueueCoordinatorTask({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    resource: 'local-llm',
+    source: 'environment',
+    priority: 'high',
+    username: 'voice-owner',
+    cognitiveMode: 'environment',
+    input: {
+      observation: {
+        sessionId: 'ainekio-01',
+        metadata: { perceptionEvent: 'body_event' },
+        state: { bodyEvent: { data: { kind: 'tipped' } } },
+      },
+    },
+    metadata: { sessionId: 'ainekio-01' },
+  }, manager2)
+  assert.equal(manager2.getTask(queuedVoice.id)?.state, 'queued', 'physical disruption preserves queued human speech')
+  assert.equal(manager2.getTask(queuedPassiveObs.id)?.state, 'cancelled', 'physical disruption supersedes stale non-voice observation')
+})
