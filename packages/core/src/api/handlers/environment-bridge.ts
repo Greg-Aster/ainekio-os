@@ -56,6 +56,11 @@ import { openExecutionStore } from '../../durable-execution/storage.js';
 import { relayExecutionOutbox } from '../../durable-execution/coordinator-outbox.js';
 import { ExecutionConflictError } from '../../durable-execution/types.js';
 import { beginTTSUserTurn, getTTSQueueState } from '../../tts/delivery-queue.js';
+import {
+  getLocalTTSPlaybackSnapshot,
+  isRobotUtteranceEchoingLocalTTS,
+  subscribeLocalTTSPlaybackState,
+} from '../../tts/local-playback-state.js';
 import { getQueueManager } from '../../queue/index.js';
 import { getQueueSystem } from '../../queue/queue-system.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
@@ -665,6 +670,31 @@ export async function handleEnvironmentBridgeObservation(
       }
     }
     const hasUserInput = environmentObservationStartsUserTurn(observation);
+    if (hasUserInput && isRobotUtteranceEchoingLocalTTS(username, observation)) {
+      const stateSnapshot: EnvironmentObservation = {
+        ...observation,
+        text: undefined,
+        metadata: observation.metadata
+          ? { ...observation.metadata, suppressedReason: 'local_tts_echo' }
+          : { suppressedReason: 'local_tts_echo' },
+      };
+      const bridge = recordEnvironmentObservation(stateSnapshot);
+      if (observation.state?.locomotionMeasurement !== undefined) {
+        await recordEnvironmentLocomotionMeasurement(
+          observation.sessionId,
+          observation.state.locomotionMeasurement,
+          undefined,
+          username,
+        );
+      }
+      return bridgeSuccess({
+        success: true,
+        bridge,
+        graphQueued: false,
+        suppressed: true,
+        reason: 'local_tts_echo',
+      });
+    }
     const ttsGeneration = hasUserInput
       ? beginTTSUserTurn(username, 'user-input')?.generation
       : getTTSQueueState(username).generation;
@@ -1129,6 +1159,7 @@ async function* streamEnvironmentActions(
   let closed = false;
   let unsubscribe: (() => void) | undefined;
   let unsubscribeBus: (() => void) | undefined;
+  let unsubscribeLocalSpeech: (() => void) | undefined;
 
   const push = (event: string, data: Record<string, unknown>, claimedWorkItemIds?: string[]) => {
     if (closed) {
@@ -1156,6 +1187,8 @@ async function* streamEnvironmentActions(
     unsubscribe = undefined;
     unsubscribeBus?.();
     unsubscribeBus = undefined;
+    unsubscribeLocalSpeech?.();
+    unsubscribeLocalSpeech = undefined;
     const pendingUnyielded = unyieldedWorkItemIds.size > 0 ? new Set(unyieldedWorkItemIds) : undefined;
     unyieldedWorkItemIds.clear();
     queue.length = 0;
@@ -1217,6 +1250,23 @@ async function* streamEnvironmentActions(
       safeDispatch();
     }
   });
+  unsubscribeLocalSpeech = subscribeLocalTTSPlaybackState((change) => {
+    if (closed) return;
+    try {
+      if (!readEnvironmentBridgeState().enabled) return;
+      const activeUser = resolveEnvironmentObservationUser()?.trim() ?? '';
+      if (activeUser && change.username !== activeUser) return;
+      push('external-speech', {
+        sessionId,
+        active: change.active,
+        source: change.source,
+        timestamp: change.timestamp,
+        ...(change.durationMs !== undefined ? { durationMs: change.durationMs } : {}),
+      });
+    } catch {
+      // Ignore locked profile read races on live playback notification.
+    }
+  });
   try {
     signal?.addEventListener('abort', close, { once: true });
     if (signal?.aborted) { close(); return; }
@@ -1226,6 +1276,24 @@ async function* streamEnvironmentActions(
       enabled: readEnvironmentBridgeState().enabled,
       serverTime: new Date().toISOString(),
     });
+    try {
+      if (readEnvironmentBridgeState().enabled) {
+        const activeUser = resolveEnvironmentObservationUser()?.trim() ?? '';
+        if (activeUser) {
+          const playback = getLocalTTSPlaybackSnapshot(activeUser);
+          if (playback.active) {
+            push('external-speech', {
+              sessionId,
+              active: true,
+              source: 'browser-tts',
+              timestamp: new Date(playback.startedAtMs ?? Date.now()).toISOString(),
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore initial playback snapshot failure when profile is locked.
+    }
     try {
       dispatchCore();
     } catch (error) {

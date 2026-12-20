@@ -153,6 +153,17 @@ export function createBridgeAudioQueue(params: BridgeAudioQueueParams): BridgeAu
         );
         if (admission?.graphQueued === false) {
           const reason = typeof admission.reason === 'string' ? admission.reason : 'not_admitted';
+          if (admission.suppressed === true || reason === 'local_tts_echo') {
+            diagnostics.transcriptionStatus = 'ignored';
+            recordEvent({
+              timestamp: observation.timestamp,
+              kind: 'audio.transcription',
+              status: 'ignored',
+              message: `Suppressed (${reason})`,
+            });
+            finishAudio('ignored', 'Suppressed local TTS playback echo');
+            return;
+          }
           throw new Error(
             reason === 'no_active_authorized_user'
               ? 'Sign in to MetaHuman as the owner to process spoken input'

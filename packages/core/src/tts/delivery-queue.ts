@@ -5,6 +5,7 @@ import { getProfilePaths, systemPaths } from '../path-builder.js';
 import { assertProfileMemoryAvailable } from '../locks.js';
 import { storageClient } from '../storage-client.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
+import { clearLocalTTSPlaybackOnInterruption } from './local-playback-state.js';
 
 export const TTS_DELIVERY_LEASE_MS = 20_000;
 export const TTS_DELIVERY_RETRY_DELAY_MS = 5_000;
@@ -742,6 +743,7 @@ export function interruptTTSQueue(
 ): TTSQueueInterruptionResult | null {
   if (!isAuthenticatedQueueUser(username)) return null;
   const interruption = createTTSDeliveryQueueStore(username).interrupt(reason, options);
+  clearLocalTTSPlaybackOnInterruption(username);
   getQueueManager().interruptSpeech(username, reason);
   return interruption;
 }

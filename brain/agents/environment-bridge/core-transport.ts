@@ -143,6 +143,7 @@ export async function consumeActionStream(
   readVisual?: (request: Record<string, unknown>) => void,
   ready?: () => void,
   sendTextStream?: (message: Record<string, unknown>) => void,
+  sendExternalSpeech?: (speech: Record<string, unknown>) => void,
 ): Promise<void> {
   const url = new URL('/api/environment-bridge/stream', config.coreUrl);
   url.searchParams.set('sessionId', sessionId);
@@ -209,6 +210,13 @@ export async function consumeActionStream(
           for (const item of data.messages ?? []) {
             if (!item || typeof item !== 'object') continue;
             sendTextStream?.(item as Record<string, unknown>);
+          }
+          continue;
+        }
+        if (event === 'external-speech') {
+          const data = JSON.parse(rawData) as Record<string, unknown>;
+          if (data && typeof data === 'object' && typeof data.active === 'boolean') {
+            sendExternalSpeech?.(data);
           }
           continue;
         }

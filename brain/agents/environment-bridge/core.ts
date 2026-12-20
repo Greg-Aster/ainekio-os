@@ -355,6 +355,24 @@ async function connectOnce(
                 request => sendMessage(request),
                 ready,
                 item => sendMessage({ type: 'environment.text_stream', version: PROTOCOL_VERSION, sessionId, message: item }),
+                speech => {
+                  const bodyRecord = latestObservation?.state?.body && typeof latestObservation.state.body === 'object'
+                    ? latestObservation.state.body as Record<string, unknown>
+                    : null;
+                  const robotId = typeof bodyRecord?.robotId === 'string' && bodyRecord.robotId.trim()
+                    ? bodyRecord.robotId.trim()
+                    : undefined;
+                  sendMessage({
+                    type: 'environment.external_speech',
+                    version: PROTOCOL_VERSION,
+                    sessionId,
+                    ...(robotId ? { robotId } : {}),
+                    active: speech.active === true,
+                    source: typeof speech.source === 'string' ? speech.source : 'browser-tts',
+                    timestamp: typeof speech.timestamp === 'string' ? speech.timestamp : new Date().toISOString(),
+                    ...(typeof speech.durationMs === 'number' ? { durationMs: speech.durationMs } : {}),
+                  });
+                },
               )
                 .catch((error) => {
                   if (!localAbort.signal.aborted) reject(error);

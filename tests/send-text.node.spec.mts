@@ -217,6 +217,77 @@ test('consumeActionStream forwards SSE messages events to sendTextStream callbac
   assert.equal(delivered[0].role, 'assistant')
 })
 
+test('consumeActionStream forwards SSE external-speech events to sendExternalSpeech callback', async () => {
+  const { consumeActionStream } = await import('../brain/agents/environment-bridge/core-transport.js')
+  const received: Record<string, unknown>[] = []
+  const controller = new AbortController()
+  const sseFrames = [
+    `event: external-speech\ndata: ${JSON.stringify({
+      sessionId: 'fixture-body-session',
+      active: true,
+      source: 'browser-tts',
+      timestamp: '2026-12-20T20:10:00.000Z',
+    })}\n\n`,
+    `event: external-speech\ndata: ${JSON.stringify({
+      sessionId: 'fixture-body-session',
+      active: false,
+      source: 'browser-tts',
+      timestamp: '2026-12-20T20:10:02.100Z',
+      durationMs: 2100,
+    })}\n\n`,
+  ]
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    const encoder = new TextEncoder()
+    let index = 0
+    const stream = new ReadableStream<Uint8Array>({
+      pull(streamController) {
+        if (index < sseFrames.length) {
+          streamController.enqueue(encoder.encode(sseFrames[index]!))
+          index += 1
+          return
+        }
+        controller.abort()
+        streamController.close()
+      },
+    })
+    return new Response(stream, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    })
+  }
+  try {
+    await consumeActionStream(
+      {
+        coreUrl: 'http://127.0.0.1:4321',
+        adapterUrl: 'ws://127.0.0.1:8765/environment',
+        serviceToken: 'fixture-token',
+        adapterToken: 'fixture-adapter-token',
+        graph: 'environment',
+        followRobot: false,
+        transport: 'local',
+      },
+      'fixture-body-session',
+      async () => {},
+      controller.signal,
+      () => {},
+      () => {},
+      () => {},
+      () => {},
+      speech => {
+        received.push(speech)
+      },
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.equal(received.length, 2)
+  assert.equal(received[0]?.active, true)
+  assert.equal(received[0]?.source, 'browser-tts')
+  assert.equal(received[1]?.active, false)
+  assert.equal(received[1]?.durationMs, 2100)
+})
+
 after(() => {
   eventBus.disconnect()
   mock.restoreAll()

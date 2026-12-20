@@ -26,6 +26,7 @@ import {
   type TTSDeliveryAction,
   type TTSInterruptionReason,
 } from '../../tts/delivery-queue.js';
+import { reportLocalTTSPlaybackState } from '../../tts/local-playback-state.js';
 
 const HEARTBEAT_MS = 15_000;
 const VALID_CONSUMER_ID = /^[a-zA-Z0-9._:-]{1,128}$/;
@@ -368,6 +369,24 @@ export const handleTtsQueueStream: UnifiedHandler = async (req) => {
 export const handleTtsQueueDelivery: UnifiedHandler = async (req) => {
   const denial = validateQueueRequestAccess(req);
   if (denial) return denial;
+  if (req.body?.action === 'playback_state') {
+    if (typeof req.body?.active !== 'boolean') {
+      return badRequestResponse('A boolean active playback state is required');
+    }
+    const timestamp = typeof req.body?.timestamp === 'string' || typeof req.body?.timestamp === 'number'
+      ? req.body.timestamp
+      : undefined;
+    const requestId = typeof req.body?.requestId === 'string' ? req.body.requestId.trim() : undefined;
+    reportLocalTTSPlaybackState(req.user.username, {
+      active: req.body.active,
+      ...(timestamp !== undefined ? { timestamp } : {}),
+      ...(requestId ? { requestId } : {}),
+    });
+    return successResponse({
+      accepted: true,
+      state: req.body.active ? 'playing' : 'stopped',
+    });
+  }
   const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim() : '';
   const leaseToken = typeof req.body?.leaseToken === 'string' ? req.body.leaseToken.trim() : '';
   const action = req.body?.action as TTSDeliveryAction | undefined;
