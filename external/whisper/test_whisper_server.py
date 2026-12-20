@@ -266,6 +266,69 @@ class WhisperStartupAndCliTest(unittest.TestCase):
         self.assertFalse(whisper_server.model_ready)
         self.assertIn("RuntimeError", whisper_server.model_error)
 
+    def test_auto_mode_selects_smallest_fit_gpu_and_falls_back_to_cpu_int8(self):
+        cfg = whisper_server.ServerConfig(
+            model="base.en",
+            device="auto",
+            compute_type="int8",
+            exit_on_load_failure=False,
+        )
+        dual_gpu_out = "0, GPU-4080, 16376, 15928\n1, GPU-2070, 8192, 4500\n"
+        fake_gpu_model = Mock()
+        with patch.object(whisper_server, "_is_ctranslate2_cuda_available", return_value=True), \
+             patch.object(whisper_server.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+             patch.object(whisper_server.subprocess, "run", return_value=SimpleNamespace(stdout=dual_gpu_out)), \
+             patch.object(whisper_server, "_load_smart_turn_model"), \
+             patch.object(whisper_server, "WhisperModel", return_value=fake_gpu_model) as wm:
+            whisper_server._load_whisper_model(cfg)
+        wm.assert_called_once_with(
+            "base.en",
+            device="cuda",
+            compute_type="float16",
+            local_files_only=True,
+            device_index=1,
+        )
+        self.assertTrue(whisper_server.model_ready)
+        self.assertEqual(whisper_server.model_config["device"], "cuda")
+        self.assertEqual(whisper_server.model_config["requested_device"], "auto")
+        self.assertEqual(whisper_server.model_config["selected_device"], "cuda:1")
+        self.assertEqual(whisper_server.model_config["gpu_index"], 1)
+        self.assertEqual(whisper_server.model_config["compute_type"], "float16")
+        self.assertIsNone(whisper_server.model_config["fallback_reason"])
+
+        # Insufficient free VRAM (< 1300 MiB) on all GPUs -> clean CPU int8 fallback
+        low_vram_out = "0, GPU-4080, 16376, 480\n1, GPU-2070, 8192, 900\n"
+        fake_cpu_model = Mock()
+        with patch.object(whisper_server, "_is_ctranslate2_cuda_available", return_value=True), \
+             patch.object(whisper_server.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+             patch.object(whisper_server.subprocess, "run", return_value=SimpleNamespace(stdout=low_vram_out)), \
+             patch.object(whisper_server, "_load_smart_turn_model"), \
+             patch.object(whisper_server, "WhisperModel", return_value=fake_cpu_model) as wm:
+            whisper_server._load_whisper_model(cfg)
+        wm.assert_called_once_with(
+            "base.en",
+            device="cpu",
+            compute_type="int8",
+            local_files_only=True,
+        )
+        self.assertEqual(whisper_server.model_config["device"], "cpu")
+        self.assertEqual(whisper_server.model_config["fallback_reason"], "insufficient_free_vram")
+
+        # CUDA initialization failure in auto mode falls back cleanly to CPU int8
+        with patch.object(whisper_server, "_is_ctranslate2_cuda_available", return_value=True), \
+             patch.object(whisper_server.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+             patch.object(whisper_server.subprocess, "run", return_value=SimpleNamespace(stdout=dual_gpu_out)), \
+             patch.object(whisper_server, "_load_smart_turn_model"), \
+             patch.object(
+                 whisper_server,
+                 "WhisperModel",
+                 side_effect=[RuntimeError("CUDA error: out of memory"), fake_cpu_model],
+             ) as wm:
+            whisper_server._load_whisper_model(cfg)
+        self.assertEqual(wm.call_count, 2)
+        self.assertEqual(whisper_server.model_config["device"], "cpu")
+        self.assertEqual(whisper_server.model_config["fallback_reason"], "cuda_initialization_failed")
+
 
 class SmartTurnEndpointTest(unittest.IsolatedAsyncioTestCase):
     @staticmethod

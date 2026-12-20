@@ -554,7 +554,6 @@ export function withVoiceServiceDevice(
   id: VoiceServiceId,
   device: 'cpu' | 'cuda' | 'auto',
 ): Record<string, unknown> {
-  if (id === 'whisper' && device === 'auto') throw new Error('Whisper does not support automatic device selection')
   if (!isRecord(document) || !isRecord(document.servers)) {
     throw new Error(`etc/${CONFIG_FILE} must contain a servers object`)
   }
@@ -808,7 +807,7 @@ export function normalizeVoiceServiceConfig(
   const defaults = DEFAULTS[id]
   const envPrefix = `MH_${id.toUpperCase()}`
   const requestedDevice = environment[`${envPrefix}_DEVICE`] ?? entry.device
-  const device = requestedDevice === 'cuda' ? 'cuda' : id === 'kokoro' && requestedDevice === 'auto' ? 'auto' : 'cpu'
+  const device = requestedDevice === 'cuda' ? 'cuda' : requestedDevice === 'auto' ? 'auto' : 'cpu'
   const port = positivePort(environment[`${envPrefix}_PORT`] ?? entry.port, defaults.port)
   const requestedTarget = environment[`${envPrefix}_TARGET`] ?? entry.target
   const target: 'local' | 'remote' | undefined =
@@ -1196,7 +1195,6 @@ export async function updateVoiceServiceDevice(
   id: VoiceServiceId,
   device: 'cpu' | 'cuda' | 'auto',
 ): Promise<VoiceServiceDeviceUpdate> {
-  if (id === 'whisper' && device === 'auto') throw new Error('Whisper does not support automatic device selection')
   return withServiceMutation(id, async () => {
     const override = environmentDeviceSetting(id)
     if (override && override.value !== device) {

@@ -22,6 +22,12 @@ test('rejects invalid system device values before resolving or writing a profile
 
   assert.equal(response.status, 400)
   assert.equal(response.error, 'Kokoro device must be cpu, cuda, or auto')
+
+  const badWhisper = await handleSaveVoiceSettings(request('owner', {
+    stt: { device: 'metal' },
+  }))
+  assert.equal(badWhisper.status, 400)
+  assert.equal(badWhisper.error, 'Whisper device must be cpu, cuda, or auto')
 })
 
 test('prevents a standard profile user from changing the shared Kokoro device', async () => {

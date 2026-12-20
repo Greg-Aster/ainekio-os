@@ -82,6 +82,8 @@ test('uses safe Whisper fallbacks and its CUDA compute policy', () => {
     MH_WHISPER_DEVICE: 'cuda',
     MH_WHISPER_COMPUTE_TYPE: 'int8',
   }).computeType, 'float16')
+  assert.equal(normalizeVoiceServiceConfig('whisper', { device: 'auto' }, {}).device, 'auto')
+  assert.equal(normalizeVoiceServiceConfig('whisper', { device: 'auto', computeType: 'int8' }, {}).computeType, 'int8')
 })
 
 test('updates only the selected service device in the shared configuration document', () => {
@@ -106,7 +108,8 @@ test('updates only the selected service device in the shared configuration docum
   assert.deepEqual((updated.servers as Record<string, unknown>).whisper, original.servers.whisper)
   const automatic = withVoiceServiceDevice(original, 'kokoro', 'auto')
   assert.equal((automatic.servers as { kokoro: { device: string } }).kokoro.device, 'auto')
-  assert.throws(() => withVoiceServiceDevice(original, 'whisper', 'auto'), /does not support/)
+  const whisperAutomatic = withVoiceServiceDevice(original, 'whisper', 'auto')
+  assert.equal((whisperAutomatic.servers as { whisper: { device: string } }).whisper.device, 'auto')
 })
 
 test('rejects a malformed shared configuration document instead of fabricating defaults', () => {

@@ -53,6 +53,8 @@ synthesis_lock = Lock()
 voices_dir: Optional[Path] = None
 processing_device = "cpu"
 requested_device = "cpu"
+selected_cuda_device_id: int = 0
+selected_cuda_uuid: Optional[str] = None
 fallback_reason: Optional[str] = None
 server_config = ServerConfig()
 _contention_cache: Optional[tuple[float, bool, Optional[str]]] = None
@@ -102,10 +104,34 @@ def _is_allowed_voicepack_path(real_path: Path) -> bool:
     return False
 
 
-def load_model(device: str) -> Kokoro:
-    provider = {"cpu": "CPUExecutionProvider", "cuda": "CUDAExecutionProvider"}[device]
-    if provider not in ort.get_available_providers():
-        raise RuntimeError(f"Kokoro {device} requires ONNX Runtime provider {provider}; run bin/install-kokoro.sh --device {device}")
+_ORT_CUDA_DLLS_PRELOADED = False
+
+
+def _preload_ort_cuda_dlls() -> None:
+    """Resolve wheel-bundled CUDA 12 / cuDNN 9 shared libraries in site-packages/nvidia/*/lib."""
+    global _ORT_CUDA_DLLS_PRELOADED
+    if _ORT_CUDA_DLLS_PRELOADED:
+        return
+    _ORT_CUDA_DLLS_PRELOADED = True
+    preload = getattr(ort, "preload_dlls", None)
+    if callable(preload):
+        try:
+            preload(cuda=True, cudnn=True)
+        except TypeError:
+            try:
+                preload()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
+def load_model(device: str, *, device_id: Optional[int] = None) -> Kokoro:
+    if device == "cuda":
+        _preload_ort_cuda_dlls()
+    provider_name = {"cpu": "CPUExecutionProvider", "cuda": "CUDAExecutionProvider"}[device]
+    if provider_name not in ort.get_available_providers():
+        raise RuntimeError(f"Kokoro {device} requires ONNX Runtime provider {provider_name}; run bin/install-kokoro.sh --device {device}")
     model_path = MODEL_DIR / "kokoro-v1.0.onnx"
     voices_path = MODEL_DIR / "voices-v1.0.bin"
     if not model_path.is_file() or not voices_path.is_file():
@@ -120,14 +146,27 @@ def load_model(device: str) -> Kokoro:
     options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     options.add_session_config_entry("session.inter_op.allow_spinning", "0")
-    session = ort.InferenceSession(str(model_path), sess_options=options, providers=[provider])
-    if session.get_providers()[0] != provider:
-        raise RuntimeError(f"Kokoro could not activate the requested {provider}")
+    if device == "cuda":
+        resolved_id = selected_cuda_device_id if device_id is None else int(device_id)
+        providers: list[object] = [
+            (
+                "CUDAExecutionProvider",
+                {
+                    "device_id": resolved_id,
+                    "arena_extend_strategy": "kSameAsRequested",
+                },
+            )
+        ]
+    else:
+        providers = ["CPUExecutionProvider"]
+    session = ort.InferenceSession(str(model_path), sess_options=options, providers=providers)
+    if session.get_providers()[0] != provider_name:
+        raise RuntimeError(f"Kokoro could not activate the requested {provider_name}")
     session.disable_fallback()
     return Kokoro.from_session(session, str(voices_path))
 
 
-MIN_AUTO_CUDA_FREE_MIB = 2560
+MIN_AUTO_CUDA_FREE_MIB = 1500
 SERVER_PROCESS_MARKERS = (
     ".server",
     "/server.py",
@@ -174,16 +213,95 @@ def _is_training_process(pid: int, process_name: str) -> bool:
     return "training-env" in haystack
 
 
-def detect_cuda_contention(*, cuda_already_loaded: bool = False) -> Optional[str]:
-    """Detect active GPU training (and pre-load VRAM pressure) without initializing CUDA."""
+def _filter_visible_gpus(devices: list[dict], raw_visible: Optional[str]) -> list[dict]:
+    ordered = sorted(devices, key=lambda d: d["physical_index"])
+    if raw_visible is None:
+        return [{**dev, "logical_index": pos} for pos, dev in enumerate(ordered)]
+    cleaned = raw_visible.strip().lower()
+    if cleaned in {"", "-1", "none", "void"}:
+        return []
+    visible: list[dict] = []
+    seen: set[int] = set()
+    for raw_token in raw_visible.split(","):
+        token = raw_token.strip()
+        if not token:
+            continue
+        if token.lower() in {"-1", "none", "void"}:
+            break
+        matched = None
+        if token.isdigit():
+            idx = int(token)
+            matched = next((d for d in ordered if d["physical_index"] == idx), None)
+        else:
+            low = token.lower()
+            matched = next(
+                (d for d in ordered if d["uuid"] and (d["uuid"].lower() == low or d["uuid"].lower().startswith(low))),
+                None,
+            )
+        if matched is not None and matched["physical_index"] not in seen:
+            seen.add(matched["physical_index"])
+            visible.append({**matched, "logical_index": len(visible)})
+    return visible
+
+
+def _parse_gpu_inventory_lines(gpu_out: str, raw_visible: Optional[str] = None) -> list[dict]:
+    parsed: list[dict] = []
+    for pos, raw_line in enumerate(gpu_out.splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        try:
+            if len(parts) >= 4:
+                idx = int(parts[0])
+                uuid = parts[1]
+                total_mib = float(parts[2])
+                free_mib = float(parts[3])
+            elif len(parts) == 1:
+                idx = pos
+                uuid = f"GPU-{pos}"
+                free_mib = float(parts[0])
+                total_mib = free_mib
+            else:
+                continue
+        except ValueError:
+            continue
+        if idx >= 0 and math.isfinite(total_mib) and math.isfinite(free_mib):
+            parsed.append(
+                {
+                    "physical_index": idx,
+                    "logical_index": idx,
+                    "uuid": uuid,
+                    "total_mib": total_mib,
+                    "free_mib": free_mib,
+                }
+            )
+    return _filter_visible_gpus(parsed, raw_visible)
+
+
+def select_smallest_fit_cuda_device(
+    *,
+    cuda_already_loaded: bool = False,
+    min_free_mib: int = MIN_AUTO_CUDA_FREE_MIB,
+) -> tuple[Optional[int], Optional[str], Optional[str]]:
+    """Scan all visible GPUs via smallest_fit without initializing CUDA."""
+    global selected_cuda_device_id, selected_cuda_uuid
+
+    raw_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw_visible is not None and raw_visible.strip().lower() in {"", "-1", "none", "void"}:
+        return None, None, "cuda_hidden_by_env"
+
     nvidia_smi = shutil.which("nvidia-smi")
     if not nvidia_smi:
-        return None
+        return selected_cuda_device_id, selected_cuda_uuid, None
+
+    contended_uuids: set[str] = set()
+    global_training_active = False
     try:
         proc_out = subprocess.run(
             [
                 nvidia_smi,
-                "--query-compute-apps=pid,process_name",
+                "--query-compute-apps=gpu_uuid,pid,process_name",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -192,7 +310,7 @@ def detect_cuda_contention(*, cuda_already_loaded: bool = False) -> Optional[str
             check=True,
         ).stdout.strip()
     except Exception:
-        return None
+        proc_out = ""
 
     current_pid = os.getpid()
     for line in proc_out.splitlines():
@@ -200,25 +318,40 @@ def detect_cuda_contention(*, cuda_already_loaded: bool = False) -> Optional[str
         if not entry:
             continue
         fields = [field.strip() for field in entry.split(",")]
-        if len(fields) < 2:
+        if len(fields) >= 3:
+            gpu_uuid = fields[0].lower()
+            pid_str, proc_name = fields[1], fields[2]
+        elif len(fields) == 2:
+            gpu_uuid = "*"
+            pid_str, proc_name = fields[0], fields[1]
+        else:
             continue
         try:
-            pid = int(fields[0])
+            pid = int(pid_str)
         except ValueError:
             continue
         if pid == current_pid:
             continue
-        if _is_training_process(pid, fields[1]):
-            return "cuda_training_active"
+        if _is_training_process(pid, proc_name):
+            if gpu_uuid == "*":
+                global_training_active = True
+            else:
+                contended_uuids.add(gpu_uuid)
 
     if cuda_already_loaded:
-        return None
+        if global_training_active:
+            return None, None, "cuda_training_active"
+        if selected_cuda_uuid and selected_cuda_uuid.lower() in contended_uuids:
+            return None, None, "cuda_training_active"
+        if selected_cuda_uuid is None and contended_uuids:
+            return None, None, "cuda_training_active"
+        return selected_cuda_device_id, selected_cuda_uuid, None
 
     try:
         gpu_out = subprocess.run(
             [
                 nvidia_smi,
-                "--query-gpu=memory.free",
+                "--query-gpu=index,uuid,memory.total,memory.free",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -227,20 +360,37 @@ def detect_cuda_contention(*, cuda_already_loaded: bool = False) -> Optional[str
             check=True,
         ).stdout.strip()
     except Exception:
-        return None
+        if global_training_active or contended_uuids:
+            return None, None, "cuda_training_active"
+        return selected_cuda_device_id, selected_cuda_uuid, None
 
-    first_gpu = next((line.strip() for line in gpu_out.splitlines() if line.strip()), "")
-    if not first_gpu:
-        return None
-    try:
-        free_mib = int(float(first_gpu.split(",")[0].strip()))
-    except ValueError:
-        return None
+    devices = _parse_gpu_inventory_lines(gpu_out, raw_visible)
+    if not devices:
+        if global_training_active or contended_uuids:
+            return None, None, "cuda_training_active"
+        return None, None, "no_nvidia_gpu"
 
-    if free_mib < MIN_AUTO_CUDA_FREE_MIB:
-        return "cuda_memory_pressure"
+    if global_training_active:
+        return None, None, "cuda_training_active"
 
-    return None
+    uncontended = [d for d in devices if d["uuid"].lower() not in contended_uuids]
+    if not uncontended:
+        return None, None, "cuda_training_active"
+
+    qualifying = [d for d in uncontended if d["free_mib"] >= float(min_free_mib)]
+    if not qualifying:
+        return None, None, "cuda_memory_pressure"
+
+    chosen = min(qualifying, key=lambda d: (d["total_mib"], d["free_mib"], -d["physical_index"]))
+    selected_cuda_device_id = int(chosen["logical_index"])
+    selected_cuda_uuid = str(chosen["uuid"])
+    return selected_cuda_device_id, selected_cuda_uuid, None
+
+
+def detect_cuda_contention(*, cuda_already_loaded: bool = False) -> Optional[str]:
+    """Detect GPU contention and resolve smallest-fit GPU without initializing CUDA."""
+    _, _, reason = select_smallest_fit_cuda_device(cuda_already_loaded=cuda_already_loaded)
+    return reason
 
 
 def _probe_cuda_contention_cached(*, cuda_already_loaded: bool) -> Optional[str]:
@@ -417,6 +567,8 @@ async def health():
         "status": "ok",
         "engine": "onnx",
         "device": processing_device,
+        "selected_device": f"cuda:{selected_cuda_device_id}" if processing_device == "cuda" else "cpu",
+        "gpu_index": selected_cuda_device_id if processing_device == "cuda" else None,
         "requested_device": requested_device,
         "fallback_reason": fallback_reason,
         "lang": default_lang_code,

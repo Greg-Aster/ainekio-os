@@ -611,8 +611,8 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
     if (requestedKokoroDevice !== undefined && requestedKokoroDevice !== 'cpu' && requestedKokoroDevice !== 'cuda' && requestedKokoroDevice !== 'auto') {
       return errorResponse('Kokoro device must be cpu, cuda, or auto', 400);
     }
-    if (requestedWhisperDevice !== undefined && requestedWhisperDevice !== 'cpu' && requestedWhisperDevice !== 'cuda') {
-      return errorResponse('Whisper device must be cpu or cuda', 400);
+    if (requestedWhisperDevice !== undefined && requestedWhisperDevice !== 'cpu' && requestedWhisperDevice !== 'cuda' && requestedWhisperDevice !== 'auto') {
+      return errorResponse('Whisper device must be cpu, cuda, or auto', 400);
     }
 
     const currentKokoroDevice = getVoiceServiceConfig('kokoro').device;

@@ -8,14 +8,17 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import json
+import math
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
 import threading
 import wave
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
@@ -42,6 +45,7 @@ UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
 SMART_TURN_SAMPLE_RATE = 16000
 SMART_TURN_WINDOW_SECONDS = 8
 SMART_TURN_DEFAULT_THRESHOLD = 0.5
+MIN_AUTO_CUDA_FREE_MIB = 1300
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SMART_TURN_ONNX_PATH = Path(
     os.environ.get(
@@ -62,7 +66,7 @@ class ServerConfig:
 
 # Global model state
 model: Optional[WhisperModel] = None
-model_config: dict[str, str] = {}
+model_config: dict[str, Any] = {}
 model_loading = False
 model_ready = False
 model_error: Optional[str] = None
@@ -181,40 +185,260 @@ def _load_smart_turn_model() -> None:
         smart_turn_ready = False
 
 
-def _load_whisper_model(config: ServerConfig) -> None:
-    global model, model_loading, model_ready, model_error
-    device = config.device
-    compute_type = "float16" if device == "cuda" and config.compute_type == "int8" else config.compute_type
-    print(f"⏳ Loading Whisper model '{config.model}' on {device} with {compute_type}...")
+def _is_cuda_oom(error: BaseException) -> bool:
+    message = str(error).lower()
+    return (
+        "outofmemory" in type(error).__name__.lower()
+        or "out of memory" in message
+        or "cudaerrormemoryallocation" in message
+        or "failed to allocate memory" in message
+    )
+
+
+def _filter_visible_gpus(devices: list[dict[str, Any]], raw_visible: Optional[str]) -> list[dict[str, Any]]:
+    ordered = sorted(devices, key=lambda d: d["physical_index"])
+    if raw_visible is None:
+        return [{**dev, "logical_index": pos} for pos, dev in enumerate(ordered)]
+    cleaned = raw_visible.strip().lower()
+    if cleaned in {"", "-1", "none", "void"}:
+        return []
+    visible: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for raw_token in raw_visible.split(","):
+        token = raw_token.strip()
+        if not token:
+            continue
+        if token.lower() in {"-1", "none", "void"}:
+            break
+        matched = None
+        if token.isdigit():
+            idx = int(token)
+            matched = next((d for d in ordered if d["physical_index"] == idx), None)
+        else:
+            low = token.lower()
+            matched = next(
+                (d for d in ordered if d["uuid"] and (d["uuid"].lower() == low or d["uuid"].lower().startswith(low))),
+                None,
+            )
+        if matched is not None and matched["physical_index"] not in seen:
+            seen.add(matched["physical_index"])
+            visible.append({**matched, "logical_index": len(visible)})
+    return visible
+
+
+def _is_ctranslate2_cuda_available() -> bool:
+    try:
+        import ctranslate2
+        return int(ctranslate2.get_cuda_device_count()) > 0
+    except Exception:
+        return False
+
+
+def select_smallest_fit_cuda_device(
+    min_free_mib: int = MIN_AUTO_CUDA_FREE_MIB,
+    *,
+    pin_visibility: bool = False,
+) -> tuple[Optional[int], Optional[int], Optional[str], Optional[float], Optional[str]]:
+    """Select the smallest-fit visible GPU with >= min_free_mib free without opening a CUDA context.
+
+    Returns (runtime_device_index, reported_gpu_index, gpu_uuid, free_mib, fallback_reason).
+    """
+    raw_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw_visible is not None and raw_visible.strip().lower() in {"", "-1", "none", "void"}:
+        return None, None, None, None, "cuda_hidden_by_env"
+
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return None, None, None, None, "no_nvidia_gpu"
+
+    try:
+        gpu_out = subprocess.run(
+            [
+                nvidia_smi,
+                "--query-gpu=index,uuid,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=True,
+        ).stdout.strip()
+    except Exception:
+        return None, None, None, None, "no_nvidia_gpu"
+
+    parsed: list[dict[str, Any]] = []
+    for line in gpu_out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            idx = int(parts[0])
+            uuid = parts[1]
+            total_mib = float(parts[2])
+            free_mib = float(parts[3])
+        except ValueError:
+            continue
+        if idx >= 0 and math.isfinite(total_mib) and math.isfinite(free_mib):
+            parsed.append(
+                {
+                    "physical_index": idx,
+                    "logical_index": idx,
+                    "uuid": uuid,
+                    "total_mib": total_mib,
+                    "free_mib": free_mib,
+                }
+            )
+
+    devices = _filter_visible_gpus(parsed, raw_visible)
+    if not devices:
+        return None, None, None, None, "no_nvidia_gpu"
+
+    qualifying = [d for d in devices if d["free_mib"] >= float(min_free_mib)]
+    if not qualifying:
+        best_free = max((d["free_mib"] for d in devices), default=None)
+        return None, None, None, best_free, "insufficient_free_vram"
+
+    chosen = min(qualifying, key=lambda d: (d["total_mib"], d["free_mib"], -d["physical_index"]))
+    reported_idx = int(chosen["physical_index"]) if raw_visible is None else int(chosen["logical_index"])
+    runtime_idx = int(chosen["logical_index"])
+    if pin_visibility and raw_visible is None:
+        # Pin CUDA_VISIBLE_DEVICES before ctranslate2 initializes CUDA so CTranslate2
+        # never allocates a ~240 MiB primary context on GPU 0 when offloading to GPU 1.
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(chosen["physical_index"])
+        runtime_idx = 0
+
+    if not _is_ctranslate2_cuda_available():
+        return None, None, None, None, "cuda_runtime_unavailable"
+
+    return runtime_idx, reported_idx, str(chosen["uuid"]), float(chosen["free_mib"]), None
+
+
+def _instantiate_whisper_model(
+    model_name: str,
+    *,
+    device: str,
+    compute_type: str,
+    device_index: Optional[int] = None,
+) -> WhisperModel:
+    extra_kwargs: dict[str, Any] = {}
+    if device == "cuda" and device_index is not None:
+        extra_kwargs["device_index"] = int(device_index)
+    try:
+        return WhisperModel(
+            model_name,
+            device=device,
+            compute_type=compute_type,
+            local_files_only=True,
+            **extra_kwargs,
+        )
+    except Exception as local_err:
+        if not _is_local_cache_miss(local_err):
+            raise
+        try:
+            return WhisperModel(model_name, device=device, compute_type=compute_type, **extra_kwargs)
+        except Exception as hub_err:
+            err_text = str(hub_err).lower()
+            if any(tok in err_text for tok in ("401", "unauthorized", "expired", "oauth", "token")):
+                print("⚠ Stored HuggingFace token rejected; retrying anonymous download (use_auth_token=False)...")
+                return WhisperModel(
+                    model_name,
+                    device=device,
+                    compute_type=compute_type,
+                    use_auth_token=False,
+                    **extra_kwargs,
+                )
+            raise
+
+
+def _load_whisper_model(config: ServerConfig, *, pin_visibility: bool = False) -> None:
+    global model, model_config, model_loading, model_ready, model_error
+    requested = config.device
+    fallback_reason: Optional[str] = None
+    runtime_gpu_index: Optional[int] = None
+    reported_gpu_index: Optional[int] = None
+    gpu_uuid: Optional[str] = None
+    free_mib: Optional[float] = None
+
+    if requested == "auto":
+        (
+            runtime_gpu_index,
+            reported_gpu_index,
+            gpu_uuid,
+            free_mib,
+            fallback_reason,
+        ) = select_smallest_fit_cuda_device(pin_visibility=pin_visibility)
+        if runtime_gpu_index is not None:
+            actual_device = "cuda"
+            compute_type = "float16" if config.compute_type == "int8" else config.compute_type
+        else:
+            actual_device = "cpu"
+            compute_type = "int8" if config.compute_type == "float16" else config.compute_type
+        print(
+            "[Whisper Server] "
+            + json.dumps(
+                {
+                    "policy": "auto",
+                    "selected_device": f"cuda:{reported_gpu_index}" if actual_device == "cuda" else "cpu",
+                    "gpu_uuid": gpu_uuid,
+                    "free_mib": round(free_mib, 1) if free_mib is not None else None,
+                    "min_free_mib": MIN_AUTO_CUDA_FREE_MIB,
+                    "fallback_reason": fallback_reason,
+                }
+            )
+        )
+    else:
+        actual_device = requested
+        compute_type = "float16" if actual_device == "cuda" and config.compute_type == "int8" else config.compute_type
+
+    model_config = {
+        "model": config.model,
+        "device": actual_device,
+        "requested_device": requested,
+        "selected_device": (
+            f"cuda:{reported_gpu_index}"
+            if actual_device == "cuda" and reported_gpu_index is not None
+            else actual_device
+        ),
+        "gpu_index": reported_gpu_index,
+        "fallback_reason": fallback_reason,
+        "compute_type": compute_type,
+    }
+    print(f"⏳ Loading Whisper model '{config.model}' on {model_config['selected_device']} with {compute_type}...")
     try:
         try:
-            model = WhisperModel(
+            model = _instantiate_whisper_model(
                 config.model,
-                device=device,
+                device=actual_device,
                 compute_type=compute_type,
-                local_files_only=True,
+                device_index=runtime_gpu_index,
             )
-        except Exception as local_err:
-            if not _is_local_cache_miss(local_err):
+        except Exception as init_err:
+            if requested != "auto" or actual_device != "cuda":
                 raise
-            try:
-                model = WhisperModel(config.model, device=device, compute_type=compute_type)
-            except Exception as hub_err:
-                err_text = str(hub_err).lower()
-                if any(tok in err_text for tok in ("401", "unauthorized", "expired", "oauth", "token")):
-                    print("⚠ Stored HuggingFace token rejected; retrying anonymous download (use_auth_token=False)...")
-                    model = WhisperModel(
-                        config.model,
-                        device=device,
-                        compute_type=compute_type,
-                        use_auth_token=False,
-                    )
-                else:
-                    raise
+            print(f"⚠ Whisper CUDA initialization failed on cuda:{reported_gpu_index} ({init_err}); falling back to CPU int8")
+            actual_device = "cpu"
+            compute_type = "int8"
+            runtime_gpu_index = None
+            reported_gpu_index = None
+            fallback_reason = "cuda_initialization_failed"
+            model_config.update(
+                device="cpu",
+                selected_device="cpu",
+                gpu_index=None,
+                fallback_reason=fallback_reason,
+                compute_type=compute_type,
+            )
+            model = _instantiate_whisper_model(
+                config.model,
+                device="cpu",
+                compute_type=compute_type,
+            )
         _load_smart_turn_model()
         model_error = None
         model_ready = True
-        print(f"✓ Whisper model initialized (model={config.model}, device={device}, compute_type={compute_type})")
+        print(
+            f"✓ Whisper model initialized (model={config.model}, device={model_config['selected_device']}, compute_type={compute_type})"
+        )
     except Exception as e:
         print(f"✗ Failed to load Whisper model: {e}")
         model = None
@@ -234,6 +458,10 @@ def start_model_loading(config: ServerConfig) -> threading.Thread:
     model_config = {
         "model": config.model,
         "device": device,
+        "requested_device": device,
+        "selected_device": device,
+        "gpu_index": None,
+        "fallback_reason": None,
         "compute_type": compute_type,
     }
 
@@ -243,7 +471,7 @@ def start_model_loading(config: ServerConfig) -> threading.Thread:
     model_loading = True
     model_ready = False
 
-    thread = threading.Thread(target=_load_whisper_model, args=(config,), daemon=True)
+    thread = threading.Thread(target=_load_whisper_model, args=(config,), kwargs={"pin_visibility": True}, daemon=True)
     thread.start()
     print("🚀 Whisper server started, model loading in background...")
     return thread
@@ -266,6 +494,10 @@ async def health():
             "status": "ready",
             "model": model_config.get("model", "unknown"),
             "device": model_config.get("device", "unknown"),
+            "requested_device": model_config.get("requested_device", model_config.get("device", "unknown")),
+            "selected_device": model_config.get("selected_device", model_config.get("device", "unknown")),
+            "gpu_index": model_config.get("gpu_index"),
+            "fallback_reason": model_config.get("fallback_reason"),
             "compute_type": model_config.get("compute_type", "unknown"),
             "smart_turn_ready": smart_turn_ready,
         }
@@ -402,18 +634,52 @@ def _transcribe_audio_file(
                 }
 
     # Serialize both model.transcribe and lazy segment iteration against the shared WhisperModel.
+    global model, model_config
     with transcribe_lock:
-        segments, info = model.transcribe(
-            str(final_path),
-            language=language,
-            hotwords=hotwords,
-            beam_size=5,
-            vad_filter=True,
-            vad_parameters=dict(
-                min_silence_duration_ms=400,
-            ),
-        )
-        text_segments = [segment.text.strip() for segment in segments]
+        try:
+            segments, info = model.transcribe(
+                str(final_path),
+                language=language,
+                hotwords=hotwords,
+                beam_size=5,
+                vad_filter=True,
+                vad_parameters=dict(
+                    min_silence_duration_ms=400,
+                ),
+            )
+            text_segments = [segment.text.strip() for segment in segments]
+        except Exception as err:
+            if (
+                model_config.get("requested_device") == "auto"
+                and model_config.get("device") == "cuda"
+                and _is_cuda_oom(err)
+            ):
+                print(f"⚠ Whisper CUDA OOM during transcription ({err}); switching to CPU int8")
+                model = _instantiate_whisper_model(
+                    str(model_config.get("model") or server_config.model),
+                    device="cpu",
+                    compute_type="int8",
+                )
+                model_config.update(
+                    device="cpu",
+                    selected_device="cpu",
+                    gpu_index=None,
+                    fallback_reason="cuda_inference_oom",
+                    compute_type="int8",
+                )
+                segments, info = model.transcribe(
+                    str(final_path),
+                    language=language,
+                    hotwords=hotwords,
+                    beam_size=5,
+                    vad_filter=True,
+                    vad_parameters=dict(
+                        min_silence_duration_ms=400,
+                    ),
+                )
+                text_segments = [segment.text.strip() for segment in segments]
+            else:
+                raise
 
     full_text = " ".join(text_segments)
     payload: dict = {

@@ -6,14 +6,14 @@
       "enabled": true,
       "startOnSystemBoot": true,
       "port": 9882,
-      "device": "cpu",
+      "device": "auto",
       "langCode": "a"
     },
     "whisper": {
       "enabled": true,
       "startOnSystemBoot": true,
       "port": 9883,
-      "device": "cpu",
+      "device": "auto",
       "model": "base.en",
       "computeType": "int8"
     }

@@ -456,11 +456,11 @@ class OnnxStartupTests(unittest.TestCase):
     def test_detect_cuda_contention_distinguishes_training_from_inference_and_vram_pressure(self):
         calls = []
 
-        def fake_run(free_mib_line: str, proc_lines: str):
+        def fake_run(gpu_lines: str, proc_lines: str):
             def runner(cmd, **_kwargs):
                 calls.append(list(cmd))
-                if "--query-gpu=memory.free" in cmd:
-                    return SimpleNamespace(stdout=free_mib_line)
+                if any("--query-gpu=" in arg for arg in cmd):
+                    return SimpleNamespace(stdout=gpu_lines)
                 return SimpleNamespace(stdout=proc_lines)
             return runner
 
@@ -470,19 +470,19 @@ class OnnxStartupTests(unittest.TestCase):
             2003: "/home/greggles/ComfyUI/venv/bin/python /home/greggles/Ainekio/Master/gateway/depth_motion_worker.py",
         }
         proc_table = (
-            "1000, /home/greggles/metahuman/external/kokoro/venv/bin/python3\n"
-            "2001, llama-server\n"
-            "2002, /home/greggles/blender-5.0.0-linux-x64/blender\n"
-            "2003, /home/greggles/ComfyUI/venv/bin/python"
+            "GPU-0, 1000, /home/greggles/metahuman/external/kokoro/venv/bin/python3\n"
+            "GPU-0, 2001, llama-server\n"
+            "GPU-1, 2002, /home/greggles/blender-5.0.0-linux-x64/blender\n"
+            "GPU-1, 2003, /home/greggles/ComfyUI/venv/bin/python"
         )
         calls.clear()
         with patch.object(server.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
              patch.object(server.os, "getpid", return_value=1000), \
              patch.object(server, "_read_process_cmdline", side_effect=lambda pid: cmdlines.get(pid, "")), \
-             patch.object(server.subprocess, "run", side_effect=fake_run("10240", proc_table)):
+             patch.object(server.subprocess, "run", side_effect=fake_run("0, GPU-0, 16376, 10240", proc_table)):
             self.assertIsNone(server.detect_cuda_contention(cuda_already_loaded=True))
             self.assertEqual(len(calls), 1)
-            self.assertIn("--query-compute-apps=pid,process_name", calls[0])
+            self.assertIn("--query-compute-apps=gpu_uuid,pid,process_name", calls[0])
             calls.clear()
             self.assertIsNone(server.detect_cuda_contention(cuda_already_loaded=False))
             self.assertEqual(len(calls), 2)
@@ -494,7 +494,7 @@ class OnnxStartupTests(unittest.TestCase):
              patch.object(
                  server.subprocess,
                  "run",
-                 side_effect=fake_run("8192", "2010, /home/greggles/Ainekio/build/gait-training-env/bin/python"),
+                 side_effect=fake_run("0, GPU-0, 8192, 8192", "GPU-0, 2010, /home/greggles/Ainekio/build/gait-training-env/bin/python"),
              ):
             self.assertIsNone(server.detect_cuda_contention(cuda_already_loaded=False))
             self.assertIsNone(server.detect_cuda_contention(cuda_already_loaded=True))
@@ -507,11 +507,11 @@ class OnnxStartupTests(unittest.TestCase):
              patch.object(
                  server.subprocess,
                  "run",
-                 side_effect=fake_run("8192", "2020, /home/greggles/ComfyUI/venv/bin/python"),
+                 side_effect=fake_run("0, GPU-0, 8192, 8192", "GPU-0, 2020, /home/greggles/ComfyUI/venv/bin/python"),
              ):
             self.assertEqual(server.detect_cuda_contention(cuda_already_loaded=False), "cuda_training_active")
             self.assertEqual(server.detect_cuda_contention(cuda_already_loaded=True), "cuda_training_active")
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 3)
 
         with patch.object(server.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
              patch.object(server.os, "getpid", return_value=1000), \
@@ -519,16 +519,41 @@ class OnnxStartupTests(unittest.TestCase):
              patch.object(
                  server.subprocess,
                  "run",
-                 side_effect=fake_run("8192", "2021, /opt/microduck-training-env/bin/python"),
+                 side_effect=fake_run("0, GPU-0, 8192, 8192", "GPU-0, 2021, /opt/microduck-training-env/bin/python"),
              ):
+            server.selected_cuda_uuid = "GPU-0"
             self.assertEqual(server.detect_cuda_contention(cuda_already_loaded=True), "cuda_training_active")
 
         with patch.object(server.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
              patch.object(server.os, "getpid", return_value=1000), \
              patch.object(server, "_read_process_cmdline", return_value="llama-server"), \
-             patch.object(server.subprocess, "run", side_effect=fake_run("1800", "2001, llama-server")):
+             patch.object(server.subprocess, "run", side_effect=fake_run("0, GPU-0, 8192, 1200", "GPU-0, 2001, llama-server")):
             self.assertEqual(server.detect_cuda_contention(cuda_already_loaded=False), "cuda_memory_pressure")
             self.assertIsNone(server.detect_cuda_contention(cuda_already_loaded=True))
+
+        # Multi-GPU smallest_fit: when GPU 0 (16 GiB) is saturated or running training and GPU 1 (8 GiB)
+        # has >= 1500 MiB free, auto mode selects GPU 1 (device_id=1) with kSameAsRequested arena!
+        dual_gpu_lines = "0, GPU-4080, 16376, 480\n1, GPU-2070, 8192, 4500"
+        with patch.object(server.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+             patch.object(server.os, "getpid", return_value=1000), \
+             patch.object(server, "_read_process_cmdline", return_value="python trainer.py"), \
+             patch.object(server.subprocess, "run", side_effect=fake_run(dual_gpu_lines, "GPU-4080, 3001, python")):
+            self.assertIsNone(server.detect_cuda_contention(cuda_already_loaded=False))
+            self.assertEqual(server.selected_cuda_device_id, 1)
+            self.assertEqual(server.selected_cuda_uuid, "GPU-2070")
+
+        session = Mock()
+        session.get_providers.return_value = ["CUDAExecutionProvider"]
+        with patch.object(server.ort, "get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]), \
+             patch.object(Path, "is_file", return_value=True), \
+             patch.object(server.ort, "InferenceSession", return_value=session) as factory, \
+             patch.object(server.Kokoro, "from_session", return_value="cuda-kokoro"):
+            server.selected_cuda_device_id = 1
+            self.assertEqual(server.load_model("cuda"), "cuda-kokoro")
+        self.assertEqual(
+            factory.call_args.kwargs["providers"],
+            [("CUDAExecutionProvider", {"device_id": 1, "arena_extend_strategy": "kSameAsRequested"})],
+        )
 
     def test_unavailable_cuda_is_not_silently_replaced_with_cpu(self):
         with patch.object(server.ort, "get_available_providers", return_value=["CPUExecutionProvider"]):
