@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import test from 'node:test'
 import vm from 'node:vm'
@@ -10,11 +10,34 @@ import { parseTrainingDataSettings } from '@metahuman/core/training-schema'
 import { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL } from '@metahuman/core/model-defaults'
 import { readJsonSafe } from '../lib/client/api-config.js'
 
-const component = readFileSync(new URL('./TrainingWizard.svelte', import.meta.url), 'utf8')
+const componentUrl = new URL('./TrainingWizard.svelte', import.meta.url)
+const subDirUrl = new URL('./training-wizard/', import.meta.url)
+const dataControlsUrl = new URL('./TrainingDataControls.svelte', import.meta.url)
+const component = readFileSync(componentUrl, 'utf8')
+const subFiles = readdirSync(subDirUrl).sort()
+const svelteSources = [
+  component,
+  ...subFiles.filter(name => name.endsWith('.svelte')).map(name => readFileSync(new URL(name, subDirUrl), 'utf8')),
+]
+const allSources = [
+  component,
+  ...subFiles.map(name => readFileSync(new URL(name, subDirUrl), 'utf8')),
+].join('\n')
 const scriptText = component.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1]
 const script = ts.createSourceFile('TrainingWizard.ts', scriptText, ts.ScriptTarget.Latest, true)
 const transpile = (code: string) => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
 const componentRequire = createRequire(import.meta.url)
+const helperGlobals: Record<string, unknown> = {}
+for (const node of script.statements) {
+  if (!ts.isImportDeclaration(node) || node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword) continue
+  const spec = (node.moduleSpecifier as ts.StringLiteral).text
+  if (!spec.startsWith('./training-wizard/') || spec.endsWith('.svelte')) continue
+  const mod = componentRequire(spec)
+  const bindings = node.importClause?.namedBindings
+  if (bindings && ts.isNamedImports(bindings)) {
+    for (const el of bindings.elements) if (!el.isTypeOnly) helperGlobals[el.name.text] = mod[(el.propertyName ?? el.name).text]
+  }
+}
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
 const stats = { totalMemories: 10, selection: { trainingSamples: 4, evaluationSamples: 1 } }
 type Call = { url: string; options?: RequestInit }
@@ -54,7 +77,7 @@ function fixture(respond: (call: Call) => Response | Promise<Response> = call =>
       streamUsers = Math.max(0, streamUsers - 1)
     }
   }
-  const context = vm.createContext({ parseTrainingDataSettings, DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL,
+  const context = vm.createContext({ ...helperGlobals, parseTrainingDataSettings, DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL,
     AbortController, AbortSignal, URLSearchParams, readJsonSafe,
     currentUserStore: writable({ id: 'u1', username: 'fixture-user', role: 'owner' }),
     trainingStreamSnapshot: streamSnapshot,
@@ -80,6 +103,34 @@ function fixture(respond: (call: Call) => Response | Promise<Response> = call =>
     snapshot: (expression: string) => JSON.parse(vm.runInContext(`JSON.stringify(${expression})`, context)) }
 }
 
+function compileSvelteServer(fileUrl: URL, deps: Record<string, unknown>, sourceOverride?: string): any {
+  const compiled = compile(sourceOverride ?? readFileSync(fileUrl, 'utf8'), { filename: fileUrl.pathname, generate: 'server' }).js.code
+  const code = ts.transpileModule(compiled, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
+  const mod = { exports: {} as any }
+  const localReq = createRequire(fileUrl)
+  const ctx = vm.createContext({
+    module: mod,
+    exports: mod.exports,
+    AbortController,
+    AbortSignal,
+    URLSearchParams,
+    require: (id: string) => {
+      if (Object.hasOwn(deps, id)) return deps[id]
+      if (id.startsWith('.')) {
+        const resolved = new URL(id, fileUrl)
+        if (resolved.href === dataControlsUrl.href) {
+          return { default() { assert.fail('the data-controls child is not mounted at the RunPod step') } }
+        }
+        if (Object.hasOwn(deps, resolved.href)) return deps[resolved.href]
+        if (id.endsWith('.svelte')) return compileSvelteServer(resolved, deps)
+      }
+      return localReq(id)
+    },
+  })
+  vm.runInContext(code, ctx)
+  return mod.exports
+}
+
 function renderWizard(values: Record<string, unknown> = { currentStep: 2, selectedMethod: 'remote-lora' },
   respond: () => Response = () => { assert.fail('rendering must not request training services') },
   currentUser: { id: string; username: string; role: string } | null = { id: 'u1', username: 'fixture-user', role: 'owner' }): string {
@@ -91,41 +142,41 @@ function renderWizard(values: Record<string, unknown> = { currentStep: 2, select
       source = source.slice(0, offset + node.initializer.getStart(script)) + JSON.stringify(values[node.name.getText(script)]) + source.slice(offset + node.initializer.end)
     }
   }
-  const code = ts.transpileModule(compile(source, { filename: 'TrainingWizard.svelte', generate: 'server' }).js.code,
-    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
-  const context = vm.createContext({ exports: {}, AbortController, AbortSignal, URLSearchParams, require: (id: string) => id === 'svelte' ? { onMount() {}, createEventDispatcher: () => () => {} }
-    : id === '../lib/client/api-config' ? { apiFetch: respond, readJsonSafe }
-    : id === '../stores/navigation' ? { currentUserStore: writable(currentUser) }
-    : id === '../lib/stores/training-stream' ? {
+  const deps: Record<string, unknown> = {
+    svelte: { onMount() {}, createEventDispatcher: () => () => {} },
+    '@metahuman/core/training-schema': { parseTrainingDataSettings },
+    '@metahuman/core/model-defaults': { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL },
+    [new URL('../lib/client/api-config', componentUrl).href]: { apiFetch: respond, readJsonSafe },
+    [new URL('../stores/navigation', componentUrl).href]: { currentUserStore: writable(currentUser) },
+    [new URL('../lib/stores/training-stream', componentUrl).href]: {
       trainingStreamSnapshot: writable(null),
       trainingStreamConnection: writable('idle'),
       trainingStreamError: writable(null),
       useTrainingStream: () => () => {},
       reconnectTrainingStream: () => {},
-    }
-    : id === '@metahuman/core/training-schema' ? { parseTrainingDataSettings }
-    : id === '@metahuman/core/model-defaults' ? { DEFAULT_TRAINING_MODEL, DEFAULT_FULL_TRAINING_MODEL }
-    : id === './TrainingDataControls.svelte' ? { default() { assert.fail('the data-controls child is not mounted at the RunPod step') } }
-    : componentRequire(id) })
-  vm.runInContext(code, context)
-  return componentRequire('svelte/server').render(context.exports.default).body
+    },
+  }
+  return componentRequire('svelte/server').render(compileSvelteServer(componentUrl, deps, source).default).body
 }
 
 function inputHandler(id: string, event = 'input'): string {
   let handler = ''
-  function visit(node: any) {
-    if (!node || typeof node !== 'object') return
-    if (node.attributes?.some((attribute: any) => attribute.name === 'id' && attribute.value?.[0]?.data === id)
-      || (event === 'click' && node.name === 'button' && component.slice(node.start, node.end).includes(id))) {
-      const directive = node.attributes.find((attribute: any) => attribute.type === 'OnDirective' && attribute.name === event)
-      if (directive) handler = component.slice(directive.expression.start, directive.expression.end)
+  for (const src of svelteSources) {
+    function visit(node: any) {
+      if (!node || typeof node !== 'object') return
+      if (node.attributes?.some((attribute: any) => attribute.name === 'id' && attribute.value?.[0]?.data === id)
+        || (event === 'click' && node.name === 'button' && src.slice(node.start, node.end).includes(id))) {
+        const directive = node.attributes.find((attribute: any) => attribute.type === 'OnDirective' && attribute.name === event)
+        if (directive) handler = src.slice(directive.expression.start, directive.expression.end)
+      }
+      for (const value of Object.values(node)) {
+        if (Array.isArray(value)) value.forEach(visit)
+        else if (value && typeof value === 'object') visit(value)
+      }
     }
-    for (const value of Object.values(node)) {
-      if (Array.isArray(value)) value.forEach(visit)
-      else if (value && typeof value === 'object') visit(value)
-    }
+    visit(parse(src, { modern: true }))
+    if (handler) break
   }
-  visit(parse(component, { modern: true }))
   assert.ok(handler, `${id} must attribute the actual ${event} event`)
   return transpile(`(${handler})();`)
 }
@@ -596,7 +647,7 @@ test('Step 3 dataset window toggles refresh datasetStats and Step 5 renders cust
   }, undefined, { id: 'u1', username: 'owner-from-store', role: 'owner' })
   assert.match(html, /NVIDIA L40S Custom/)
   assert.match(html, /--username owner-from-store/)
-  assert.doesNotMatch(component, /filteredBaseModels|No active training/)
+  assert.doesNotMatch(allSources, /filteredBaseModels|No active training/)
 
   // Safe clipboard helper: missing clipboard API reports fallback notice cleanly.
   await f.run("copyTerminalCommand('pnpm exec tsx fixture')")
