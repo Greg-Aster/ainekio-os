@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -10,12 +10,29 @@ import { readJsonSafe } from '../lib/client/api-config.js';
 import { readServerEvents } from '../lib/client/sse';
 
 const componentRequire = createRequire(import.meta.url);
-const component = readFileSync(new URL('./AgencyDashboard.svelte', import.meta.url), 'utf8');
+const componentUrl = new URL('./AgencyDashboard.svelte', import.meta.url);
+const subDirUrl = new URL('./agency-dashboard/', import.meta.url);
+const component = readFileSync(componentUrl, 'utf8');
+const subFiles = readdirSync(subDirUrl).sort();
+const allSources = [component, ...subFiles.map(name => readFileSync(new URL(name, subDirUrl), 'utf8'))].join('\n');
+const allTemplateMarkup = [component, ...subFiles.filter(name => name.endsWith('.svelte')).map(name => readFileSync(new URL(name, subDirUrl), 'utf8'))]
+  .map(src => src.split('</script>')[1] || '').join('\n');
 const ast = ts.createSourceFile('AgencyDashboard.ts', component.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1], ts.ScriptTarget.Latest, true);
 const transpile = (code: string) => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const handlers = ast.statements.filter(ts.isFunctionDeclaration).map(node => node.getText(ast)).join('\n');
+const helperGlobals: Record<string, unknown> = {};
+for (const node of ast.statements) {
+  if (!ts.isImportDeclaration(node) || node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
+  const spec = (node.moduleSpecifier as ts.StringLiteral).text;
+  if (!spec.startsWith('./agency-dashboard/') || spec.endsWith('.svelte')) continue;
+  const mod = componentRequire(spec);
+  const bindings = node.importClause?.namedBindings;
+  if (bindings && ts.isNamedImports(bindings)) {
+    for (const el of bindings.elements) if (!el.isTypeOnly) helperGlobals[el.name.text] = mod[(el.propertyName ?? el.name).text];
+  }
+}
 function dashboard(extra: Record<string, unknown> = {}) {
-  const state = vm.createContext({ AbortController, URLSearchParams, console, readServerEvents, readJsonSafe,
+  const state = vm.createContext({ ...helperGlobals, AbortController, URLSearchParams, console, readServerEvents, readJsonSafe,
     $isOwner: true,
     streamObservation: new AbortController(), listRead: null, executionRead: null, operationRead: null,
     agentProcessingId: null, processingId: null, agentOperation: null,
@@ -269,11 +286,11 @@ test('saving Agency settings preserves edits made while the request is in flight
 });
 
 test('outcome review uses POST + readServerEvents, preserves stream errors without clobbering, and removes EventSource', async () => {
-  assert.doesNotMatch(component, /\bapiEventSource\b/, 'AgencyDashboard must not import or use GET apiEventSource');
-  assert.doesNotMatch(component, /\bstreamEventSource\b/, 'dead streamEventSource state must be removed');
-  assert.doesNotMatch(component, /\.json\(/, 'AgencyDashboard must use readJsonSafe instead of raw .json()');
-  assert.doesNotMatch(component, /\bsetInterval\b/, 'AgencyDashboard must not use setInterval polling');
-  assert.doesNotMatch(component, /\{@html\b|innerHTML/, 'AgencyDashboard must not use HTML sinks');
+  assert.doesNotMatch(allSources, /\bapiEventSource\b/, 'AgencyDashboard must not import or use GET apiEventSource');
+  assert.doesNotMatch(allSources, /\bstreamEventSource\b/, 'dead streamEventSource state must be removed');
+  assert.doesNotMatch(allSources, /\.json\(/, 'AgencyDashboard must use readJsonSafe instead of raw .json()');
+  assert.doesNotMatch(allSources, /\bsetInterval\b/, 'AgencyDashboard must not use setInterval polling');
+  assert.doesNotMatch(allSources, /\{@html\b|innerHTML/, 'AgencyDashboard must not use HTML sinks');
 
   const requests: Array<{ url: string; method?: string; hasSignal: boolean }> = [];
   let reloads = 0;
@@ -429,9 +446,20 @@ test('dead minStrength/reinforcementBoost fields are stripped from config payloa
   assert.equal(saveState.clampPercent(Number.POSITIVE_INFINITY), 0);
 
   // Template verification via real Svelte SSR compilation
-  const templateMarkup = component.split('</script>')[1] || '';
-  assert.doesNotMatch(templateMarkup, /minStrength|reinforcementBoost|Minimum strength|Reinforcement boost/, 'dead decay config inputs must be removed from AgencyDashboard.svelte template');
+  assert.doesNotMatch(allTemplateMarkup, /minStrength|reinforcementBoost|Minimum strength|Reinforcement boost/, 'dead decay config inputs must be removed from AgencyDashboard.svelte template');
   const { render } = componentRequire('svelte/server');
+  function compileSvelteServer(fileUrl: URL, deps: Record<string, unknown>, sourceOverride?: string): any {
+    const compiled = compile(sourceOverride ?? readFileSync(fileUrl, 'utf8'), { filename: fileUrl.pathname, generate: 'server' }).js.code;
+    const code = ts.transpileModule(compiled, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+    const mod = { exports: {} as any };
+    const localReq = createRequire(fileUrl);
+    const ctx = vm.createContext({
+      AbortController, __renderState: deps.__renderState, module: mod, exports: mod.exports,
+      require: (id: string) => Object.hasOwn(deps, id) ? deps[id] : (id.startsWith('.') && id.endsWith('.svelte') ? compileSvelteServer(new URL(id, fileUrl), deps) : localReq(id)),
+    });
+    vm.runInContext(code, ctx);
+    return mod.exports;
+  }
   function renderAgency(owner: boolean, initialState: Record<string, unknown> = {}) {
     let source = component;
     const match = source.match(/<script\b[^>]*>([\s\S]*?)<\/script>/)!;
@@ -448,9 +476,8 @@ test('dead minStrength/reinforcementBoost fields are stripped from config payloa
     for (const edit of edits.sort((a, b) => b.start - a.start)) {
       source = source.slice(0, edit.start) + edit.value + source.slice(edit.end);
     }
-    const compiled = compile(source, { filename: 'AgencyDashboard.svelte', generate: 'server' }).js.code;
-    const code = ts.transpileModule(compiled, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
     const deps: Record<string, unknown> = {
+      __renderState: initialState,
       svelte: { ...componentRequire('svelte'), onMount() {}, onDestroy() {} },
       'svelte/transition': { slide: () => ({}) },
       '../stores/security-policy': { isOwner: writable(owner) },
@@ -458,9 +485,7 @@ test('dead minStrength/reinforcementBoost fields are stripped from config payloa
       '../lib/client/sse': { readServerEvents },
       '../lib/stores/work-coordinator': { coordinatorSnapshot: writable(null), coordinatorConnection: writable('live'), coordinatorError: writable(''), useWorkCoordinator: () => () => {} },
     };
-    const ctx = vm.createContext({ AbortController, __renderState: initialState, exports: {}, require: (id: string) => Object.hasOwn(deps, id) ? deps[id] : componentRequire(id) });
-    vm.runInContext(code, ctx);
-    return render(ctx.exports.default).body as string;
+    return render(compileSvelteServer(componentUrl, deps, source).default).body as string;
   }
 
   const guestHtml = renderAgency(false, { loading: false });
