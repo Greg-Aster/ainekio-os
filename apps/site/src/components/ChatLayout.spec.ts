@@ -606,7 +606,7 @@ function bindRelativeHelperImports(ast: ts.SourceFile, baseUrl: URL, target: Rec
   for (const node of ast.statements) {
     if (!ts.isImportDeclaration(node) || node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
     const spec = (node.moduleSpecifier as ts.StringLiteral).text;
-    if (!spec.startsWith('./server-status/') || spec.endsWith('.svelte')) continue;
+    if ((!spec.startsWith('./server-status/') && !spec.startsWith('./chat-interface/')) || spec.endsWith('.svelte')) continue;
     const mod = createRequire(baseUrl)(spec);
     const bindings = node.importClause?.namedBindings;
     if (bindings && ts.isNamedImports(bindings)) {
@@ -956,7 +956,7 @@ function renderedComponent(file: string, dependencies: Record<string, unknown>, 
   } }).outputText;
   const context = vm.createContext({ ...globals, __renderState: initialState, exports: {}, require: (id: string) => {
     if (Object.hasOwn(dependencies, id)) return dependencies[id];
-    if (id.startsWith('./server-status/') && id.endsWith('.svelte')) {
+    if ((id.startsWith('./server-status/') || id.startsWith('./chat-interface/')) && id.endsWith('.svelte')) {
       return compileServerStatusSubcomponent(new URL(id, rootUrl), dependencies, globals, rootUrl);
     }
     return componentRequire(id);
@@ -2737,8 +2737,10 @@ test('ChatInterface renders read-only System empty state cleanly and hides owner
 
   // Verify empty read-only System view template gates inner-dialogue welcome copy and starter buttons on composeTarget.
   const chatSource = read('./ChatInterface.svelte');
-  assert.match(chatSource, /System and Robot buffer events will appear here/);
-  assert.match(chatSource, /\{#if composeTarget\}\s*<div class="welcome-suggestions">/);
+  const welcomeSource = read('./chat-interface/ChatWelcomeScreen.svelte');
+  assert.match(chatSource, /<ChatWelcomeScreen\b[\s\S]*?\{selectedViews\}[\s\S]*?\{composeTarget\}/);
+  assert.match(welcomeSource, /System and Robot buffer events will appear here/);
+  assert.match(welcomeSource, /\{#if composeTarget\}\s*<div class="welcome-suggestions">/);
 });
 
 test('Slice 4 RBAC gating: LeftSidebar, CenterContent, ServerStatus, MoodAgentSettings, ActiveOperatorDashboard and CuriosityCard enforce owner/guest boundaries', async () => {

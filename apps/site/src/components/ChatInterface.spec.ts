@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import test from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
@@ -9,9 +10,28 @@ import { projectBufferFeed, receiveLiveConversation, replaceBufferSlice } from '
 import { useMessages } from '../lib/client/composables/useMessages.js'
 import { buildPersonaChatPayload, buildResponsePipelineRequestBody, responsePipelineCardTypeForReply, parseConversationStreamEvent } from '../lib/client/conversation-transport.js'
 
-const chat = readFileSync(new URL('./ChatInterface.svelte', import.meta.url), 'utf8')
+const chatUrl = new URL('./ChatInterface.svelte', import.meta.url)
+const chat = readFileSync(chatUrl, 'utf8')
+const chatHeader = readFileSync(new URL('./chat-interface/ChatHeaderControls.svelte', import.meta.url), 'utf8')
+const chatComposer = readFileSync(new URL('./chat-interface/ChatComposerPanel.svelte', import.meta.url), 'utf8')
 const script = ts.createSourceFile('ChatInterface.ts', chat.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1], ts.ScriptTarget.Latest, true)
 const transpile = (code: string) => ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+
+function bindRelativeHelperImports(ast: ts.SourceFile, baseUrl: URL, target: Record<string, unknown>) {
+  const localRequire = createRequire(baseUrl)
+  for (const node of ast.statements) {
+    if (!ts.isImportDeclaration(node) || node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword) continue
+    const spec = (node.moduleSpecifier as ts.StringLiteral).text
+    if (!spec.startsWith('./chat-interface/') || spec.endsWith('.svelte')) continue
+    const mod = localRequire(spec)
+    const bindings = node.importClause?.namedBindings
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        if (!el.isTypeOnly) target[el.name.text] = mod[(el.propertyName ?? el.name).text]
+      }
+    }
+  }
+}
 const names = [
   'isGuestOrAnonymousSession',
   'detachEventSource',
@@ -57,7 +77,9 @@ function fixture(terminalSelected = false, overrides: Record<string, any> = {}) 
   let state: vm.Context
   const messagesApi = useMessages({ getMode: () => vm.runInContext("composeTarget ?? 'conversation'", state) })
   const messages = messagesApi.messages
-  state = vm.createContext({ terminalSelected, bufferStream: null,
+  const helperGlobals: Record<string, unknown> = {}
+  bindRelativeHelperImports(script, chatUrl, helperGlobals)
+  state = vm.createContext({ ...helperGlobals, terminalSelected, bufferStream: null,
     availableComposeOptions: [], showComposeSelector: false, $isOwner: true,
     $canWriteMemory: true,
     $policyStore: { role: 'owner', mode: 'dual', canWriteMemory: true },
@@ -197,10 +219,12 @@ test('single System view has no implicit Conversation write path', async () => {
 test('the template binds the shared TerminalChat, tab selection, compose choices and read-only input', () => {
   assert.match(chat, /import TerminalChat from ['"]\.\/terminal\/TerminalChat\.svelte['"];/)
   assert.equal((chat.match(/<TerminalChat\b/g) || []).length, 1)
-  assert.match(chat, /\{#if showComposeSelector\}/)
-  assert.match(chat, /\{#each availableComposeOptions as option\}/)
-  assert.match(chat, /readOnly=\{!composeTarget\}/)
-  for (const view of ['conversation', 'inner', 'system', 'terminal']) assert.ok(chat.includes(`toggleView('${view}')`))
+  assert.match(chat, /<ChatHeaderControls\b[\s\S]*?onToggleView=\{toggleView\}/)
+  assert.match(chat, /<ChatComposerPanel\b[\s\S]*?\{composeTarget\}[\s\S]*?\{showComposeSelector\}[\s\S]*?\{availableComposeOptions\}/)
+  assert.match(chatComposer, /\{#if showComposeSelector\}/)
+  assert.match(chatComposer, /\{#each availableComposeOptions as option\}/)
+  assert.match(chatComposer, /readOnly=\{!composeTarget\}/)
+  for (const view of ['conversation', 'inner', 'system', 'terminal']) assert.ok(chatHeader.includes(`onToggleView('${view}')`))
 })
 
 test('terminal clear uses its buffer owner, preserves other histories and retains messages on failure', async () => {
@@ -597,7 +621,10 @@ test('ChatInterface onDestroy calls ttsApi.cleanup() and guards post-await speec
   let micCleaned = 0
   let activityCleared = 0
   const openStream = { closed: false, onopen: () => {}, onmessage: () => {}, onerror: () => {}, close() { this.closed = true } }
+  const destroyHelpers: Record<string, unknown> = {}
+  bindRelativeHelperImports(script, chatUrl, destroyHelpers)
   const ctx = vm.createContext({
+    ...destroyHelpers,
     onDestroy: (cb: () => void) => { destroyCb = cb },
     isComponentMounted: true,
     speechPrefRead: { abort() {} },

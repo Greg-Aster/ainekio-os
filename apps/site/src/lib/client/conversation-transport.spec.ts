@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
@@ -43,9 +44,24 @@ test('response pipeline routing is limited to stateful card interactions', () =>
 });
 
 test('all chat task observers retain answers through reconnect and end on actual terminal events, including handoff without answer', () => {
-  const component = readFileSync(new URL('../../components/ChatInterface.svelte', import.meta.url), 'utf8');
+  const componentUrl = new URL('../../components/ChatInterface.svelte', import.meta.url);
+  const component = readFileSync(componentUrl, 'utf8');
   const source = /<script[^>]*>([\s\S]*?)<\/script>/.exec(component)![1];
   const ast = ts.createSourceFile('chat.ts', source, ts.ScriptTarget.ES2022, true);
+  const helperBindings: Record<string, unknown> = {};
+  const localRequire = createRequire(componentUrl);
+  for (const node of ast.statements) {
+    if (!ts.isImportDeclaration(node) || node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
+    const spec = (node.moduleSpecifier as ts.StringLiteral).text;
+    if (!spec.startsWith('./chat-interface/') || spec.endsWith('.svelte')) continue;
+    const mod = localRequire(spec);
+    const bindings = node.importClause?.namedBindings;
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        if (!el.isTypeOnly) helperBindings[el.name.text] = mod[(el.propertyName ?? el.name).text];
+      }
+    }
+  }
   const handlers = ast.statements.filter(node => ts.isFunctionDeclaration(node)
     && ['openChatTaskStream', 'showChatError'].includes(node.name!.text));
   assert.equal(handlers.length, 2);
@@ -54,7 +70,7 @@ test('all chat task observers retain answers through reconnect and end on actual
       const answers: any[][] = [], errors: string[] = [];
       const stream = { closed: false, readyState: 0, close() { this.closed = true; },
         onopen() {}, onerror() {}, onmessage(_event: { data: string }) {} };
-      const state: any = { isComponentMounted: true, loading: false, activeChatTaskId: null,
+      const state: any = { ...helperBindings, isComponentMounted: true, loading: false, activeChatTaskId: null,
         activeDurableExecutionId: null,
         clearEpochs: { conversation: 0, inner: 0, terminal: 0 },
         queuedChatStreams: new Map(), queuedChatStreamTargets: new Map(), reasoningStages: [], EventSource: { CLOSED: 2 },

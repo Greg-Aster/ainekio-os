@@ -843,42 +843,6 @@
       "message": "file exceeds 600 lines"
     },
     {
-      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/components/ChatInterface.svelte",
-      "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/components/ChatInterface.svelte",
-      "message": "file exceeds 1200 lines"
-    },
-    {
-      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 1400 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/components/ChatInterface.svelte",
-      "message": "file exceeds 1400 lines"
-    },
-    {
-      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 1600 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/components/ChatInterface.svelte",
-      "message": "file exceeds 1600 lines"
-    },
-    {
-      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/components/ChatInterface.svelte",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:apps/site/src/components/ChatInterface.svelte:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/components/ChatInterface.svelte",
-      "message": "file exceeds 800 lines"
-    },
-    {
       "id": "max-file-lines:apps/site/src/components/ChatLayout.svelte:file exceeds 600 lines",
       "rule": "max-file-lines",
       "file": "apps/site/src/components/ChatLayout.svelte",

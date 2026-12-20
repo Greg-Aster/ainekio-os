@@ -106,7 +106,26 @@ test('Trigger Manager views release one shared subscription and their presentati
   }
 });
 
-function functions(name: string, names: string[]) {
+function bindComponentHelperImports(name: string, target: vm.Context) {
+  const componentUrl = new URL(`../../components/${name}.svelte`, import.meta.url);
+  const ast = component(name);
+  const localRequire = createRequire(componentUrl);
+  for (const node of ast.statements) {
+    if (!ts.isImportDeclaration(node) || node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
+    const spec = (node.moduleSpecifier as ts.StringLiteral).text;
+    if (!spec.startsWith('./chat-interface/') || spec.endsWith('.svelte')) continue;
+    const mod = localRequire(spec);
+    const bindings = node.importClause?.namedBindings;
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        if (!el.isTypeOnly) (target as Record<string, unknown>)[el.name.text] = mod[(el.propertyName ?? el.name).text];
+      }
+    }
+  }
+}
+
+function functions(name: string, names: string[], target?: vm.Context) {
+  if (target) bindComponentHelperImports(name, target);
   const ast = component(name);
   return ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name!.text))
     .map(node => node.getText(ast)).join('\n');
@@ -540,7 +559,7 @@ test('buffer reconnect and teardown preserve speech and Queue; network errors do
   const speech = sources.at(-1)!;
   context.connectQueueStream();
   assert.equal(sources.length, 2, 'speech connects once');
-  run(functions('ChatInterface', ['isGuestOrAnonymousSession', 'detachEventSource', 'probeSessionAfterBufferClose', 'connectMultipleBufferStreams', 'disconnectAllBufferStreams']), context);
+  run(functions('ChatInterface', ['isGuestOrAnonymousSession', 'detachEventSource', 'probeSessionAfterBufferClose', 'connectMultipleBufferStreams', 'disconnectAllBufferStreams'], context), context);
   context.connectMultipleBufferStreams();
   assert.equal(sources.filter(source => source.readyState !== 2).length, 3);
   const firstBuffers = sources.slice(2);
