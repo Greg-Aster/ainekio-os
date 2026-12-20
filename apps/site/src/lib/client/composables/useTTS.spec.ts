@@ -216,8 +216,16 @@ try {
   let batchHits = 0;
   let streamHits = 0;
   let settingsFetches = 0;
-  globalThis.fetch = async (input) => {
+  const reportedPlaybackStates: Array<{ action: string; active: boolean; timestamp: string }> = [];
+  globalThis.fetch = async (input, init) => {
     const url = String(input);
+    if (url.endsWith('/api/tts-queue-delivery')) {
+      const payload = JSON.parse(String(init?.body ?? '{}'));
+      if (payload.action === 'playback_state') {
+        reportedPlaybackStates.push(payload);
+      }
+      return Response.json({ accepted: true });
+    }
     if (url.endsWith('/api/voice-settings')) {
       settingsFetches += 1;
       return Response.json({ provider: currentProvider });
@@ -256,6 +264,46 @@ try {
   assert.equal(await ttsApi.speak('Batch after provider switched to Piper.'), 'completed');
   assert.ok(settingsFetches > fetchesBefore, 'voice-settings-updated must invalidate cached voice provider');
   assert.equal(batchHits, 1, 'next speak() must route to Piper batch endpoint');
+  assert.deepEqual(
+    reportedPlaybackStates.map(entry => entry.active),
+    [true, false],
+    'batch Web Audio playback must report active=true on start and active=false on completion to /api/tts-queue-delivery',
+  );
+
+  reportedPlaybackStates.length = 0;
+  currentProvider = 'kokoro';
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/api/tts-queue-delivery')) {
+      const payload = JSON.parse(String(init?.body ?? '{}'));
+      if (payload.action === 'playback_state') reportedPlaybackStates.push(payload);
+      return Response.json({ accepted: true });
+    }
+    if (url.endsWith('/api/voice-settings')) return Response.json({ provider: 'kokoro' });
+    if (url.endsWith('/api/tts-stream')) {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(
+            'data: {"chunk_index":0,"total_sentences":1,"audio_base64":"AQ==","is_final":true}\n\n',
+          ));
+          controller.enqueue(new TextEncoder().encode(
+            'data: {"event":"complete","total_chunks":1}\n\n',
+          ));
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json({});
+  };
+  ttsApi.refreshVoiceSettings();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await ttsApi.speak('Streamed Kokoro speech reports playback transitions.', { streaming: true }), 'completed');
+  assert.deepEqual(
+    reportedPlaybackStates.map(entry => entry.active),
+    [true, false],
+    'streaming Web Audio playback must report active=true on first scheduled chunk and active=false on completion',
+  );
 
   // Verify speakText settles via resumeAudioContextWithTimeout when AudioContext stays suspended.
   ttsApi.cleanup();

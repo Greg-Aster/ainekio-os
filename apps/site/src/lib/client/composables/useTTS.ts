@@ -199,9 +199,32 @@ function createTTS() {
   let localPlaying = false;
   let externalSpeaking = false;
 
+  function reportLocalPlaybackState(active: boolean): void {
+    if (typeof window === 'undefined' || typeof globalThis.fetch !== 'function') return;
+    try {
+      void Promise.resolve(
+        apiFetch('/api/tts-queue-delivery', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'playback_state',
+            active,
+            timestamp: new Date().toISOString(),
+          }),
+        }),
+      ).catch(() => {});
+    } catch {
+      // Telemetry reporting must never interrupt Web Audio playback.
+    }
+  }
+
   function setLocalPlaying(active: boolean): void {
+    const changed = localPlaying !== active;
     localPlaying = active;
     isPlaying.set(localPlaying || externalSpeaking);
+    if (changed) {
+      reportLocalPlaybackState(active);
+    }
   }
 
   function setExternalSpeechActive(active: boolean): void {
