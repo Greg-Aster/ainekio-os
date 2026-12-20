@@ -602,19 +602,36 @@ test('Sync Manager keeps selected Profile Sync arguments and displays the actual
   assert.match(render(syncingScreen, { props: { isOpen: true } }).body, /Stop waiting/);
 });
 
+function bindRelativeHelperImports(ast: ts.SourceFile, baseUrl: URL, target: Record<string, unknown>) {
+  for (const node of ast.statements) {
+    if (!ts.isImportDeclaration(node) || node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
+    const spec = (node.moduleSpecifier as ts.StringLiteral).text;
+    if (!spec.startsWith('./server-status/') || spec.endsWith('.svelte')) continue;
+    const mod = createRequire(baseUrl)(spec);
+    const bindings = node.importClause?.namedBindings;
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        if (!el.isTypeOnly) target[el.name.text] = mod[(el.propertyName ?? el.name).text];
+      }
+    }
+  }
+}
+
 function editorFixture(name: string, fetcher: (url: string, options?: RequestInit) => Promise<Response>, dependencies: Record<string, unknown> = {}) {
+  const fileUrl = new URL(`./${name}.svelte`, import.meta.url);
   const component = read(`./${name}.svelte`);
   const source = ts.createSourceFile(`${name}.ts`, component.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1], ts.ScriptTarget.Latest, true);
   const cleanup: (() => void)[] = [];
   const events: { name: string; detail: unknown }[] = [];
   const requests: { url: string; options?: RequestInit }[] = [];
   let mounted!: () => unknown;
-  const context = vm.createContext({ AbortController, AbortSignal, Error, console, confirm: () => true, readJsonSafe,
+  const baseGlobals: Record<string, unknown> = { AbortController, AbortSignal, Error, console, confirm: () => true, readJsonSafe,
     createEventDispatcher: () => (name: string, detail: unknown) => events.push({ name, detail }),
     onMount: (callback: typeof mounted) => { mounted = callback; }, onDestroy: (callback: () => void) => cleanup.push(callback),
     apiFetch: (url: string, options?: RequestInit) => { requests.push({ url, options }); return fetcher(url, options); },
-    ...dependencies,
-  });
+  };
+  bindRelativeHelperImports(source, fileUrl, baseGlobals);
+  const context = vm.createContext({ ...baseGlobals, ...dependencies });
   vm.runInContext(transpile(source.statements.filter(node => !ts.isImportDeclaration(node) && !ts.isLabeledStatement(node))
     .map(node => node.getText(source).replace(/^export\s+/, '')).join('\n')), context);
   return { requests, events, run: (code: string) => vm.runInContext(code, context),
@@ -882,7 +899,36 @@ test('Agent Monitor offers service controls for registered running services and 
 
 // Compile the real Svelte templates and render them with isolated stores and
 // child components. This checks visible output and child admission, not CSS text.
+function compileServerStatusSubcomponent(childUrl: URL, parentDeps: Record<string, unknown>, globals: Record<string, unknown>, rootUrl: URL) {
+  const source = readFileSync(childUrl, 'utf8');
+  const compiled = compile(source, { filename: childUrl.pathname, generate: 'server' }).js.code;
+  const code = ts.transpileModule(compiled, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const localRequire = createRequire(childUrl);
+  const childCtx = vm.createContext({
+    ...globals,
+    exports: {},
+    require: (spec: string) => {
+      if (Object.hasOwn(parentDeps, spec)) return parentDeps[spec];
+      if (spec.startsWith('../')) {
+        const parentRel = spec.slice(3);
+        if (Object.hasOwn(parentDeps, parentRel)) return parentDeps[parentRel];
+        for (const key of Object.keys(parentDeps)) {
+          if (key.startsWith('.') && new URL(key, rootUrl).href === new URL(spec, childUrl).href) {
+            return parentDeps[key];
+          }
+        }
+      }
+      return localRequire(spec);
+    },
+  });
+  vm.runInContext(code, childCtx);
+  return childCtx.exports;
+}
+
 function renderedComponent(file: string, dependencies: Record<string, unknown>, globals: Record<string, unknown> = {}, initialState: Record<string, unknown> = {}) {
+  const rootUrl = new URL(file, import.meta.url);
   let component = read(file);
   if (Object.keys(initialState).length) {
     // Seed the existing view fields for SSR snapshots; compile the actual
@@ -908,8 +954,13 @@ function renderedComponent(file: string, dependencies: Record<string, unknown>, 
   const code = ts.transpileModule(compiled, { compilerOptions: {
     target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
   } }).outputText;
-  const context = vm.createContext({ ...globals, __renderState: initialState, exports: {}, require: (id: string) =>
-    Object.hasOwn(dependencies, id) ? dependencies[id] : componentRequire(id) });
+  const context = vm.createContext({ ...globals, __renderState: initialState, exports: {}, require: (id: string) => {
+    if (Object.hasOwn(dependencies, id)) return dependencies[id];
+    if (id.startsWith('./server-status/') && id.endsWith('.svelte')) {
+      return compileServerStatusSubcomponent(new URL(id, rootUrl), dependencies, globals, rootUrl);
+    }
+    return componentRequire(id);
+  } });
   vm.runInContext(code, context);
   return context.exports.default;
 }
@@ -1590,7 +1641,9 @@ test('shared voice service controls preserve native readiness, errors and start/
   const completeActions: (() => void)[] = [];
   const requests: { endpoint: string; method: string; action?: string; target?: string; remoteUrl?: string }[] = [];
   const alerts: string[] = [];
-  const state = vm.createContext({ servers: [], llmBackend: null, bigBrother: null, eventBus: null,
+  const helperContext: Record<string, unknown> = {};
+  bindRelativeHelperImports(source, new URL('./ServerStatus.svelte', import.meta.url), helperContext);
+  const state = vm.createContext({ ...helperContext, servers: [], llmBackend: null, bigBrother: null, eventBus: null,
     loading: true, statusFetchInProgress: false, voiceActions: {}, voiceRemoteUrlInputs: {}, AbortController, DOMException, setTimeout, clearTimeout,
     console: { log() {}, debug() {}, error() {} }, alert: (message: string) => alerts.push(message),
     apiFetch: async (endpoint: string, options?: RequestInit) => {

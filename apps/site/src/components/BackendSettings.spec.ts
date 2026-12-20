@@ -27,8 +27,54 @@ function component(name: string, apiFetch: (url: string, init?: RequestInit) => 
   return { context, field: (code: string) => vm.runInContext(code, context), mount: () => mount(), destroy: () => destroy() };
 }
 
+function bindRelativeHelperImports(ast: ts.SourceFile, baseUrl: URL, target: Record<string, unknown>) {
+  for (const node of ast.statements) {
+    if (!ts.isImportDeclaration(node) || node.importClause?.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
+    const spec = (node.moduleSpecifier as ts.StringLiteral).text;
+    if (!spec.startsWith('./server-status/') || spec.endsWith('.svelte')) continue;
+    const mod = createRequire(baseUrl)(spec);
+    const bindings = node.importClause?.namedBindings;
+    if (bindings && ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        if (!el.isTypeOnly) target[el.name.text] = mod[(el.propertyName ?? el.name).text];
+      }
+    }
+  }
+}
+
+function compileServerStatusSubcomponent(childUrl: URL, parentDeps: Record<string, unknown>, rootUrl: URL) {
+  const source = readFileSync(childUrl, 'utf8');
+  const compiled = compile(source, { filename: childUrl.pathname, generate: 'server' }).js.code;
+  const code = ts.transpileModule(compiled, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const mod = { exports: {} as any };
+  const localRequire = createRequire(childUrl);
+  new Function('require', 'module', 'exports', code)(
+    (spec: string) => {
+      if (Object.hasOwn(parentDeps, spec)) return parentDeps[spec];
+      if (spec.startsWith('../')) {
+        const fromRoot = `./${spec.slice(3)}`;
+        const parentRel = spec.slice(3);
+        if (Object.hasOwn(parentDeps, parentRel)) return parentDeps[parentRel];
+        if (Object.hasOwn(parentDeps, fromRoot)) return parentDeps[fromRoot];
+        for (const key of Object.keys(parentDeps)) {
+          if (key.startsWith('.') && new URL(key, rootUrl).href === new URL(spec, childUrl).href) {
+            return parentDeps[key];
+          }
+        }
+      }
+      return localRequire(spec);
+    },
+    mod,
+    mod.exports,
+  );
+  return mod.exports;
+}
+
 function renderSvelte(file: string, initialState: Record<string, unknown>, dependencies: Record<string, unknown> = {}): string {
-  let source = readFileSync(new URL(file, import.meta.url), 'utf8');
+  const rootUrl = new URL(file, import.meta.url);
+  let source = readFileSync(rootUrl, 'utf8');
   const match = source.match(/<script\b[^>]*>([\s\S]*?)<\/script>/)!;
   const offset = match.index! + match[0].indexOf('>') + 1;
   const ast = ts.createSourceFile(file, match[1], ts.ScriptTarget.Latest, true);
@@ -57,7 +103,13 @@ function renderSvelte(file: string, initialState: Record<string, unknown>, depen
   const mod = { exports: {} as any };
   const fn = new Function('require', 'module', 'exports', '__renderState', code);
   fn(
-    (specifier: string) => (specifier in dependencies ? dependencies[specifier] : componentRequire(specifier)),
+    (specifier: string) => {
+      if (Object.hasOwn(dependencies, specifier)) return dependencies[specifier];
+      if (specifier.startsWith('./server-status/') && specifier.endsWith('.svelte')) {
+        return compileServerStatusSubcomponent(new URL(specifier, rootUrl), dependencies, rootUrl);
+      }
+      return componentRequire(specifier);
+    },
     mod,
     mod.exports,
     initialState,
@@ -420,7 +472,7 @@ function serverStatusScript(
   const ast = ts.createSourceFile('ServerStatus.ts', source, ts.ScriptTarget.Latest, true);
   let mountCleanup: (() => void) | undefined;
   let mountCb: (() => unknown) | undefined;
-  const context = vm.createContext({
+  const baseContext: Record<string, unknown> = {
     apiFetch,
     readJsonSafe,
     AbortController,
@@ -446,8 +498,9 @@ function serverStatusScript(
     document: Object.assign(new EventTarget(), { hidden: false }),
     window: new EventTarget(),
     onMount(cb: () => unknown) { mountCb = cb; },
-    ...extra,
-  });
+  };
+  bindRelativeHelperImports(ast, new URL('./ServerStatus.svelte', import.meta.url), baseContext);
+  const context = vm.createContext({ ...baseContext, ...extra });
   vm.runInContext(ts.transpileModule(
     ast.statements.filter(node => !ts.isImportDeclaration(node) && !ts.isLabeledStatement(node)).map(node => node.getText(ast)).join('\n'),
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
