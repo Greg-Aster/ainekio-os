@@ -405,6 +405,23 @@
     }
   }
 
+  async function speakMessageInBrowser(content: string): Promise<void> {
+    const unlocked = await ttsApi.ensureAudioUnlocked();
+    if (!isComponentMounted) return;
+    if (!unlocked) {
+      showTransientSystemMessage('Browser audio could not start. Click Speak again.');
+      return;
+    }
+    if (speechOutput === 'browser') {
+      await interruptAssistantSpeech('manual-stop');
+      if (!isComponentMounted) return;
+    } else {
+      ttsApi.stopActiveAudio('interrupted');
+      ttsApi.cancelInFlightTts('interrupted');
+    }
+    void ttsApi.speak(content);
+  }
+
   // Server-first conversation buffer management
 
   onMount(() => {
@@ -1222,21 +1239,8 @@
             }}
             on:deleteMessage={(e) => handleDelete(e.detail.relPath)}
             on:validateMessage={(e) => handleValidate(e.detail.relPath, e.detail.status)}
-            on:speakMessage={async (e) => {
-              if (!ttsEnabled || speechOutput === 'off') return;
-              if (speechOutput === 'body-control') {
-                showTransientSystemMessage('Speech output is routed to Body Control. Switch Speech to Browser to replay in this tab.');
-                return;
-              }
-              const unlocked = await ttsApi.ensureAudioUnlocked();
-              if (!isComponentMounted) return;
-              if (!unlocked) {
-                showTransientSystemMessage('Browser audio could not start. Click Speak again.');
-                return;
-              }
-              await interruptAssistantSpeech('manual-stop');
-              if (!isComponentMounted) return;
-              void ttsApi.speak(e.detail.content);
+            on:speakMessage={(e) => {
+              void speakMessageInBrowser(e.detail.content);
             }}
           />
         {/if}

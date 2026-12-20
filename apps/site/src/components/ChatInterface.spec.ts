@@ -31,6 +31,7 @@ const names = [
   'stopRequest',
   'handleValidate',
   'toggleAssistantSpeech',
+  'speakMessageInBrowser',
   'cycleActiveOperatorMode',
 ]
 const declarations = script.statements.filter(statement => ts.isVariableStatement(statement)
@@ -75,7 +76,14 @@ function fixture(terminalSelected = false, overrides: Record<string, any> = {}) 
     applyAssistantSpeechPreference: () => {}, saveChatPrefs: () => {},
     activeOperatorLoading: false, autonomyMode: 'reactive',
     nextAutonomyMode: () => 'semi', setActiveOperatorMode: async () => {},
-    ttsApi: { async ensureAudioUnlocked() { return true }, prefetchVoiceResources() {}, cleanup() {} },
+    ttsApi: {
+      async ensureAudioUnlocked() { return true },
+      stopActiveAudio() {},
+      cancelInFlightTts() {},
+      async speak() { return 'completed' },
+      prefetchVoiceResources() {},
+      cleanup() {},
+    },
     localStorage: { setItem() {}, getItem() { return null } },
     thinkingTraceApi: { stop() {}, setActive() {}, setStatusLabel() {}, setTrace() {}, appendTrace() {} }, reasoningStages: [],
     apiEventSource: (url: string) => {
@@ -630,8 +638,16 @@ test('ChatInterface onDestroy calls ttsApi.cleanup() and guards post-await speec
   finishVoiceSave(Response.json({ success: true }))
   await toggling
   assert.equal(prefetched, 0, 'unmounted toggleAssistantSpeech must not prefetch voice resources')
-  assert.match(chat, /if \(!isComponentMounted\) return;\s*void ttsApi\.speak\(e\.detail\.content\)/,
-    'on:speakMessage must guard ttsApi.speak() after awaits with isComponentMounted')
+  assert.match(
+    chat,
+    /async function speakMessageInBrowser\(content: string\): Promise<void> \{[\s\S]*?await ttsApi\.ensureAudioUnlocked\(\);[\s\S]*?if \(!isComponentMounted\) return;[\s\S]*?await interruptAssistantSpeech\('manual-stop'\);\s*if \(!isComponentMounted\) return;[\s\S]*?void ttsApi\.speak\(content\);/,
+    'speakMessageInBrowser must guard ttsApi.speak(content) after awaits with isComponentMounted',
+  )
+  assert.match(
+    chat,
+    /<MessageList[\s\S]*?on:speakMessage=\{\(e\) => \{\s*void speakMessageInBrowser\(e\.detail\.content\);\s*\}\}/,
+    'MessageList on:speakMessage must delegate to speakMessageInBrowser(e.detail.content)',
+  )
 })
 
 test('voice direct send preserves unsent draft, terminal send tolerates missing terminalChat, and non-JSON errors use readJsonSafe', async () => {
@@ -717,4 +733,135 @@ test('submitMessage stops local audio without blocking on /api/tts-queue-interru
     { url: '/api/tts-queue-interrupt', body: { reason: 'speech-disabled' } },
     { url: '/api/tts-queue-interrupt', body: { reason: 'user-input' } },
   ])
+})
+
+test('speakMessageInBrowser replays in-tab across speechOutput modes, isolates robot speech, and guards locked/unmounted states', async () => {
+  const interruptDecl = script.statements.find(statement =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === 'interruptAssistantSpeech')!
+  assert.ok(interruptDecl, 'ChatInterface.svelte must declare interruptAssistantSpeech')
+
+  function makeReplayHarness(initialOutput: 'browser' | 'body-control' | 'off') {
+    const events: string[] = []
+    const requests: Array<{ url: string; body: any }> = []
+    let isExternalSpeaking = true
+    let unlockedResult = true
+    let unlockGate: (() => Promise<boolean>) | null = null
+    let interruptFetchGate: (() => Promise<Response>) | null = null
+
+    const f = fixture(false, {
+      speechOutput: initialOutput,
+      ttsEnabled: initialOutput !== 'off',
+      ttsApi: {
+        ensureAudioUnlocked: async () => {
+          events.push('ensureAudioUnlocked')
+          if (unlockGate) return unlockGate()
+          return unlockedResult
+        },
+        stopActiveAudio: (reason?: string) => { events.push(`stopActiveAudio:${reason}`) },
+        cancelInFlightTts: (reason?: string) => { events.push(`cancelInFlightTts:${reason}`) },
+        interruptPlayback: (reason?: string) => {
+          events.push(`interruptPlayback:${reason}`)
+          isExternalSpeaking = false
+        },
+        speak: async (text: string) => {
+          events.push(`speak:${text}`)
+          return 'completed'
+        },
+        prefetchVoiceResources() {},
+        cleanup() {},
+      },
+      apiFetch: async (url: string, options: any = {}) => {
+        const body = options.body ? JSON.parse(options.body) : undefined
+        events.push(`fetch:${url}`)
+        requests.push({ url, body })
+        if (interruptFetchGate && url === '/api/tts-queue-interrupt') {
+          return interruptFetchGate()
+        }
+        return Response.json({ success: true })
+      },
+    })
+    vm.runInContext(transpile(interruptDecl.getText(script)), f.state)
+
+    return {
+      f,
+      events,
+      requests,
+      getExternalSpeaking: () => isExternalSpeaking,
+      setUnlocked: (val: boolean) => { unlockedResult = val },
+      setUnlockGate: (fn: (() => Promise<boolean>) | null) => { unlockGate = fn },
+      setInterruptFetchGate: (fn: (() => Promise<Response>) | null) => { interruptFetchGate = fn },
+    }
+  }
+
+  // (a) body-control and off modes: plays locally, stops local browser audio only, never touches queue interrupt or external speaking state.
+  for (const mode of ['body-control', 'off'] as const) {
+    const h = makeReplayHarness(mode)
+    await h.f.state.speakMessageInBrowser(`Replay while ${mode}`)
+    assert.deepEqual(h.events, [
+      'ensureAudioUnlocked',
+      'stopActiveAudio:interrupted',
+      'cancelInFlightTts:interrupted',
+      `speak:Replay while ${mode}`,
+    ], `${mode} mode must stop local audio and play in-tab without interruptPlayback or queue interrupt`)
+    assert.deepEqual(h.requests, [], `${mode} mode must not POST /api/tts-queue-interrupt`)
+    assert.equal(h.getExternalSpeaking(), true, `${mode} mode must not clear isExternalSpeaking`)
+    assert.deepEqual(h.f.errors, [])
+  }
+
+  // (b) browser mode: interrupts browser queue before calling ttsApi.speak(content).
+  {
+    const h = makeReplayHarness('browser')
+    await h.f.state.speakMessageInBrowser('Replay in browser mode')
+    assert.deepEqual(h.events, [
+      'ensureAudioUnlocked',
+      'interruptPlayback:interrupted',
+      'fetch:/api/tts-queue-interrupt',
+      'speak:Replay in browser mode',
+    ])
+    assert.deepEqual(h.requests, [
+      { url: '/api/tts-queue-interrupt', body: { reason: 'manual-stop' } },
+    ])
+  }
+
+  // (c) ensureAudioUnlocked() resolves false: shows transient prompt and never interrupts or speaks.
+  {
+    const h = makeReplayHarness('browser')
+    h.setUnlocked(false)
+    await h.f.state.speakMessageInBrowser('Blocked by autoplay')
+    assert.deepEqual(h.events, ['ensureAudioUnlocked'])
+    assert.deepEqual(h.requests, [])
+    assert.deepEqual(h.f.errors, ['Browser audio could not start. Click Speak again.'])
+  }
+
+  // (d1) unmounted while ensureAudioUnlocked() is pending: aborts cleanly without speaking or erroring.
+  {
+    const h = makeReplayHarness('body-control')
+    let finishUnlock!: (unlocked: boolean) => void
+    h.setUnlockGate(() => new Promise<boolean>(resolve => { finishUnlock = resolve }))
+    const pending = h.f.state.speakMessageInBrowser('Unmounted during unlock')
+    h.f.state.isComponentMounted = false
+    finishUnlock(true)
+    await pending
+    assert.deepEqual(h.events, ['ensureAudioUnlocked'])
+    assert.deepEqual(h.requests, [])
+    assert.deepEqual(h.f.errors, [])
+  }
+
+  // (d2) unmounted while interruptAssistantSpeech('manual-stop') is awaiting /api/tts-queue-interrupt in browser mode: aborts cleanly without speaking.
+  {
+    const h = makeReplayHarness('browser')
+    let finishInterrupt!: (res: Response) => void
+    h.setInterruptFetchGate(() => new Promise<Response>(resolve => { finishInterrupt = resolve }))
+    const pending = h.f.state.speakMessageInBrowser('Unmounted during interrupt')
+    while (!finishInterrupt) await Promise.resolve()
+    h.f.state.isComponentMounted = false
+    finishInterrupt(Response.json({ success: true }))
+    await pending
+    assert.deepEqual(h.events, [
+      'ensureAudioUnlocked',
+      'interruptPlayback:interrupted',
+      'fetch:/api/tts-queue-interrupt',
+    ])
+    assert.equal(h.events.some(event => event.startsWith('speak:')), false)
+  }
 })
