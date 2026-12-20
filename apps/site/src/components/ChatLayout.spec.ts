@@ -1788,10 +1788,14 @@ test('Active Operator renders the shared status, configuration and stream failur
     '../lib/client/api-config': { apiFetch() { throw new Error('Rendering must not fetch'); }, readJsonSafe },
     '../lib/client/active-operator-modes': await import('../lib/client/active-operator-modes'),
   });
+  const loraReadiness = renderedComponent('./LoraReadinessPanel.svelte', {
+    '../lib/client/api-config': { apiFetch() { throw new Error('Rendering must not fetch'); }, readJsonSafe },
+  });
   const dashboard = renderedComponent('./ActiveOperatorDashboard.svelte', {
     '../lib/stores/work-coordinator': stores,
     '../stores/security-policy': { isOwner: ownerStore },
     './ActiveOperatorSettings.svelte': { default: settings },
+    './LoraReadinessPanel.svelte': { default: loraReadiness },
   });
   assert.match(render(dashboard).body, /Connecting to Active Operator/);
   stores.coordinatorError.set('Connection unavailable');
@@ -2158,7 +2162,7 @@ test('Thinking preserves the initial expanded and collapsed rendering contract',
   const thinking = renderedComponent('./Thinking.svelte', {});
   for (const initiallyOpen of [false, true]) {
     const html = render(thinking, { props: { steps: 'Original attributed detail', label: 'Original reasoning label', initiallyOpen } }).body;
-    assert.equal(/<details\b[^>]*\bopen(?:\s|>)/.test(html), initiallyOpen);
+    assert.equal(/<details\b[^>]*\bopen(?:=""|\s|>)/.test(html), initiallyOpen);
     assert.match(html, /Original attributed detail/);
     assert.match(html, /Original reasoning label/);
   }

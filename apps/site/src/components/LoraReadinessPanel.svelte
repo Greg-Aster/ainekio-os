@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount } from 'svelte';
   import { apiFetch, readJsonSafe } from '../lib/client/api-config';
 
   export let showCloudSetup = false;
@@ -70,7 +70,8 @@
   let r2AccessKeyId = '';
   let r2SecretAccessKey = '';
 
-  const abortCtrl = new AbortController();
+  let overviewRead: AbortController | undefined;
+  let closed = false;
 
   const statusStyles: Record<SlotReadiness['status'], string> = {
     fresh: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
@@ -102,13 +103,15 @@
   }
 
   export async function loadOverview() {
-    if (abortCtrl.signal.aborted) return;
+    if (closed) return;
+    overviewRead?.abort();
+    const current = (overviewRead = new AbortController());
     loading = true;
     error = '';
     try {
-      const res = await apiFetch('/api/training/lora-overview', { signal: abortCtrl.signal });
+      const res = await apiFetch('/api/training/lora-overview', { signal: current.signal });
       const data = await readJsonSafe<LoraOverview & { error?: string }>(res);
-      if (abortCtrl.signal.aborted) return;
+      if (current.signal.aborted || closed) return;
       if (!res.ok || !data) throw new Error(data?.error || `HTTP ${res.status}`);
       overview = data;
       if (!endpointInput && data.serverlessEndpointId) {
@@ -118,11 +121,11 @@
         r2Bucket = data.r2Bucket;
       }
     } catch (err) {
-      if (!abortCtrl.signal.aborted) {
+      if (!current.signal.aborted && !closed) {
         error = err instanceof Error ? err.message : 'Failed to load LoRA training overview';
       }
     } finally {
-      if (!abortCtrl.signal.aborted) loading = false;
+      if (!current.signal.aborted && !closed) loading = false;
     }
   }
 
@@ -232,11 +235,12 @@
     : 0;
 
   onMount(() => {
+    closed = false;
     void loadOverview();
-  });
-
-  onDestroy(() => {
-    abortCtrl.abort();
+    return () => {
+      closed = true;
+      overviewRead?.abort();
+    };
   });
 </script>
 
