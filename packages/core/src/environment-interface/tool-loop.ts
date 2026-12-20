@@ -26,7 +26,11 @@ import {
 import { projectSpatialAffordances } from './task-selection.js';
 import type { EnvironmentTaskProgram } from './active-task.js';
 import type { EnvironmentTaskDecision } from './task-selection.js';
-import { isOperationalStatusInnerEntry } from '../subconscious-governor/foreground-mind.js';
+import {
+  DAYDREAM_RESIDUE_MS,
+  OVERNIGHT_DREAM_RESIDUE_MS,
+  isOperationalStatusInnerEntry,
+} from '../subconscious-governor/foreground-mind.js';
 
 export const TOOL_LOOP_SYSTEM_HEADER = 'Role: embodied_tool_loop_specialist';
 
@@ -554,7 +558,8 @@ export function compactRobotBaseline(
   } catch {
     livePerception = null;
   }
-  const projectedPerception = compactLivePerception(livePerception);
+  const projectedPerception = compactLivePerception(livePerception)
+    ?? (body.cameraReady === false ? { available: false, reason: 'camera_offline' } : undefined);
   return {
     session_id: observation.sessionId,
     ...(robotId ? { robot_id: robotId } : {}),
@@ -660,10 +665,15 @@ export function buildToolLoopDialoguePrefixMessages(
     if (!item || typeof item.content !== 'string') continue;
     const text = item.content.trim();
     if (!text) continue;
-    normalized.push({
-      role: item.role === 'assistant' ? 'assistant' : 'user',
-      content: text,
-    });
+    const role: 'user' | 'assistant' = item.role === 'assistant' ? 'assistant' : 'user';
+    const prev = normalized.at(-1);
+    if (prev && prev.role === role) {
+      if (prev.content !== text) {
+        prev.content = `${prev.content}\n\n${text}`;
+      }
+    } else {
+      normalized.push({ role, content: text });
+    }
   }
   const firstUserIdx = normalized.findIndex(m => m.role === 'user');
   if (firstUserIdx < 0) {
@@ -726,6 +736,21 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
   const seenInnerNorms = new Set<string>();
   const innerThoughts = (input.recentInnerDialogue ?? [])
     .filter(entry => {
+      const rawType = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+      const rawSource = typeof entry.source === 'string' ? entry.source.trim().toLowerCase() : '';
+      const isDaydream = rawType === 'daydream' || rawSource === 'daydreamer';
+      const isDream = !isDaydream && (rawType === 'dream' || rawSource === 'dreamer' || rawSource === 'dreamer-continuation');
+      const maxAgeMs = isDaydream
+        ? DAYDREAM_RESIDUE_MS
+        : isDream
+          ? OVERNIGHT_DREAM_RESIDUE_MS
+          : null;
+      if (maxAgeMs !== null && Number.isFinite(parsedTurnMs) && typeof entry.timestamp === 'string') {
+        const entryMs = Date.parse(entry.timestamp);
+        if (Number.isFinite(entryMs) && parsedTurnMs - entryMs > maxAgeMs) {
+          return false;
+        }
+      }
       const rawContent = typeof entry.content === 'string' ? entry.content : '';
       const normalizedContent = rawContent.replace(/^\[Inner thought(?:\s*-\s*[^\]]+)?\]:\s*/i, '');
       const meta = entry.meta && typeof entry.meta === 'object' && !Array.isArray(entry.meta)

@@ -2,6 +2,7 @@ import { isBigBrotherModelId, resolveModelForCognitiveMode, type ModelProvider }
 import { isCloudProvider, isRemoteServerProvider } from '../providers/types.js';
 import { getActiveBackend, type LocalBackendType } from '../llm-backend.js';
 import { storageClient } from '../storage-client.js';
+import { enqueueCoordinatorTask } from '../queue/queue-system.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
 import type { ResourceLaneId } from '../queue/types.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
@@ -52,7 +53,7 @@ import { getEnvironmentActionSubscriberCount } from './command-stream-bus.js';
 
 const LOCAL_BACKEND_PROVIDERS = new Set<LocalBackendType>(['llama-cpp', 'ollama']);
 
-function isLocalModelProvider(provider: ModelProvider, modelId: string): boolean {
+export function isLocalModelProvider(provider: ModelProvider, modelId: string): boolean {
   if (isCloudProvider(provider) || isRemoteServerProvider(provider) || isBigBrotherModelId(modelId)) {
     return false;
   }
@@ -74,7 +75,7 @@ function environmentObservationResource(username?: string): ResourceLaneId {
     if (!storageClient.exists({ username, category: 'config', subcategory: 'etc', relativePath: 'models.json' })) {
       return 'local-llm';
     }
-    const resolved = resolveModelForCognitiveMode('environment', 'orchestrator', username);
+    const resolved = resolveModelForCognitiveMode('environment', 'persona', username);
     return isLocalModelProvider(resolved.provider, resolved.id) ? 'local-llm' : 'remote-llm';
   } catch {
     return 'local-llm';
@@ -472,12 +473,16 @@ export function publishEnvironmentObservation(
   const recorded = persistEnvironmentObservation(observation);
   const bridgeObservation = recorded.observation;
   const actionContext = getEnvironmentActionContext(bridgeObservation);
-  const work = getQueueManager().enqueue({
+  const observerTriggerSource = isRecord(bridgeObservation.metadata?.robotObserver)
+    ? bridgeObservation.metadata.robotObserver.triggerSource
+    : undefined;
+  const isHumanVoiceTurn = Boolean(hasUserInput && observerTriggerSource !== 'autonomy');
+  const work = enqueueCoordinatorTask({
     type: 'environment_observation',
     handler: 'environment.observation',
     resource: environmentObservationResource(options.username),
     source: 'environment',
-    priority: 'high',
+    priority: isHumanVoiceTurn ? 'critical' : 'high',
     input: {
       observation: bridgeObservation,
       observationCurrent: true,

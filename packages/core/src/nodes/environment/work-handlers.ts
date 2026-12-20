@@ -38,6 +38,7 @@ export function registerEnvironmentToolsWorkHandler(): void {
       context: {
         ...sanitizedParent.graphContext,
         ...(isDirectTerminal ? { conversationBufferMode: 'terminal' } : {}),
+        serializeLocalLlmSlot: true,
         graphExecution: undefined,
         idempotencyKey: `big-brother-tools:${workIdentity}`,
         memoryTimestamp: undefined,

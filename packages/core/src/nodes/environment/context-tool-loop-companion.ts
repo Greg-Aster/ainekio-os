@@ -74,6 +74,7 @@ export function resolveToolLoopPersonaName(params: {
 export function resolveToolLoopHumanSpeaker(params: {
   owner?: string;
   personaName?: string;
+  companionContext?: Record<string, unknown> | null;
   observation?: EnvironmentObservation | null;
 }): string {
   const personaName = typeof params.personaName === 'string' ? params.personaName.trim() : '';
@@ -132,6 +133,19 @@ export function resolveToolLoopHumanSpeaker(params: {
     && !equalsPersonaName(trimmedOwner, personaName)
   ) {
     return trimmedOwner;
+  }
+
+  // 2b. Configured companion.human_name when owner === personaName and view is not multi-person ambiguous
+  const configuredHumanName = typeof params.companionContext?.human_name === 'string'
+    ? params.companionContext.human_name.trim()
+    : '';
+  if (
+    matchedPersonNames.size <= 1
+    && configuredHumanName
+    && !GENERIC_HUMAN_SPEAKER_NAMES.has(configuredHumanName.toLowerCase())
+    && !equalsPersonaName(configuredHumanName, personaName)
+  ) {
+    return configuredHumanName;
   }
 
   // 3. Fallback: never conflate the human speaker with the robot's own name

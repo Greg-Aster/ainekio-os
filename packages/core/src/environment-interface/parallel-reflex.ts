@@ -634,7 +634,7 @@ async function admitReflexConversationDelivery(params: {
         environmentConversationWork: { effectId, metadata },
       },
     },
-    priority: 'high',
+    priority: 'normal',
     transitionId,
     effectId,
     payload: {
@@ -642,7 +642,7 @@ async function admitReflexConversationDelivery(params: {
       handler: 'environment.conversation',
       resource: 'environment-conversation',
       source: 'environment',
-      priority: 'high',
+      priority: 'normal',
       username: params.username,
       maxAttempts: 1,
       input: {

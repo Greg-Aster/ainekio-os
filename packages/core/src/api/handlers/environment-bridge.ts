@@ -301,6 +301,17 @@ function sameBodyTriggerIdentity(a: BodyTriggerEventIdentity, b: BodyTriggerEven
   return true;
 }
 
+function matchesBodyTriggerScope(
+  sessionId: string,
+  identity: BodyTriggerEventIdentity,
+  existingSessionId: unknown,
+  existingIdentity: BodyTriggerEventIdentity,
+): boolean {
+  if (!sameBodyTriggerIdentity(identity, existingIdentity)) return false;
+  if (identity.robotId && existingIdentity.robotId) return true;
+  return existingSessionId === sessionId;
+}
+
 function findQueuedBodyEventWorkId(
   username: string,
   sessionId: string,
@@ -308,13 +319,14 @@ function findQueuedBodyEventWorkId(
 ): string | null {
   for (const task of getQueueManager().getAllTasks()) {
     if (task.username !== username || task.type !== 'environment_observation') continue;
+    if (task.state === 'cancelled' || task.state === 'failed') continue;
     const input = task.input && typeof task.input === 'object' ? task.input as Record<string, unknown> : null;
     const existingObs = input?.observation && typeof input.observation === 'object'
       ? input.observation as EnvironmentObservation
       : null;
-    if (!existingObs || existingObs.sessionId !== sessionId) continue;
+    if (!existingObs) continue;
     const existingIdentity = bodyTriggerEventIdentity(existingObs);
-    if (existingIdentity && sameBodyTriggerIdentity(identity, existingIdentity)) {
+    if (existingIdentity && matchesBodyTriggerScope(sessionId, identity, existingObs.sessionId, existingIdentity)) {
       return task.id;
     }
   }
@@ -332,7 +344,6 @@ function findAdmittedBodyEventExecutionId(
       for (const record of store.iterate(username, true)) {
         const admittedSessionId = store.entryOrNull(record.executionId, ['context', 'sessionId'])
           ?? store.entryOrNull(record.executionId, ['context', 'environmentObservation', 'sessionId']);
-        if (admittedSessionId !== sessionId) continue;
         const metadata = store.entryOrNull(record.executionId, ['context', 'environmentObservation', 'metadata']);
         if (!metadata || typeof metadata !== 'object' || (metadata as Record<string, unknown>).perceptionEvent !== 'body_event') {
           continue;
@@ -341,7 +352,7 @@ function findAdmittedBodyEventExecutionId(
           store.entryOrNull(record.executionId, ['context', 'environmentObservation', 'state', 'bodyEvent']),
           store.entryOrNull(record.executionId, ['context', 'environmentObservation', 'state', 'body']),
         );
-        if (existingIdentity && sameBodyTriggerIdentity(identity, existingIdentity)) {
+        if (existingIdentity && matchesBodyTriggerScope(sessionId, identity, admittedSessionId, existingIdentity)) {
           return record.executionId;
         }
       }

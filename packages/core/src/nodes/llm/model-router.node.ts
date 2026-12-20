@@ -7,6 +7,9 @@
 import { defineNode, type NodeDefinition } from '../types.js';
 import { modelRouterDefinition } from './model-router.schema.js';
 import { callLLM } from '../../model-router.js';
+import { normalizeModelRole, resolveModelForCognitiveMode } from '../../model-resolver.js';
+import { isLocalModelProvider } from '../../environment-interface/session-presence.js';
+import { getQueueManager } from '../../queue/unified-queue-manager.js';
 import { ENVIRONMENT_SELECTOR_JSON_SCHEMA } from '../../environment-interface/task-selection.js';
 
 export const ModelRouterNode: NodeDefinition = defineNode({
@@ -52,36 +55,54 @@ export const ModelRouterNode: NodeDefinition = defineNode({
       ? inputs.cachePrompt
       : (typeof properties?.cachePrompt === 'boolean' ? properties.cachePrompt : undefined);
 
-    const response = await callLLM({
-        role,
-        messages,
-        userId: username,
-        cognitiveMode: context.cognitiveMode,
-        options: {
-          ...(inputs.toolAccess === 'read-only' ? { toolAccess: 'read-only' } : {}),
-          ...(tools ? { tools } : {}),
-          ...(toolChoice !== undefined ? { toolChoice } : {}),
-          ...(parallelToolCalls !== undefined ? { parallelToolCalls } : {}),
-          ...(cachePrompt !== undefined ? { cachePrompt } : {}),
-          enableThinking: typeof inputs.enableThinking === 'boolean'
-            ? inputs.enableThinking
-            : properties?.enableThinking === true,
-          maxTokens: properties?.maxTokens ?? 2048,
-          repeatPenalty: properties?.repeatPenalty ?? 1.15,
-          temperature: properties?.temperature ?? 0.7,
-          ...(typeof properties?.topK === 'number' && Number.isFinite(properties.topK)
-            ? { topK: Math.max(0, Math.trunc(properties.topK)) }
-            : {}),
-          format: !tools && properties?.format === 'json' ? 'json' : undefined,
-          jsonSchema: !tools && properties?.format === 'json'
-            ? jsonSchema ?? (role === 'environmentActionSelector'
-              ? ENVIRONMENT_SELECTOR_JSON_SCHEMA
-              : undefined)
-            : undefined,
-        },
-        onProgress: context.emitProgress,
-        signal: context.abortSignal,
-      });
+    const invokeModel = () => callLLM({
+      role,
+      messages,
+      userId: username,
+      cognitiveMode: context.cognitiveMode,
+      options: {
+        ...(inputs.toolAccess === 'read-only' ? { toolAccess: 'read-only' } : {}),
+        ...(tools ? { tools } : {}),
+        ...(toolChoice !== undefined ? { toolChoice } : {}),
+        ...(parallelToolCalls !== undefined ? { parallelToolCalls } : {}),
+        ...(cachePrompt !== undefined ? { cachePrompt } : {}),
+        enableThinking: typeof inputs.enableThinking === 'boolean'
+          ? inputs.enableThinking
+          : properties?.enableThinking === true,
+        maxTokens: properties?.maxTokens ?? 2048,
+        repeatPenalty: properties?.repeatPenalty ?? 1.15,
+        temperature: properties?.temperature ?? 0.7,
+        ...(typeof properties?.topK === 'number' && Number.isFinite(properties.topK)
+          ? { topK: Math.max(0, Math.trunc(properties.topK)) }
+          : {}),
+        format: !tools && properties?.format === 'json' ? 'json' : undefined,
+        jsonSchema: !tools && properties?.format === 'json'
+          ? jsonSchema ?? (role === 'environmentActionSelector'
+            ? ENVIRONMENT_SELECTOR_JSON_SCHEMA
+            : undefined)
+          : undefined,
+      },
+      onProgress: context.emitProgress,
+      signal: context.abortSignal,
+    });
+
+    let reserveLocalSlot = false;
+    if ((context as Record<string, unknown>).serializeLocalLlmSlot === true) {
+      try {
+        const normalizedRole = normalizeModelRole(role, 'persona');
+        const resolved = resolveModelForCognitiveMode(context.cognitiveMode || 'dual', normalizedRole, username);
+        reserveLocalSlot = isLocalModelProvider(resolved.provider, resolved.id);
+      } catch {
+        reserveLocalSlot = true;
+      }
+    }
+
+    const response = reserveLocalSlot
+      ? await getQueueManager().withLocalLlmCapacity(invokeModel, {
+          signal: context.abortSignal,
+          priority: 'high',
+        })
+      : await invokeModel();
 
     return {
       response: response.content,

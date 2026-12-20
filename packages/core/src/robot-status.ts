@@ -814,10 +814,18 @@ export function buildRobotStatusProjection(
       return captured(b) - captured(a) || b.interpretedAt.localeCompare(a.interpretedAt)
     })
   const latestVisualObservation = visualObservations[0]
-  const retainLastAction = previous?.lastAction && previous.sourceUpdatedAt.robotHistory > sources.sourceUpdatedAt.robotHistory
-  const lastAction = retainLastAction ? previous.lastAction : normalizeAction(sources.lastAction)
+  const activeRobotId = extractBodyRobotId(body)
+  const sameRobotAction = (candidate: RobotStatusAction | null | undefined) =>
+    Boolean(candidate && (!activeRobotId || !candidate.robotId || candidate.robotId === activeRobotId))
+  const retainLastAction = sameRobotAction(previous?.lastAction)
+    && previous!.sourceUpdatedAt.robotHistory > sources.sourceUpdatedAt.robotHistory
+  const normalizedIncomingAction = normalizeAction(sources.lastAction)
+  const lastAction = retainLastAction
+    ? previous!.lastAction
+    : (sameRobotAction(normalizedIncomingAction) ? normalizedIncomingAction : null)
+  const retainedBodyAction = sameRobotAction(previous?.lastBodyAction) ? previous!.lastBodyAction : null
   const lastBodyAction = lastAction && ['move', 'stop', 'requestMotion'].includes(lastAction.type)
-    ? lastAction : previous?.lastBodyAction ?? null
+    ? lastAction : retainedBodyAction ?? null
   const situationEvidence: RobotStatusSituationEvidence = {}
   for (const field of ROBOT_STATUS_PROSE_FIELDS) {
     const supplied = sources.situationEvidence?.[field]
@@ -835,7 +843,7 @@ export function buildRobotStatusProjection(
       environment: body?.observationAt ?? cleanText(sources.sourceUpdatedAt.environment, 80),
       telemetry: body?.telemetryAt ?? cleanText(sources.sourceUpdatedAt.telemetry, 80),
       conversation: cleanText(sources.sourceUpdatedAt.conversation, 80),
-      robotHistory: retainLastAction ? previous.sourceUpdatedAt.robotHistory : cleanText(sources.sourceUpdatedAt.robotHistory, 80),
+      robotHistory: retainLastAction ? previous!.sourceUpdatedAt.robotHistory : cleanText(sources.sourceUpdatedAt.robotHistory, 80),
       agency: cleanText(sources.sourceUpdatedAt.agency, 80),
     },
     body,

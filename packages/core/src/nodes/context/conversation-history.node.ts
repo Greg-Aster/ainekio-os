@@ -9,6 +9,10 @@ import { suppliedContextSource } from '../environment/context-routing.js';
 import { defineNode, type NodeDefinition } from '../types.js';
 import { loadChatSettingsForUser } from '../../chat-settings.js';
 import { loadBufferForUser } from '../../conversation-buffer.js';
+import {
+  DAYDREAM_RESIDUE_MS,
+  OVERNIGHT_DREAM_RESIDUE_MS,
+} from '../../subconscious-governor/foreground-mind.js';
 
 export function isMeaningfulInnerThought(msg: any): boolean {
   if (!msg || typeof msg.content !== 'string') return false;
@@ -19,6 +23,37 @@ export function isMeaningfulInnerThought(msg: any): boolean {
   if (meta.dialogueSource === 'robot-autonomy-controller' || meta.dialogueSource === 'agency-system') return false;
   if (Array.isArray(meta.tags) && meta.tags.includes('autonomy-intention')) return false;
   return true;
+}
+
+export function isFreshInnerThoughtForContext(msg: any, nowMs = Date.now()): boolean {
+  if (!isMeaningfulInnerThought(msg)) return false;
+  const rawRole = typeof msg.role === 'string' ? msg.role.trim().toLowerCase() : '';
+  const meta = msg.meta && typeof msg.meta === 'object' ? msg.meta : {};
+  const rawSource = typeof meta.dialogueSource === 'string'
+    ? meta.dialogueSource.trim().toLowerCase()
+    : (typeof meta.source === 'string' ? meta.source.trim().toLowerCase() : '');
+  const tags = Array.isArray(meta.tags) ? meta.tags : [];
+  const isDaydream = rawRole === 'daydream' || rawSource === 'daydreamer' || tags.includes('daydream');
+  const isDream = !isDaydream && (
+    rawRole === 'dream'
+    || rawSource === 'dreamer'
+    || rawSource === 'dreamer-continuation'
+    || tags.includes('dream')
+  );
+  const maxAgeMs = isDaydream
+    ? DAYDREAM_RESIDUE_MS
+    : isDream
+      ? OVERNIGHT_DREAM_RESIDUE_MS
+      : null;
+  if (maxAgeMs === null) return true;
+  const rawTs = msg.timestamp;
+  const tsMs = typeof rawTs === 'number'
+    ? rawTs
+    : typeof rawTs === 'string'
+      ? Date.parse(rawTs)
+      : NaN;
+  if (!Number.isFinite(tsMs) || !Number.isFinite(nowMs)) return true;
+  return nowMs - tsMs <= maxAgeMs;
 }
 
 export function selectBlockAnchoredConversationWindow<T extends { role?: string; meta?: any }>(
@@ -212,8 +247,11 @@ export const ConversationHistoryNode: NodeDefinition = defineNode({
         if (unifiedConsciousness) {
           const innerParsed = loadBufferForUser(username, 'inner');
           const innerLimit = 6;
+          const referenceNowMs = typeof context.currentTime === 'string' && Number.isFinite(Date.parse(context.currentTime))
+            ? Date.parse(context.currentTime)
+            : Date.now();
           const innerMessages = innerParsed.messages
-            .filter(isMeaningfulInnerThought)
+            .filter(msg => isFreshInnerThoughtForContext(msg, referenceNowMs))
             .slice(-innerLimit)
             .map((msg: any) => ({
               ...msg,

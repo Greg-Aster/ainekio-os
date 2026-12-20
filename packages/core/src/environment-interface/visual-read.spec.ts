@@ -1065,3 +1065,174 @@ test('sense_environment(inspect_frame=true) never falls back to a stale cached o
     disconnect();
   }
 });
+
+test('sense_environment(inspect_frame=true) rejects camera_ready=false immediately and surfaces stale_frame when freshPerception returns an aged visual or invalid window', async () => {
+  const { embodiedToolDispatchNode } = await import('../nodes/environment/embodied-tool-dispatch.node.js');
+  const { embodiedToolWaitNode } = await import('../nodes/environment/embodied-tool-wait.node.js');
+  const testSessionId = `visual-camera-offline-${Date.now()}`;
+  const testUsername = 'visual-camera-offline-user';
+  writeEnvironmentBridgeState({
+    enabled: true,
+    updatedAt: new Date().toISOString(),
+    sessions: {},
+    feedback: [],
+  });
+  const disconnect = subscribeEnvironmentActions(testSessionId, () => {});
+  try {
+    const offlineObs: any = {
+      environmentId: 'fixture-cam-off',
+      adapter: 'ainekio-gateway',
+      sessionId: testSessionId,
+      timestamp: new Date().toISOString(),
+      capabilities: { actions: ['move', 'stop', 'captureImage'], visual: true, movement: true },
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, robotId: 'bot1', connected: true, epoch: 2, cameraReady: false, motionAvailable: true },
+        gateway: { robots: { bot1: { epoch: 2, connection_state: 'online' } } },
+      },
+    };
+    recordEnvironmentObservation(offlineObs);
+
+    const offlineDispatches: any[] = [];
+    const offlineExec: any = {
+      executionId: 'exec-cam-offline',
+      dispatch: (intent: any) => {
+        offlineDispatches.push(intent);
+        return { effectId: `eff-${offlineDispatches.length}` };
+      },
+      task: () => null,
+      recordTask: () => {},
+      events: () => [],
+      pendingEvents: () => [],
+    };
+    const offlineDisp = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'Look' }],
+        toolCalls: [{
+          id: 'tc-cam-off',
+          type: 'function',
+          function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true }) },
+        }],
+        supportsImages: true,
+        sessionId: testSessionId,
+        observation: offlineObs,
+        origin: 'human',
+      },
+      { username: testUsername, sessionId: testSessionId, graphExecution: offlineExec } as any,
+      {},
+    );
+    assert.equal(offlineDispatches.length, 0, 'camera_ready: false must short-circuit without dispatching visual-read');
+    assert.equal(offlineDisp.dispatchState.pendingItems[0].kind, 'immediate');
+    assert.equal(offlineDisp.dispatchState.pendingItems[0].immediateResult?.status, 'camera_offline');
+    assert.equal(offlineDisp.dispatchState.pendingItems[0].immediateResult?.camera_ready, false);
+
+    // Now cameraReady=true, but gateway returns a 10-minute-old workVisualFrame + 617s perception window
+    const onlineObs: any = {
+      ...offlineObs,
+      timestamp: new Date().toISOString(),
+      state: {
+        ...offlineObs.state,
+        body: { ...offlineObs.state.body, cameraReady: true },
+      },
+    };
+    recordEnvironmentObservation(onlineObs);
+    const staleDispatches: any[] = [];
+    const staleExec: any = {
+      executionId: 'exec-stale-work-vis',
+      dispatch: (intent: any) => {
+        const effectId = `eff-stale-${staleDispatches.length + 1}`;
+        staleDispatches.push({ effectId, ...intent });
+        return { effectId };
+      },
+      task: () => null,
+      recordTask: () => {},
+      events: () => [],
+      pendingEvents: () => [],
+    };
+    const staleDisp = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'Look' }],
+        toolCalls: [{
+          id: 'tc-stale-work-vis',
+          type: 'function',
+          function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true }) },
+        }],
+        supportsImages: true,
+        sessionId: testSessionId,
+        observation: onlineObs,
+        origin: 'human',
+      },
+      { username: testUsername, sessionId: testSessionId, graphExecution: staleExec } as any,
+      {},
+    );
+    const freshRead = staleDispatches.find(d => d.payload?.input?.vision?.operation === 'freshPerception');
+    assert.ok(freshRead);
+
+    const tenMinAgoIso = new Date(Date.now() - 600_000).toISOString();
+    const invalidWindowExpiresIso = new Date(Date.now() + 17_500).toISOString();
+    const recordedStaleFrames: any[] = [];
+    const waitStale = await embodiedToolWaitNode.execute(
+      { dispatchState: staleDisp.dispatchState },
+      {
+        username: testUsername,
+        sessionId: testSessionId,
+        graphExecution: {
+          executionId: 'exec-stale-work-vis',
+          task: () => null,
+          recordTask: () => {},
+          events: () => staleDispatches.map(d => ({
+            kind: 'work_result',
+            payload: {
+              effectId: d.effectId,
+              result: {
+                state: 'completed',
+                result: d.effectId === freshRead.effectId
+                  ? {
+                      vision: {
+                        operation: 'freshPerception',
+                        perception: {
+                          version: 1,
+                          robotId: 'bot1',
+                          epoch: 2,
+                          gatewayInstance: 'gw1',
+                          frameCounter: 55,
+                          timeBasis: 'gateway_receipt',
+                          observedAt: tenMinAgoIso,
+                          expiresAt: invalidWindowExpiresIso,
+                          backend: 'rtdetrv2',
+                          model: 'rtdetr',
+                          summary: 'Old stale scene',
+                          objects: [],
+                          uncertainties: [],
+                        },
+                      },
+                      visual: {
+                        id: 'ainekio-camera-gw1-bot1-2-55',
+                        timestamp: tenMinAgoIso,
+                        mimeType: 'image/jpeg',
+                        dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+                      },
+                    }
+                  : { vision: { operation: 'depthDemand', enabled: true } },
+              },
+            },
+          })),
+          pendingEvents: () => [],
+          recordFrames: (frames: any[]) => recordedStaleFrames.push(...frames),
+        },
+      } as any,
+      {},
+    );
+    assert.equal(recordedStaleFrames.length, 0, '10-minute-old workVisualFrame must not be recorded');
+    const staleToolMsg = (waitStale.messages as any[]).find(m => m.role === 'tool');
+    assert.equal(typeof staleToolMsg.content, 'string', 'Stale JPEG pixels must not be attached as image_url');
+    const staleParsed = JSON.parse(staleToolMsg.content);
+    assert.equal(staleParsed.status, 'stale_frame');
+    assert.equal(staleParsed.frame_stale, true);
+    assert.equal(staleParsed.observed_at, tenMinAgoIso);
+    assert.equal(typeof staleParsed.age_ms, 'number');
+    assert.ok(staleParsed.age_ms >= 590_000);
+  } finally {
+    disconnect();
+  }
+});

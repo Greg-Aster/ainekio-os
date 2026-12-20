@@ -289,7 +289,7 @@ export async function executeToolLoopContextInit(
     companionContext,
   });
   const resolvedSpeaker = origin === 'human'
-    ? resolveToolLoopHumanSpeaker({ owner, personaName, observation })
+    ? resolveToolLoopHumanSpeaker({ owner, personaName, companionContext, observation })
     : origin;
   const resolvedChannel = origin === 'human'
     ? resolveToolLoopHumanChannel(observation)

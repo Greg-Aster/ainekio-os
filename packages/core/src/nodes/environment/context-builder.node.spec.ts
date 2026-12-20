@@ -1730,7 +1730,7 @@ test('C16: tool_loop retains persona.identity.humanName in messages[1].companion
     assert.equal(res.messages[0].content, DEFAULT_TOOL_LOOP_SYSTEM_PROMPT)
     const payload = JSON.parse(String(res.messages[1].content))
     assert.equal('persona_prompt' in payload, false, 'Stage 3-4 suppresses persona_prompt')
-    assert.equal(payload.speaker, 'user', 'Speaker remains "user" without visual face match')
+    assert.equal(payload.speaker, 'Greg', 'Resolves configured companion human_name when profile owner matches personaName')
     assert.equal(payload.companion?.persona_name, 'Ainekio')
     assert.equal(payload.companion?.human_name, 'Greg')
   } finally {
@@ -1953,4 +1953,45 @@ test('tool_loop envelope preserves multiplayer room speaker, channel, and robot_
   assert.equal(envelope.speaker, 'Operator - V3')
   assert.equal(envelope.channel, 'multiplayer-room')
   assert.equal(envelope.robot?.robot_id, 'ainekio-v2-sim')
+})
+
+test('tool_loop reports camera_offline perception attribution and maintains alternating user/assistant dialogue prefix', async () => {
+  const { buildToolLoopDialoguePrefixMessages } = await import('../../environment-interface/tool-loop.js')
+  const offlineObs = {
+    ...observation(),
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', cameraReady: false, motionAvailable: true },
+    },
+  } as unknown as EnvironmentObservation
+  const built = await environmentContextBuilderNode.execute(
+    {
+      origin: 'human',
+      instruction: 'Are you alive?',
+      observation: offlineObs,
+      conversationHistory: [
+        { role: 'assistant', content: 'Leading orphan assistant reply', timestamp: '2026-12-20T00:50:00Z' },
+        { role: 'user', content: 'First prompt', timestamp: '2026-12-20T00:51:00Z' },
+        { role: 'user', content: 'Follow-up prompt before reply', timestamp: '2026-12-20T00:51:05Z' },
+        { role: 'assistant', content: 'Combined reply part 1', timestamp: '2026-12-20T00:51:10Z' },
+        { role: 'assistant', content: 'Combined reply part 2', timestamp: '2026-12-20T00:51:12Z' },
+      ],
+    },
+    { username: 'Ainekio', cognitiveMode: 'environment', currentTime: '2026-12-20T00:53:00Z' },
+    { purpose: 'tool_loop' },
+  )
+  const roles = built.loopMessages.map((m: { role: string }) => m.role)
+  assert.deepEqual(roles, ['system', 'user', 'assistant', 'user'], 'Dialogue prefix must coalesce consecutive same-role entries before final user envelope')
+  const finalEnvelope = JSON.parse(String(built.loopMessages.at(-1)!.content))
+  assert.deepEqual(finalEnvelope.robot?.perception, { available: false, reason: 'camera_offline' })
+
+  const directPrefix = buildToolLoopDialoguePrefixMessages([
+    { role: 'user', content: 'A' },
+    { role: 'user', content: 'B' },
+    { role: 'assistant', content: 'C' },
+  ] as any)
+  assert.deepEqual(directPrefix, [
+    { role: 'user', content: 'A\n\nB' },
+    { role: 'assistant', content: 'C' },
+  ])
 })

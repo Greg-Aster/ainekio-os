@@ -260,7 +260,7 @@ export async function initializeReasoningTurn(params: InitTurnParams): Promise<R
         personaText,
         batteryVoltage: bridgeOut?.batteryVoltage,
         bodyState: bridgeOut?.bodyState,
-        event: eventReqOut?.bodyEvent ?? bridgeOut?.bodyEvent ?? null,
+        event: eventReqOut?.bodyEvent ?? (origin === 'body_event' ? bridgeOut?.bodyEvent ?? null : null),
         autonomyTasks: eventReqOut?.autonomyTasks ?? context.autonomyTasks ?? [],
         activeDesires: eventReqOut?.activeDesires ?? context.activeDesires ?? [],
         activationState: eventReqOut?.activationState ?? context.activationState ?? null,

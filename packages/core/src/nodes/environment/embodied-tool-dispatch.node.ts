@@ -702,9 +702,11 @@ function buildImmediateSenseSnapshot(
   const depthClearanceM = spatialClearance
     ? Number(spatialClearance.centerMetres.toFixed(2))
     : (rawCenter !== undefined ? Number(rawCenter.toFixed(2)) : undefined);
-  const frameId = perception
-    ? perceptionFrameId(perception)
-    : (latestObs?.visual?.id ?? latestObs?.visuals?.at(-1)?.id ?? null);
+  const body = isRecord(state.body) ? state.body : null;
+  const cameraOffline = body?.cameraReady === false;
+  const frameId = cameraOffline
+    ? null
+    : (perception ? perceptionFrameId(perception) : (latestObs?.visual?.id ?? latestObs?.visuals?.at(-1)?.id ?? null));
   const detections = filterPlausiblePassiveDetections(perception?.objects).slice(0, 12).map(compactPerceptionObject);
   const projectedPoints = pointQueries && pointQueries.length > 0
     ? projectPointsFromDepthSpatial(pointQueries, latestObs)
@@ -712,6 +714,7 @@ function buildImmediateSenseSnapshot(
   return {
     status: 'ok',
     frame_id: frameId,
+    ...(cameraOffline ? { camera_ready: false } : {}),
     ...(perception?.observedAt ? { observed_at: perception.observedAt } : {}),
     ...(yaw !== undefined ? { yaw_deg: yaw } : {}),
     ...(typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
@@ -1108,18 +1111,28 @@ export const embodiedToolDispatchNode = defineNode({
           continue;
         }
         const pointQueries = parseImagePointQueries(args.points);
-        const awaitDepth = args.depth === true
-          || pointQueries.length > 0
-          || (Boolean(capabilities?.visual) && (
-            args.curiosity_sectors === true
-            || (wantsInspectFrame && Boolean(prior?.lastMotionCompletedAt))
-          ));
+        const latestSenseObservation = (sessionId ? getLatestEnvironmentObservation(sessionId) : null) ?? observation;
+        const senseBody = isRecord(latestSenseObservation?.state?.body)
+          ? latestSenseObservation.state.body
+          : (isRecord(observation?.state?.body) ? observation.state.body : null);
+        if ((wantsInspectFrame || wantsPhoto) && senseBody?.cameraReady === false) {
+          pendingItems.push({
+            toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
+            immediateResult: {
+              ...buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors),
+              status: 'camera_offline', frame_id: null, camera_ready: false, visual_unavailable: true,
+              reason: 'camera_offline', error: 'Robot camera is offline (camera_ready: false)',
+            },
+          });
+          continue;
+        }
+        const awaitDepth = args.depth === true || pointQueries.length > 0 || (Boolean(capabilities?.visual) && (
+          args.curiosity_sectors === true || (wantsInspectFrame && Boolean(prior?.lastMotionCompletedAt))
+        ));
         const wantsDepth = awaitDepth || (Boolean(capabilities?.visual) && wantsInspectFrame);
         const markTrackId = typeof args.mark_inspected_track_id === 'string' ? args.mark_inspected_track_id.trim() : '';
         const includeCuriosity = true;
-
         const currentPerception = sessionId ? getEnvironmentPerception(sessionId) : null;
-        const latestSenseObservation = (sessionId ? getLatestEnvironmentObservation(sessionId) : null) ?? observation;
         const perceptionStaleAfterMotion = Boolean(
           prior?.lastMotionCompletedAt
           && (!currentPerception || Date.parse(currentPerception.observedAt) < Date.parse(prior.lastMotionCompletedAt)),
@@ -1776,12 +1789,7 @@ export const embodiedToolDispatchNode = defineNode({
         const username = typeof context.username === 'string' ? context.username.trim() : '';
         if (!requestText) {
           pendingItems.push({
-            toolCallId: callId,
-            toolName,
-            canonicalKey,
-            args,
-            duplicateMeta,
-            kind: 'immediate',
+            toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
             immediateResult: { admitted: false, error: 'delegate_operator requires a non-empty request' },
           });
           continue;
@@ -1790,28 +1798,15 @@ export const embodiedToolDispatchNode = defineNode({
         if (target === 'memory_search') {
           if (!context.graphExecution || !username) {
             pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'immediate',
+              toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
               immediateResult: { admitted: false, error: 'memory_search requires authenticated durable runtime' },
             });
             continue;
           }
-          const auth = authorizeDelegation(username, {
-            requireOwner: false,
-            actionLabel: 'memory_search',
-          });
+          const auth = authorizeDelegation(username, { requireOwner: false, actionLabel: 'memory_search' });
           if (!auth.authorized) {
             pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'immediate',
+              toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
               immediateResult: { admitted: false, error: auth.error },
             });
             continue;
@@ -1819,22 +1814,12 @@ export const embodiedToolDispatchNode = defineNode({
           const eff = context.graphExecution.dispatch({
             kind: 'coordinator_work',
             payload: {
-              type: 'semantic_search',
-              username,
-              source: 'environment',
-              maxAttempts: 1,
-              input: { query: requestText, limit: 5 },
-              metadata: { producer: 'embodied-tool-dispatch' },
+              type: 'semantic_search', username, source: 'environment', maxAttempts: 1,
+              input: { query: requestText, limit: 5 }, metadata: { producer: 'embodied-tool-dispatch' },
             },
           });
           pendingItems.push({
-            toolCallId: callId,
-            toolName,
-            canonicalKey,
-            args,
-            duplicateMeta,
-            kind: 'memory_search',
-            effectId: eff.effectId,
+            toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'memory_search', effectId: eff.effectId,
           });
           continue;
         }
@@ -1842,28 +1827,15 @@ export const embodiedToolDispatchNode = defineNode({
         if (target === 'big_brother_tool') {
           if (!context.graphExecution || !username) {
             pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'immediate',
+              toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
               immediateResult: { admitted: false, error: 'big_brother_tool requires authenticated durable runtime' },
             });
             continue;
           }
-          const auth = authorizeDelegation(username, {
-            requireOwner: true,
-            actionLabel: 'Big Brother tool execution',
-          });
+          const auth = authorizeDelegation(username, { requireOwner: true, actionLabel: 'Big Brother tool execution' });
           if (!auth.authorized) {
             pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'immediate',
+              toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
               immediateResult: { admitted: false, error: auth.error },
             });
             continue;
@@ -1874,12 +1846,7 @@ export const embodiedToolDispatchNode = defineNode({
           );
           if (!delegatedModel) {
             pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'immediate',
+              toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
               immediateResult: {
                 admitted: false,
                 error: 'Big Brother delegation is disabled in the active Local model configuration; complete this turn directly with embodied or conversation tools.',
@@ -1897,7 +1864,7 @@ export const embodiedToolDispatchNode = defineNode({
               || delegatedModel.metadata?.cliProvider === 'qwen-code')
               ? delegatedModel.metadata.cliProvider
               : undefined;
-            const originalInstruction = instruction.trim() || requestText;
+            const originalInstruction = origin === 'human' ? (instruction.trim() || requestText) : requestText;
             const childContext = buildBigBrotherChildGraphContext({
               ...context,
               ...(userMessageEntry ? { userMessageEntry } : {}),
@@ -1905,13 +1872,8 @@ export const embodiedToolDispatchNode = defineNode({
             const eff = context.graphExecution.dispatch({
               kind: 'coordinator_work',
               payload: {
-                type: 'big_brother_escalation',
-                handler: 'environment.tools',
-                resource: 'big-brother-tools',
-                executionScope: 'independent',
-                source: 'environment',
-                username,
-                maxAttempts: 1,
+                type: 'big_brother_escalation', handler: 'environment.tools', resource: 'big-brother-tools',
+                executionScope: 'independent', source: 'environment', username, maxAttempts: 1,
                 input: {
                   request: requestText,
                   selectedContext: {
@@ -1920,8 +1882,9 @@ export const embodiedToolDispatchNode = defineNode({
                     readOnly,
                   },
                   responseContext: {
-                    currentInstruction: originalInstruction,
-                    ...(originalInstruction !== requestText ? { delegatedRequest: requestText } : {}),
+                    currentInstruction: requestText,
+                    delegatedRequest: requestText,
+                    ...(originalInstruction !== requestText ? { originatingUserTurn: originalInstruction } : {}),
                   },
                   requestedAt,
                   ...(childContext.inReplyTo ? { inReplyTo: childContext.inReplyTo } : {}),

@@ -849,6 +849,7 @@ function summarizeSenseDelta(
     lastMotionCompletedAt?: string | null;
     missingCapturedFrame?: boolean;
     fallbackObservation?: EnvironmentObservation | null;
+    rejectedStaleVisual?: { id?: string; observedAt: string; ageMs: number } | null;
   },
 ): {
   delta: Record<string, unknown>;
@@ -858,7 +859,10 @@ function summarizeSenseDelta(
   const latestObs = (sessionId ? (getLatestEnvironmentObservation(sessionId) ?? null) : null)
     ?? options?.fallbackObservation
     ?? null;
+  const nowMs = Date.now();
   let inlinePerception: EnvironmentPerception | null = null;
+  let invalidPerceptionObservedAt: string | undefined;
+  let invalidPerceptionError: string | undefined;
   let inlineSpatialCuriosity: Record<string, unknown> | null = null;
   let depthClearanceM: number | undefined;
   let gatewayProjectedPoints: Array<Record<string, unknown>> | undefined;
@@ -867,9 +871,18 @@ function summarizeSenseDelta(
     if (isRecord(res.vision)) {
       if (isRecord(res.vision.perception)) {
         try {
-          inlinePerception = normalizeEnvironmentPerception(res.vision.perception);
-        } catch {
-          // Keep null if invalid.
+          const normalized = normalizeEnvironmentPerception(res.vision.perception);
+          if (nowMs >= Date.parse(normalized.expiresAt)) {
+            invalidPerceptionObservedAt ??= normalized.observedAt;
+            invalidPerceptionError ??= 'Perception validity window expired before inspection completed.';
+          } else {
+            inlinePerception = normalized;
+          }
+        } catch (error) {
+          if (typeof res.vision.perception.observedAt === 'string' && res.vision.perception.observedAt.trim()) {
+            invalidPerceptionObservedAt ??= res.vision.perception.observedAt.trim();
+          }
+          invalidPerceptionError ??= error instanceof Error ? error.message : String(error);
         }
       }
       if (isRecord(res.vision.spatialCuriosity)) {
@@ -1030,6 +1043,14 @@ function summarizeSenseDelta(
     ?? (perception && (!options?.inspectedFrame || perceptionFresh)
       ? perceptionFrameId(perception)
       : fallbackObsFrameId);
+  const staleObservedAt = !capturedFrame && !perception
+    ? (options?.rejectedStaleVisual?.observedAt ?? invalidPerceptionObservedAt)
+    : undefined;
+  const staleObsMs = staleObservedAt ? Date.parse(staleObservedAt) : NaN;
+  const staleAgeMs = staleObservedAt
+    ? (options?.rejectedStaleVisual?.ageMs ?? (Number.isFinite(staleObsMs) ? Math.max(0, nowMs - staleObsMs) : undefined))
+    : undefined;
+  const frameStale = Boolean(staleObservedAt);
   const visualUnavailable = Boolean(
     options?.inspectedFrame
     && !options?.capturedPhoto
@@ -1037,15 +1058,23 @@ function summarizeSenseDelta(
     && !failed
     && !capturedFrame,
   );
-  const status = options?.missingCapturedFrame ? 'missing_frame' : (failed && feedback ? feedback.type : 'ok');
+  const status = options?.missingCapturedFrame
+    ? 'missing_frame'
+    : (failed && feedback
+      ? feedback.type
+      : (frameStale ? 'stale_frame' : 'ok'));
   const delta: Record<string, unknown> = {
     status,
-    frame_id: frameId,
+    frame_id: frameStale ? null : frameId,
+    ...(frameStale ? { frame_stale: true } : {}),
     ...(visualUnavailable ? { visual_unavailable: true } : {}),
     ...(options?.capturedPhoto === true && !options?.missingCapturedFrame && !failed && Boolean(frameId)
       ? { photo_captured: true }
       : {}),
-    ...(perception?.observedAt ? { observed_at: perception.observedAt } : {}),
+    ...(perception?.observedAt
+      ? { observed_at: perception.observedAt }
+      : (staleObservedAt ? { observed_at: staleObservedAt } : {})),
+    ...(staleAgeMs !== undefined ? { age_ms: staleAgeMs } : {}),
     ...(yaw !== undefined ? { yaw_deg: yaw } : {}),
     ...(typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
     detections,
@@ -1055,7 +1084,9 @@ function summarizeSenseDelta(
     ...(projectedPoints && projectedPoints.length > 0 ? { projected_points: projectedPoints } : {}),
     ...(options?.missingCapturedFrame
       ? { error: 'Correlated camera observation arrived without a valid JPEG frame.' }
-      : (failed && feedback?.message ? { error: feedback.message } : {})),
+      : (failed && feedback?.message
+        ? { error: feedback.message }
+        : (frameStale && invalidPerceptionError ? { error: invalidPerceptionError } : {}))),
   };
   return { delta, allInspectedTrackIds, unforwardedTrackIds };
 }
@@ -1432,7 +1463,12 @@ export const embodiedToolWaitNode = defineNode({
           pendingEffectIds.delete(effId);
           const workRes = isRecord(payload.result) ? payload.result : { state: 'completed' };
           workResultByEffectId.set(effId, workRes);
-          if (workRes.state === 'completed' && isRecord(workRes.result) && isRecord(workRes.result.visual)) {
+          if (
+            workRes.state === 'completed'
+            && isRecord(workRes.result)
+            && isRecord(workRes.result.visual)
+            && !(isRecord(workRes.result.vision) && workRes.result.vision.operation === 'freshPerception')
+          ) {
             const vis = workRes.result.visual as unknown as EnvironmentVisualFrame;
             if (typeof vis.id === 'string' && validEnvironmentJpegDataUrl(vis.dataUrl)) {
               execution?.recordFrames?.([vis]);
@@ -1922,6 +1958,9 @@ export const embodiedToolWaitNode = defineNode({
       if (item.kind === 'capture_photo' || item.kind === 'visual_read') {
         const extraResults: Array<Record<string, unknown>> = [];
         let workVisualFrame: EnvironmentVisualFrame | null = null;
+        let rejectedStaleVisual: { id?: string; observedAt: string; ageMs: number } | null = null;
+        const wallNowMs = Date.now();
+        const motionMs = lastMotionCompletedAt ? Date.parse(lastMotionCompletedAt) : NaN;
         for (const eid of [item.effectId, ...(item.extraEffectIds ?? [])]) {
           if (!eid) continue;
           const rec = workResultByEffectId.get(eid);
@@ -1929,8 +1968,37 @@ export const embodiedToolWaitNode = defineNode({
             extraResults.push(rec.result);
             if (!workVisualFrame && isRecord(rec.result.visual)) {
               const vis = rec.result.visual as unknown as EnvironmentVisualFrame;
-              if (typeof vis.id === 'string' && validEnvironmentJpegDataUrl(vis.dataUrl)) {
+              const visTsMs = typeof vis.timestamp === 'string' ? Date.parse(vis.timestamp) : NaN;
+              let pairedPerceptionInvalid = false;
+              if (isRecord(rec.result.vision) && isRecord(rec.result.vision.perception)) {
+                try {
+                  const norm = normalizeEnvironmentPerception(rec.result.vision.perception);
+                  pairedPerceptionInvalid = wallNowMs >= Date.parse(norm.expiresAt);
+                } catch {
+                  pairedPerceptionInvalid = true;
+                }
+              }
+              const syntheticFutureClock = Number.isFinite(motionMs) && motionMs > wallNowMs;
+              const effectiveNowMs = syntheticFutureClock && Number.isFinite(visTsMs) && visTsMs >= motionMs - 50 && visTsMs <= motionMs + 30_000
+                ? visTsMs
+                : wallNowMs;
+              const effectiveLastMotionAt = syntheticFutureClock && item.args.inspect_frame !== true
+                ? null
+                : lastMotionCompletedAt;
+              if (
+                !pairedPerceptionInvalid
+                && isFreshObservationVisualFrame(vis, {
+                  nowMs: effectiveNowMs,
+                  lastMotionCompletedAt: effectiveLastMotionAt,
+                })
+              ) {
                 workVisualFrame = vis;
+              } else if (typeof vis.timestamp === 'string' && Number.isFinite(visTsMs)) {
+                rejectedStaleVisual ??= {
+                  ...(typeof vis.id === 'string' ? { id: vis.id } : {}),
+                  observedAt: vis.timestamp,
+                  ageMs: Math.max(0, Math.round(wallNowMs - visTsMs)),
+                };
               }
             }
           }
@@ -1976,6 +2044,7 @@ export const embodiedToolWaitNode = defineNode({
             lastMotionCompletedAt,
             missingCapturedFrame,
             fallbackObservation: latestObservation,
+            rejectedStaleVisual,
           },
         );
         const delta = senseSummary.delta;

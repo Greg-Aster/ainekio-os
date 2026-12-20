@@ -254,3 +254,69 @@ test('conversation mode excludes direct terminal entries and replies while retai
     conversation.splice(0, conversation.length, ...original)
   }
 })
+
+test('prunes overnight dream residue older than 18h and daydream residue older than 4h while keeping fresh dreams and reflections', async () => {
+  const origConv = [...conversation]
+  const origInner = [...inner]
+  try {
+    const nowMs = Date.parse('2026-12-20T18:00:00.000Z')
+    const isoOffsetHours = (hoursAgo: number) => new Date(nowMs - hoursAgo * 60 * 60 * 1000).toISOString()
+    conversation.splice(0, conversation.length, {
+      role: 'user',
+      content: 'Good afternoon!',
+      timestamp: isoOffsetHours(0.1),
+    })
+    inner.splice(
+      0,
+      inner.length,
+      {
+        role: 'thought',
+        content: 'Stale dream from two days ago',
+        timestamp: isoOffsetHours(30),
+        meta: { source: 'dreamer' },
+      } as any,
+      {
+        role: 'thought',
+        content: 'Fresh dream from last night',
+        timestamp: isoOffsetHours(8),
+        meta: { source: 'dreamer' },
+      } as any,
+      {
+        role: 'thought',
+        content: 'Stale daydream from 6 hours ago',
+        timestamp: isoOffsetHours(6),
+        meta: { source: 'daydreamer' },
+      } as any,
+      {
+        role: 'thought',
+        content: 'Recent daydream from 2 hours ago',
+        timestamp: isoOffsetHours(2),
+        meta: { source: 'daydreamer' },
+      } as any,
+      {
+        role: 'assistant',
+        content: 'Recent embodied reflection',
+        timestamp: isoOffsetHours(24),
+        meta: { dialogueSource: 'environment-mode' },
+      } as any,
+    )
+
+    const result = await ConversationHistoryNode.execute(
+      {},
+      { username: 'fixture', currentTime: new Date(nowMs).toISOString() } as any,
+      { includeInnerDialogue: true },
+    )
+    assert.deepEqual(
+      result.history.map((m: any) => m.content),
+      [
+        '[Inner thought - thought]: Fresh dream from last night',
+        '[Inner thought - thought]: Recent daydream from 2 hours ago',
+        '[Inner thought - assistant]: Recent embodied reflection',
+        'Good afternoon!',
+      ],
+    )
+  } finally {
+    conversation.splice(0, conversation.length, ...origConv)
+    inner.splice(0, inner.length, ...origInner)
+  }
+})

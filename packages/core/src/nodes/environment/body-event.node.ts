@@ -124,7 +124,22 @@ export const environmentEventRequestNode = defineNode({
     }
 
     // 3. Body event turn (unified across wake, tipped, rapid_movement, servo_stall, and custom body events)
-    const rawBodyEvent = decision?.event ?? context.environmentObservation?.state?.bodyEvent ?? null
+    const obsPerceptionEvent = typeof context.environmentObservation?.metadata?.perceptionEvent === 'string'
+      ? context.environmentObservation.metadata.perceptionEvent.trim()
+      : ''
+    const candidateStateBodyEvent = (!obsPerceptionEvent || obsPerceptionEvent === 'body_event')
+      ? context.environmentObservation?.state?.bodyEvent
+      : null
+    const validStateBodyEvent = candidateStateBodyEvent
+      && typeof candidateStateBodyEvent === 'object'
+      && !Array.isArray(candidateStateBodyEvent)
+      && (
+        (candidateStateBodyEvent as Record<string, any>).name === 'body_event'
+        || typeof (candidateStateBodyEvent as Record<string, any>).data?.kind === 'string'
+      )
+      ? candidateStateBodyEvent
+      : null
+    const rawBodyEvent = decision?.event ?? validStateBodyEvent ?? null
     if (decision || rawBodyEvent) {
       const eventData = (rawBodyEvent as Record<string, any>)?.data ?? {}
       const eventKind = typeof eventData.kind === 'string' && eventData.kind.trim()

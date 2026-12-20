@@ -1319,3 +1319,45 @@ test('switching from a physical robot to a virtual robot on the same sessionId c
   assert.equal(afterUnready.body?.telemetryAt, t2)
   assert.deepEqual(afterUnready.body?.battery, { voltage: null, observedAt: '' })
 })
+
+test('robot_status_out clears cross-robot lastAction and stale environmentDescription when camera is offline', async () => {
+  const username = 'status-cross-robot-camera-off'
+  const simAction = {
+    actionId: 'sim-stretch-1',
+    type: 'requestMotion',
+    description: 'Startup stretch sequence',
+    status: 'completed',
+    message: 'Completed',
+    completedAt: '2026-12-20T00:10:00.000Z',
+    robotId: 'ainekio-v2-sim',
+  }
+  saveRobotStatus(username, situation, {
+    ...sources,
+    body: {
+      ...sources.body,
+      sessionId: 'sim-session',
+      state: { body: { authenticated: true, robotId: 'ainekio-v2-sim', cameraReady: true, motionAvailable: true } },
+    },
+    lastAction: simAction,
+  })
+  assert.equal(loadRobotStatus(username)?.lastAction?.robotId, 'ainekio-v2-sim')
+
+  const { outputs } = await statusGraph(username, [{
+    inputs: {
+      observation: {
+        sessionId: 'live-session',
+        environmentId: 'ainekio',
+        timestamp: '2026-12-20T00:50:00.000Z',
+        state: {
+          body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', cameraReady: false, motionAvailable: true },
+        },
+        capabilities: { actions: ['move', 'stop'] },
+      },
+      userInstruction: 'Are you alive?',
+      response: 'Yes, I am here with you.',
+    },
+  }])
+  assert.equal(outputs[0].status.lastAction, null, 'Cross-robot sim lastAction must not carry onto physical robot')
+  assert.equal(outputs[0].status.lastBodyAction, null, 'Cross-robot sim lastBodyAction must not carry onto physical robot')
+  assert.equal(outputs[0].status.situation.environmentDescription, '', 'Stale environmentDescription must clear when cameraReady is false')
+})

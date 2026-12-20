@@ -3561,7 +3561,8 @@ test('delegate_operator faithfully dispatches every model-selected delegation wi
       // Child Big Brother Tool Workflow uses role='persona' without embodied tools
       if (role === 'persona' && (!Array.isArray(inputs.tools) || inputs.tools.length === 0)) {
         const payload = JSON.parse(String(inputs.messages?.[1]?.content ?? '{}'))
-        assert.equal(payload.currentInstruction, userInstruction, 'Child workflow receives original user instruction')
+        assert.equal(payload.currentInstruction, payload.toolWork?.request, 'Child result workflow scopes currentInstruction to delegatedRequest')
+        assert.equal(payload.originatingUserTurn, userInstruction, 'Child result workflow preserves originatingUserTurn provenance separately')
         return {
           response: `Completed delegated task: ${payload.toolWork?.request} -> ${payload.toolWork?.result}`,
           thinking: '',

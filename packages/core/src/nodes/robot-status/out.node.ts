@@ -74,12 +74,18 @@ function lastAction(
   const terminal = isRecord(inputs.terminalFeedback) ? inputs.terminalFeedback : null
   const bridgeRecord = isRecord(inputs.bridgeRecord) ? inputs.bridgeRecord : null
   const id = actionId(inputs)
+  const currentObservation = inputs.observation as EnvironmentObservation | undefined
+  const currentRobotId = cleanText((currentObservation?.state?.body as Record<string, unknown> | undefined)?.robotId, 160)
   const previousAction = previous?.lastAction
-  const matchingPrevious = previousAction && (!id || previousAction.actionId === id)
+  const sameRobotPreviousAction = previousAction
+    && (!currentRobotId || !previousAction.robotId || previousAction.robotId === currentRobotId)
     ? previousAction
     : null
+  const matchingPrevious = sameRobotPreviousAction && (!id || sameRobotPreviousAction.actionId === id)
+    ? sameRobotPreviousAction
+    : null
   const compact = taskAction(selected)
-  if (!compact && !terminal) return previousAction ?? null
+  if (!compact && !terminal) return sameRobotPreviousAction ?? null
   return {
     actionId: id || matchingPrevious?.actionId || '',
     type: compact?.type || matchingPrevious?.type || '',
@@ -275,6 +281,26 @@ function projectRobotStatus(inputs: Record<string, unknown>, context: NodeExecut
   const previousSituation = previous?.situation
   const obsState = observation && isRecord(observation.state) ? observation.state : null
   const obsBody = obsState && isRecord(obsState.body) ? obsState.body : null
+  const currentRobotId = cleanText(obsBody?.robotId, 160)
+  const previousBodyState = previous?.body?.state && isRecord(previous.body.state) ? previous.body.state : null
+  const previousBodyRecord = previousBodyState && isRecord(previousBodyState.body) ? previousBodyState.body : null
+  const previousRobotId = cleanText(previousBodyRecord?.robotId, 160) || cleanText(previous?.lastAction?.robotId, 160)
+  const crossRobotChanged = Boolean(currentRobotId && previousRobotId && currentRobotId !== previousRobotId)
+  const cameraOffline = obsBody?.cameraReady === false
+  const livePerception = obsState && isRecord(obsState.perception) ? obsState.perception : null
+  const livePerceptionSummary = !cameraOffline ? cleanText(livePerception?.summary, 1_000) : ''
+  const retainedEnvironmentDescription = cameraOffline || crossRobotChanged
+    ? ''
+    : (previousSituation?.environmentDescription || '')
+  const nextEnvironmentDescription = reportedEnvironment
+    || livePerceptionSummary
+    || retainedEnvironmentDescription
+    || (!cameraOffline ? semanticSummary : '')
+  const clearedStaleEnvironmentDescription = Boolean(
+    (cameraOffline || crossRobotChanged)
+    && previousSituation?.environmentDescription
+    && !nextEnvironmentDescription,
+  )
   const previousUncertaintyEnvAt = previous?.situationEvidence?.uncertainties?.sourceUpdatedAt.environment ?? ''
   const clearSupersededUncertainties = Boolean(
     visualObservation?.frames?.length
@@ -285,9 +311,7 @@ function projectRobotStatus(inputs: Record<string, unknown>, context: NodeExecut
   )
   const nextSituation = {
     situationalSummary: semanticSummary,
-    environmentDescription: reportedEnvironment
-      || previousSituation?.environmentDescription
-      || semanticSummary,
+    environmentDescription: nextEnvironmentDescription,
     currentGoal: task?.decision.objectiveComplete === true || task?.decision.outcome === 'abandon'
       ? ''
       : task?.objective || previousSituation?.currentGoal || '',
@@ -325,7 +349,7 @@ function projectRobotStatus(inputs: Record<string, unknown>, context: NodeExecut
   const suppliedSummary = Boolean(reportedSummary)
   for (const field of [
     ...(suppliedSummary ? ['situationalSummary'] as const : []),
-    ...(reportedEnvironment || (!previousSituation?.environmentDescription && suppliedSummary) ? ['environmentDescription'] as const : []),
+    ...(reportedEnvironment || livePerceptionSummary || clearedStaleEnvironmentDescription || (!previousSituation?.environmentDescription && suppliedSummary && !cameraOffline) ? ['environmentDescription'] as const : []),
     ...(userInstruction ? ['userContext'] as const : []),
     ...(clearSupersededUncertainties ? ['uncertainties'] as const : []),
   ]) situationEvidence[field] = {

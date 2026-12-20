@@ -257,3 +257,62 @@ test('unadmitted speech logs environment_observation_not_admitted while state-on
     setAuditEnabled(false)
   }
 })
+
+test('cross-reconnect body_event with changed sessionId is deduplicated by (robotId, eventId) and human voice observations enqueue at critical priority', async () => {
+  const makeTipped = (obsId: string, sessionId: string) => ({
+    id: obsId,
+    sessionId,
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    timestamp: new Date().toISOString(),
+    capabilities: { actions: [] },
+    metadata: { perceptionEvent: 'body_event' },
+    state: {
+      body: { robotId: 'ainekio-p4-e6ebe5', authenticated: true },
+      bodyEvent: {
+        name: 'body_event',
+        event_id: 'tip-across-reconnect-1',
+        robot_id: 'ainekio-p4-e6ebe5',
+        epoch: 4,
+        data: { kind: 'tipped', tilt_deg: 63 },
+      },
+    },
+  })
+
+  const first = await handleEnvironmentBridgeObservation({
+    body: makeTipped('tip-obs-1', 'ainekio-gateway-session-a'),
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(first.status, 200)
+  const firstWorkId = (first.data as any).workId
+  assert.ok(firstWorkId)
+  assert.equal(getQueueManager().getTask(firstWorkId)?.priority, 'high')
+
+  // Replay after gateway reconnect under a NEW sessionId must deduplicate on (robotId, eventId)
+  const reconnected = await handleEnvironmentBridgeObservation({
+    body: makeTipped('tip-obs-2', 'ainekio-gateway-session-b'),
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(reconnected.status, 200)
+  assert.equal((reconnected.data as any).workId, firstWorkId)
+
+  // Human voice turn enqueues at critical priority
+  const ts = new Date().toISOString()
+  const voiceRes = await handleEnvironmentBridgeObservation({
+    body: {
+      id: 'voice-critical-obs',
+      sessionId: 'ainekio-gateway-session-b',
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      timestamp: ts,
+      capabilities: { actions: ['stop'] },
+      metadata: { perceptionEvent: 'audio_utterance', audioUtteranceId: 'utt-crit-1' },
+      text: [{ id: 'utt-crit-1', source: 'player', text: 'Are you alive?', timestamp: ts, channel: 'microphone' }],
+      state: { body: { robotId: 'ainekio-p4-e6ebe5', authenticated: true } },
+    },
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(voiceRes.status, 200)
+  const voiceTask = getQueueManager().getTask((voiceRes.data as any).workId)
+  assert.equal(voiceTask?.priority, 'critical')
+})
