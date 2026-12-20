@@ -32,6 +32,9 @@ let semiAssessmentMinutes = 5
 let bodyConnected = true
 let submitWorkImpl: ((input: any) => Promise<any>) | undefined
 let useRealSubconsciousGovernor = false
+let salienceEvalCount = 0
+let inFlightSalienceEvals = 0
+let lastSemiTriggered = false
 let mockSemiOriginMs: number | null = null
 let mockSemiLastMinutes = 5
 const configuration = { ...core.loadRobotOperatorConfig(), enabled: true }
@@ -52,57 +55,58 @@ const coreMock = mock.module('@metahuman/core', { namedExports: {
       : ({ manifest: { modelId: 'subconscious_core_v1' } } as any),
   resetLiveSalienceGovernorState: (username?: string) => {
     mockSemiOriginMs = null
+    lastSemiTriggered = false
     core.resetLiveSalienceGovernorState(username)
   },
   evaluateLiveSalienceGovernor: async (params: any) => {
-    if (useRealSubconsciousGovernor) {
-      return core.evaluateLiveSalienceGovernor(params)
-    }
-    if (params.mode === 'semi') {
-      const mins = params.semiAssessmentMinutes ?? 5
-      const now = Date.now()
-      if (mockSemiOriginMs === null || mins !== mockSemiLastMinutes) {
-        mockSemiOriginMs = now
-        mockSemiLastMinutes = mins
+    inFlightSalienceEvals += 1
+    try {
+      if (useRealSubconsciousGovernor) {
+        const res = await core.evaluateLiveSalienceGovernor(params)
+        lastSemiTriggered = (res.semiAccumulation?.triggeredOperationIds.length ?? 0) > 0
+        return res
       }
-      const pct = Math.min(100, ((now - mockSemiOriginMs) / (mins * 60_000)) * 100)
-      const triggered = pct >= 100 ? ['robot-autonomy-executor'] : []
-      if (triggered.length > 0) mockSemiOriginMs = null
+      if (params.mode === 'semi') {
+        const mins = params.semiAssessmentMinutes ?? 5
+        const now = Date.now()
+        if (mockSemiOriginMs === null || mins !== mockSemiLastMinutes) {
+          mockSemiOriginMs = now
+          mockSemiLastMinutes = mins
+        }
+        const pct = Math.min(100, ((now - mockSemiOriginMs) / (mins * 60_000)) * 100)
+        const triggered = pct >= 100 ? ['robot-autonomy-executor'] : []
+        if (triggered.length > 0) mockSemiOriginMs = null
+        lastSemiTriggered = triggered.length > 0
+        return {
+          gate: { admittedTaskIds: ['robot-autonomy-executor'], gatedOperations: {}, steerableExecutionIds: [] },
+          salience: {
+            policyId: 'subconscious_core_v1', action: triggered.length > 0 ? 'propose_switch' : 'stay_available',
+            continueScore: 0, stayAvailableScore: 80, selectedOperationId: triggered[0] ?? null,
+            operationScores: { 'robot-autonomy-executor': pct }, reason: 'Fixture Semi SubconsciousCore',
+          },
+          vector: {} as any, evidenceSummary: {} as any,
+          semiAccumulation: {
+            levelsBeforeReset: { 'robot-autonomy-executor': Math.round(pct) },
+            levelsAfterReset: { 'robot-autonomy-executor': triggered.length > 0 ? 0 : Math.round(pct) },
+            triggeredOperationIds: triggered,
+          },
+        } as any
+      }
+      mockSemiOriginMs = null
+      lastSemiTriggered = false
       return {
         gate: { admittedTaskIds: ['robot-autonomy-executor'], gatedOperations: {}, steerableExecutionIds: [] },
         salience: {
-          policyId: 'subconscious_core_v1',
-          action: triggered.length > 0 ? 'propose_switch' : 'stay_available',
-          continueScore: 0,
-          stayAvailableScore: 80,
-          selectedOperationId: triggered[0] ?? null,
-          operationScores: { 'robot-autonomy-executor': pct },
-          reason: 'Fixture Semi SubconsciousCore',
+          policyId: 'subconscious_core_v1', action: 'propose_switch', continueScore: 5, stayAvailableScore: 15,
+          selectedOperationId: 'robot-autonomy-executor', operationScores: { 'robot-autonomy-executor': 90 },
+          reason: 'Fixture Full SubconsciousCore',
         },
-        vector: {} as any,
-        evidenceSummary: {} as any,
-        semiAccumulation: {
-          levelsBeforeReset: { 'robot-autonomy-executor': Math.round(pct) },
-          levelsAfterReset: { 'robot-autonomy-executor': triggered.length > 0 ? 0 : Math.round(pct) },
-          triggeredOperationIds: triggered,
-        },
+        vector: {} as any, evidenceSummary: {} as any,
       } as any
+    } finally {
+      inFlightSalienceEvals -= 1
+      salienceEvalCount += 1
     }
-    mockSemiOriginMs = null
-    return {
-      gate: { admittedTaskIds: ['robot-autonomy-executor'], gatedOperations: {}, steerableExecutionIds: [] },
-      salience: {
-        policyId: 'subconscious_core_v1',
-        action: 'propose_switch',
-        continueScore: 5,
-        stayAvailableScore: 15,
-        selectedOperationId: 'robot-autonomy-executor',
-        operationScores: { 'robot-autonomy-executor': 90 },
-        reason: 'Fixture Full SubconsciousCore',
-      },
-      vector: {} as any,
-      evidenceSummary: {} as any,
-    } as any
   },
   writeRobotOperatorRuntimeState: (value: Omit<RobotOperatorRuntimeState, 'version' | 'serviceId' | 'updatedAt'>) => {
     runtimeWrites += 1
@@ -139,11 +143,9 @@ async function until(predicate: () => boolean) {
   while (!predicate()) { assert.ok(realNow() < deadline, `Active Operator did not reach expected state: ${runtime?.reason}`); await sleep(10) }
 }
 async function advanceMockTime(totalMs: number) {
-  let remaining = totalMs
-  while (remaining > 0) {
+  for (let remaining = totalMs; remaining > 0; ) {
     const step = Math.min(remaining, 200)
-    mock.timers.tick(step)
-    remaining -= step
+    mock.timers.tick(step); remaining -= step
     for (let i = 0; i < 6; i += 1) await Promise.resolve()
   }
 }
@@ -153,10 +155,7 @@ function emitDomainEvent(event: string, data?: Record<string, unknown>) {
 }
 function setMode(value: typeof mode) {
   mode = value
-  fs.writeFileSync(
-    path.join(root, 'logs/run/active-operator-config.json'),
-    JSON.stringify({ autonomyMode: mode, semiAssessmentMinutes }),
-  )
+  fs.writeFileSync(path.join(root, 'logs/run/active-operator-config.json'), JSON.stringify({ autonomyMode: mode, semiAssessmentMinutes }))
 }
 async function start() {
   const previous = process.listeners('SIGTERM')
@@ -184,20 +183,11 @@ test('Full continuously assesses after empty, failed and cancelled assessments w
     await until(() => admitted === 2)
     assert.notEqual(items[0].idempotencyKey, first.idempotencyKey, 'A fresh assessment is new work, not a replay of its predecessor')
     const independent = { ...items[0], id: 'independent-reflection', handler: 'agent.reflector', input: { agentId: 'reflector' }, metadata: { producer: 'trigger-manager' } }
-    for (const [state, eventType] of [
-      ['completed', 'task_completed'],
-      ['failed', 'task_failed'],
-      ['cancelled', 'task_cancelled'],
-    ] as const) {
+    for (const [state, eventType] of [['completed', 'task_completed'], ['failed', 'task_failed'], ['cancelled', 'task_cancelled']] as const) {
       const before = admitted
       items = [{ ...items.at(-1)!, state }, independent]
       emitDomainEvent('queue.task_terminal', {
-        taskId: items[0].id,
-        eventType,
-        handler: 'workflow.robot-autonomy-controller',
-        type: 'generic',
-        state,
-        producer: 'robot-operator',
+        taskId: items[0].id, eventType, handler: 'workflow.robot-autonomy-controller', type: 'generic', state, producer: 'robot-operator',
       })
       await until(() => admitted === before + 1)
       assert.ok(items.includes(independent), 'Selected tasks remain independent and are not cancelled or replayed')
@@ -286,26 +276,20 @@ test('FSWatcher scopes non-recursively away from ephemeral logs/run trees and ha
 
     // Queue SQLite WAL writes from a failed autonomy item must NOT re-trigger assess() in a tight feedback loop.
     items = [{ ...items[0], state: 'failed' }]
-    for (let i = 0; i < 5; i++) {
-      wakeQueue()
-      await sleep(15)
-    }
-    emitDomainEvent('graph.node.error')
-    await sleep(30)
+    for (let i = 0; i < 5; i++) { wakeQueue(); await sleep(15) }
+    emitDomainEvent('graph.node.error'); await sleep(30)
     assert.equal(admitted, baseline + 1, 'Queue SQLite churn and graph.node.error must not trigger a retry storm')
 
     const ephemeralDir = path.join(root, 'logs/run/terminal/jobs/metahuman-gemini-acp-test/home/.gemini/antigravity-cli/brain/test/.system_generated/logs')
     fs.mkdirSync(ephemeralDir, { recursive: true })
     fs.rmSync(path.join(root, 'logs/run/terminal'), { recursive: true, force: true })
-
     observed[0].watcher.emit('error', Object.assign(new Error('ENOENT: synthetic watch error'), { code: 'ENOENT' }))
 
     items = []
     fs.writeFileSync(path.join(root, 'logs/run/buffer-notifications/fixture-conversation.notify'), new Date().toISOString())
     await until(() => admitted === baseline + 2)
   } finally {
-    await stop()
-    watchMock.mock.restore()
+    await stop(); watchMock.mock.restore()
   }
   for (const entry of observed) {
     assert.equal(entry.watcher.listenerCount('error'), 0, `watcher for ${entry.target} should remove listeners on close`)
@@ -313,26 +297,19 @@ test('FSWatcher scopes non-recursively away from ephemeral logs/run trees and ha
 })
 
 test('Admission failure reports failure cleanly, recovers on watched transition, and settles to dormant if mode becomes reactive', async () => {
-  mode = 'full'
-  items = []
-  executions = []
+  mode = 'full'; items = []; executions = []
   let attempts = 0
   const baseline = admitted
   submitWorkImpl = async (input: any) => {
-    attempts += 1
-    if (attempts === 1) {
-      throw new Error('Coordinator submission failed (503)')
-    }
+    if (++attempts === 1) throw new Error('Coordinator submission failed (503)')
     const task = { ...input, id: `fixture-work-${++admitted}`, state: 'queued', createdAt: new Date().toISOString(), attempt: 0 }
-    items.push(task)
-    return task
+    items.push(task); return task
   }
   const stop = await start()
   try {
     await until(() => runtime?.lifecycle === 'failed')
     assert.equal(runtime?.reason, 'Coordinator submission failed (503)')
     assert.equal(admitted, baseline)
-
     emitDomainEvent('graph.execution.completed')
     await until(() => admitted === baseline + 1 && runtime?.lifecycle === 'armed')
 
@@ -340,18 +317,13 @@ test('Admission failure reports failure cleanly, recovers on watched transition,
     items = []
     let releaseAttempt!: () => void
     const blocked = new Promise<void>(resolve => { releaseAttempt = resolve })
-    submitWorkImpl = async () => {
-      await blocked
-      throw new Error('Coordinator submission failed (503)')
-    }
+    submitWorkImpl = async () => { await blocked; throw new Error('Coordinator submission failed (503)') }
     emitDomainEvent('graph.execution.completed')
     await until(() => runtime?.lifecycle === 'admitting')
-    mode = 'reactive'
-    releaseAttempt()
+    mode = 'reactive'; releaseAttempt()
     await until(() => runtime?.lifecycle === 'dormant')
   } finally {
-    submitWorkImpl = undefined
-    await stop()
+    submitWorkImpl = undefined; await stop()
   }
 })
 
@@ -361,41 +333,23 @@ test('writeRobotOperatorRuntimeState and robot-operator skip unchanged semantic 
       .map(id => [id, { id, enabled: true, handler: `workflow.${id}`, graph: id }]),
   ) as RobotOperatorRuntimeState['children']
 
-  const first = core.writeRobotOperatorRuntimeState({
-    mode: 'reactive',
-    lifecycle: 'dormant',
-    reason: 'Reactive mode',
-    children: sampleChildren,
-  })
+  const first = core.writeRobotOperatorRuntimeState({ mode: 'reactive', lifecycle: 'dormant', reason: 'Reactive mode', children: sampleChildren })
   const firstStat = fs.statSync(core.ROBOT_OPERATOR_RUNTIME_FILE)
   await sleep(15)
-  const duplicate = core.writeRobotOperatorRuntimeState({
-    mode: 'reactive',
-    lifecycle: 'dormant',
-    reason: 'Reactive mode',
-    children: sampleChildren,
-  })
+  const duplicate = core.writeRobotOperatorRuntimeState({ mode: 'reactive', lifecycle: 'dormant', reason: 'Reactive mode', children: sampleChildren })
   const duplicateStat = fs.statSync(core.ROBOT_OPERATOR_RUNTIME_FILE)
   assert.equal(duplicate.updatedAt, first.updatedAt, 'unchanged runtime state must preserve updatedAt')
   assert.equal(duplicateStat.mtimeMs, firstStat.mtimeMs, 'unchanged runtime state must not rewrite robot-operator-state.json')
   assert.equal(duplicateStat.ino, firstStat.ino, 'unchanged runtime state must not replace file inode')
 
   await sleep(15)
-  const changed = core.writeRobotOperatorRuntimeState({
-    mode: 'full',
-    lifecycle: 'armed',
-    reason: 'Assessing operation activation',
-    children: sampleChildren,
-  })
+  const changed = core.writeRobotOperatorRuntimeState({ mode: 'full', lifecycle: 'armed', reason: 'Assessing operation activation', children: sampleChildren })
   const changedStat = fs.statSync(core.ROBOT_OPERATOR_RUNTIME_FILE)
   assert.equal(changed.mode, 'full')
   assert.equal(changed.lifecycle, 'armed')
   assert.notEqual(changedStat.mtimeMs, firstStat.mtimeMs, 'changed semantic state must immediately update robot-operator-state.json')
 
-  setMode('reactive')
-  bodyConnected = true
-  items = []
-  executions = []
+  setMode('reactive'); bodyConnected = true; items = []; executions = []
   const stop = await start()
   try {
     await until(() => runtime?.lifecycle === 'dormant' && runtime?.reason === 'Reactive mode')
@@ -403,8 +357,7 @@ test('writeRobotOperatorRuntimeState and robot-operator skip unchanged semantic 
     const dormantStat = fs.statSync(core.ROBOT_OPERATOR_RUNTIME_FILE)
     for (let i = 0; i < 5; i++) {
       fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({ seq: i }))
-      wakeQueue()
-      await sleep(15)
+      wakeQueue(); await sleep(15)
     }
     assert.equal(runtimeWrites, dormantWrites, 'unchanged reactive ticks and bridge telemetry must not republish runtime state')
     assert.equal(fs.statSync(core.ROBOT_OPERATOR_RUNTIME_FILE).mtimeMs, dormantStat.mtimeMs)
@@ -420,14 +373,11 @@ test('writeRobotOperatorRuntimeState and robot-operator skip unchanged semantic 
     assert.equal(runtimeWrites, armedWrites, 'unchanged 5Hz bridge telemetry in full mode must not republish runtime state')
 
     const independent = { ...items[0], id: 'independent-work', handler: 'agent.reflector', input: { agentId: 'reflector' }, metadata: { producer: 'trigger-manager' } }
-    items = [independent]
-    bodyConnected = false
+    items = [independent]; bodyConnected = false
     fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({ connected: false }))
     await until(() => admitted === beforeFull + 2)
   } finally {
-    bodyConnected = true
-    setMode('reactive')
-    await stop()
+    bodyConnected = true; setMode('reactive'); await stop()
   }
 })
 
@@ -450,19 +400,13 @@ test('Semi-Auto cold boot and body connection stay armed on semiAssessmentMinute
     // Body connects on startup — must update baseline without triggering an immediate Semi assessment.
     bodyConnected = true
     fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({
-      sessions: {
-        'fixture-body': {
-          sessionId: 'fixture-body',
-          status: 'connected',
-          latestObservation: {
-            state: {
-              body: { robotId: 'p4' },
-              gateway: { robots: { p4: { posture: 'stand', mode: 'idle', status: { output_fault: false } } } },
-              spatialCuriosity: { secondsStationary: 0, sectors: [{ sector: 0, objects: ['chair'] }] },
-            },
-          },
+      sessions: { 'fixture-body': { sessionId: 'fixture-body', status: 'connected', latestObservation: {
+        state: {
+          body: { robotId: 'p4' },
+          gateway: { robots: { p4: { posture: 'stand', mode: 'idle', status: { output_fault: false } } } },
+          spatialCuriosity: { secondsStationary: 0, sectors: [{ sector: 0, objects: ['chair'] }] },
         },
-      },
+      } } },
     }))
     // Cold-boot startup buffer notification must respect Semi accumulation pace.
     fs.writeFileSync(path.join(root, 'logs/run/buffer-notifications/fixture-owner-inner.notify'), new Date().toISOString())
@@ -483,18 +427,12 @@ test('Semi-Auto cold boot and body connection stay armed on semiAssessmentMinute
     await advanceMockTime(1)
     await until(() => admitted === baseline + 1)
   } finally {
-    bodyConnected = true
-    setMode('reactive')
-    await stop()
-    mock.timers.reset()
+    bodyConnected = true; setMode('reactive'); await stop(); mock.timers.reset()
   }
 })
 
 test('C3: Full-Auto admits next assessment immediately on queue.task_terminal even while dispatched TTS, commands, and controller-produced operations are still in flight', async () => {
-  bodyConnected = true
-  semiAssessmentMinutes = 5
-  items = []
-  executions = []
+  bodyConnected = true; semiAssessmentMinutes = 5; items = []; executions = []
   const baseline = admitted
   setMode('full')
   const stop = await start()
@@ -502,45 +440,22 @@ test('C3: Full-Auto admits next assessment immediately on queue.task_terminal ev
     await until(() => admitted === baseline + 1)
     const finishedAssessment = items[0]
     // Simulate active in-flight speech, body command, and controller-spawned background operation
-    const inFlightTts = {
-      ...finishedAssessment,
-      id: 'tts-in-flight',
-      handler: 'tts.robot-speech',
-      state: 'leased' as const,
-      metadata: { producer: 'robot-autonomy-controller' },
-    }
-    const inFlightCommand = {
-      ...finishedAssessment,
-      id: 'cmd-in-flight',
-      handler: 'environment.command',
-      state: 'queued' as const,
-      metadata: { producer: 'robot-autonomy-controller' },
-    }
-    const inFlightAgent = {
-      ...finishedAssessment,
-      id: 'agent-in-flight',
-      handler: 'agent.dreamer',
-      state: 'leased' as const,
-      metadata: { producer: 'robot-autonomy-controller' },
-    }
+    const inFlightTts = { ...finishedAssessment, id: 'tts-in-flight', handler: 'tts.robot-speech', state: 'leased' as const, metadata: { producer: 'robot-autonomy-controller' } }
+    const inFlightCommand = { ...finishedAssessment, id: 'cmd-in-flight', handler: 'environment.command', state: 'queued' as const, metadata: { producer: 'robot-autonomy-controller' } }
+    const inFlightAgent = { ...finishedAssessment, id: 'agent-in-flight', handler: 'agent.dreamer', state: 'leased' as const, metadata: { producer: 'robot-autonomy-controller' } }
     items = [inFlightTts, inFlightCommand, inFlightAgent]
 
     // Controller assessment completes via queue.task_terminal while all 3 dispatched operations remain active
     emitDomainEvent('queue.task_terminal', {
-      taskId: finishedAssessment.id,
-      eventType: 'task_completed',
-      handler: 'workflow.robot-autonomy-controller',
-      type: 'generic',
-      state: 'completed',
-      producer: 'robot-operator',
+      taskId: finishedAssessment.id, eventType: 'task_completed', handler: 'workflow.robot-autonomy-controller',
+      type: 'generic', state: 'completed', producer: 'robot-operator',
     })
     await until(() => admitted === baseline + 2)
     assert.ok(items.some(task => task.id === 'tts-in-flight'), 'In-flight TTS stays independent')
     assert.ok(items.some(task => task.id === 'cmd-in-flight'), 'In-flight body command stays independent')
     assert.ok(items.some(task => task.id === 'agent-in-flight'), 'In-flight background agent stays independent')
   } finally {
-    setMode('reactive')
-    await stop()
+    setMode('reactive'); await stop()
   }
 })
 
@@ -548,11 +463,7 @@ test('Unified 5 Hz SubconsciousCore (subconscious_core_v1) fails explicitly when
   useRealSubconsciousGovernor = true
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
   fs.copyFileSync(new URL('../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
-
-  bodyConnected = false
-  semiAssessmentMinutes = 1
-  items = []
-  executions = []
+  bodyConnected = false; semiAssessmentMinutes = 1; items = []; executions = []
   const baseline = admitted
   setMode('full')
   const stop = await start()
@@ -575,17 +486,31 @@ test('Unified 5 Hz SubconsciousCore (subconscious_core_v1) fails explicitly when
     assert.equal(admitted, baseline, 'Full Auto stay_available must not admit optional controller work')
 
     // 2. Semi-Auto 5 Hz (200 ms) accumulation: initializes at 0% on mode entry, then integrates to 100% and admits on resource="system"
-    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: realNow() })
+    const deterministicDaytimeMs = new Date(2026, 5, 15, 14, 0, 0).getTime()
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: deterministicDaytimeMs })
+    lastSemiTriggered = false
     setMode('semi')
     emitDomainEvent('graph.execution.completed')
     await until(() => runtime?.mode === 'semi' && Boolean(runtime?.salience))
+    // Allow any fs.watch wake from active-operator-config.json to settle so salienceTickTimer is cleanly armed
+    await sleep(30)
+    await until(() => inFlightSalienceEvals === 0)
+    for (let k = 0; k < 4; k += 1) await Promise.resolve()
     assert.equal(admitted, baseline, 'Semi mode entry starts at 0% and does not admit prematurely')
 
-    // Advance 5 Hz (200 ms) ticks until peak salience reaches 100% under semiAssessmentMinutes=1
-    for (let step = 0; step < 2_000 && admitted === baseline; step += 1) {
+    // Advance 5 Hz (200 ms) ticks lock-stepped with async governor completion until peak salience reaches 100%
+    for (let step = 0; step < 3_000 && admitted === baseline && !lastSemiTriggered; step += 1) {
+      const prevEvals = salienceEvalCount
       mock.timers.tick(200)
-      await sleep(2)
+      for (let k = 0; k < 8 && (salienceEvalCount === prevEvals || inFlightSalienceEvals > 0); k += 1) {
+        await Promise.resolve()
+      }
+      if (salienceEvalCount === prevEvals || inFlightSalienceEvals > 0) {
+        await until(() => salienceEvalCount > prevEvals && inFlightSalienceEvals === 0)
+      }
+      for (let k = 0; k < 4; k += 1) await Promise.resolve()
     }
+    await until(() => admitted === baseline + 1)
     assert.equal(admitted, baseline + 1, 'Semi-Auto must trigger controller workflow once salience reaches 100%')
     const semiAdmitted = items.at(-1)!
     assert.equal(semiAdmitted.handler, 'workflow.robot-autonomy-controller')
@@ -593,10 +518,7 @@ test('Unified 5 Hz SubconsciousCore (subconscious_core_v1) fails explicitly when
     assert.ok(Array.isArray((semiAdmitted.input as any)?.semiTrigger?.triggeredOperationIds))
     assert.equal((semiAdmitted.input as any).semiTrigger.triggeredOperationIds.length, 1)
   } finally {
-    useRealSubconsciousGovernor = false
-    mock.timers.reset()
-    setMode('reactive')
-    await stop()
+    useRealSubconsciousGovernor = false; mock.timers.reset(); setMode('reactive'); await stop()
     fs.rmSync(path.join(root, 'out/subconscious-governor'), { recursive: true, force: true })
   }
 })
