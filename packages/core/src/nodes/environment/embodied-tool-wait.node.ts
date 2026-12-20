@@ -1410,7 +1410,7 @@ export const embodiedToolWaitNode = defineNode({
     const ttsReason = typeof delivery?.reason === 'string' && delivery.reason ? delivery.reason : undefined;
 
     for (const item of state.pendingItems) {
-      if (item.kind === 'environment_action' && item.actionId) {
+      if (item.kind === 'environment_action' && item.actionId && !item.nonBlocking) {
         pendingActionIds.add(item.actionId);
       } else if (item.kind === 'capture_photo') {
         if (item.actionId) {
@@ -2129,8 +2129,8 @@ export const embodiedToolWaitNode = defineNode({
 
       if (item.kind === 'environment_action') {
         const fb = item.actionId ? feedbackByActionId.get(item.actionId) : undefined;
-        const status = fb?.type ?? 'completed';
-        if (item.requestedAction && ['requestMotion', 'look', 'move'].includes(String(item.requestedAction.type))) {
+        const status = fb?.type ?? (item.nonBlocking ? 'admitted' : 'completed');
+        if (!item.nonBlocking && item.requestedAction && ['requestMotion', 'look', 'move'].includes(String(item.requestedAction.type))) {
           lastMotionCompletedAt = fb?.timestamp ?? new Date().toISOString();
         }
         const fbData = isRecord(fb?.data) ? fb.data : {};
@@ -2138,6 +2138,7 @@ export const embodiedToolWaitNode = defineNode({
           status,
           action_id: item.actionId ?? '',
           applied: status === 'completed',
+          ...(item.nonBlocking && !fb ? { concurrent_with_speech: true } : {}),
           ...(fb?.message ? { message: fb.message } : {}),
           ...(fbData.worst_joint_err_deg !== undefined ? { worst_joint_err_deg: fbData.worst_joint_err_deg } : {}),
           ...(fbData.stall_mask !== undefined ? { stall_mask: fbData.stall_mask } : {}),

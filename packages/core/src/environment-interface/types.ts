@@ -1,6 +1,7 @@
 import type { EnvironmentVisualFrame } from '../types/environment.js';
+import type { EnvironmentMotionIntent } from './posture-intent.js';
 
-export type { EnvironmentVisualFrame };
+export type { EnvironmentVisualFrame, EnvironmentMotionIntent };
 
 export type EnvironmentActionType =
   | 'move'
@@ -286,6 +287,7 @@ export interface EnvironmentAction {
   movementUpdate?: { actionId: string; revision: number; controls: Record<string, number> };
 
   description?: string;
+  intent?: EnvironmentMotionIntent;
   expression?: string;
   displayToken?: string;
   displayIfToken?: string;

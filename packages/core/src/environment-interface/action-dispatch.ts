@@ -17,6 +17,7 @@ import type {
   EnvironmentFeedback,
 } from './types.js';
 import { environmentActionHasEnded } from './types.js';
+import { describeMotionIntent, normalizeMotionIntent } from './posture-intent.js';
 import {
   environmentActionStageDurations,
   mergeEnvironmentActionTiming,
@@ -99,7 +100,19 @@ function normalizeAction(
     if (typeof action.detach !== 'boolean') throw new Error('Invalid detach');
     if (action.type !== 'stop') throw new Error('Environment detach is only valid for stop actions');
   }
-  if (action.type === 'requestMotion' && !action.description?.trim()) throw new Error('Environment requestMotion action requires a description');
+  if (action.intent !== undefined && action.type !== 'requestMotion') {
+    throw new Error('Environment motion intent is only valid for requestMotion actions');
+  }
+  const normalizedIntent = action.intent !== undefined ? normalizeMotionIntent(action.intent) : undefined;
+  if (action.intent !== undefined && !normalizedIntent) {
+    throw new Error('Environment requestMotion intent requires a preset or attitude offset');
+  }
+  const resolvedMotionDescription = action.type === 'requestMotion'
+    ? (action.description?.trim() || (normalizedIntent ? describeMotionIntent(normalizedIntent) : ''))
+    : undefined;
+  if (action.type === 'requestMotion' && !resolvedMotionDescription) {
+    throw new Error('Environment requestMotion action requires a description');
+  }
   if (action.type === 'faceExpression') {
     if (action.displayRelease !== true && !action.expression?.trim()) throw new Error('Environment faceExpression action requires an expression identifier');
     if ((action.displayRelease === true || action.displayToken !== undefined)
@@ -176,7 +189,8 @@ function normalizeAction(
     text: action.text?.trim(),
     vector: action.vector,
     direction: action.direction,
-    description: type === 'requestMotion' ? action.description?.trim() : undefined,
+    description: type === 'requestMotion' ? resolvedMotionDescription : undefined,
+    ...(type === 'requestMotion' && normalizedIntent ? { intent: normalizedIntent } : {}),
     expression: type === 'faceExpression' ? action.expression?.trim() : undefined,
     ...(type === 'faceExpression' ? {
       displayToken: action.displayToken, displayIfToken: action.displayIfToken, displayTimeoutMs: action.displayTimeoutMs,

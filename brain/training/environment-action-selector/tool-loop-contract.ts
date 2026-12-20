@@ -1,12 +1,8 @@
 export const TOOL_LOOP_SYSTEM_HEADER = 'Role: embodied_tool_loop_specialist'
 
 export const EMBODIED_TOOL_NAMES = [
-  'sense_environment',
-  'move_body',
-  'control_posture_or_expression',
-  'speak_aloud',
-  'delegate_operator',
-  'complete_or_park_objective',
+  'sense_environment', 'move_body', 'control_posture_or_expression',
+  'speak_aloud', 'delegate_operator', 'complete_or_park_objective',
 ] as const
 
 export type EmbodiedToolName = (typeof EMBODIED_TOOL_NAMES)[number]
@@ -25,10 +21,7 @@ export interface OpenAIToolDefinition {
   }
 }
 
-/**
- * Exact 6 compact native OpenAI tools specified in
- * `05-unified-reasoning-loop-architecture-and-migration-plan.md` §2.2.
- */
+/** Exact 6 compact native OpenAI tools specified in `05-unified-reasoning-loop-architecture-and-migration-plan.md` §2.2. */
 export const EMBODIED_NATIVE_TOOLS: readonly OpenAIToolDefinition[] = [
   {
     type: 'function',
@@ -88,15 +81,22 @@ export const EMBODIED_NATIVE_TOOLS: readonly OpenAIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'control_posture_or_expression',
-      description: 'Execute posture/Freestyle gesture via Body Control or set LCD face expression.',
+      description: 'Execute fast parameterized posture/social gesture (preset and/or torso yaw_deg +left/-right, pitch_deg +up/-down, roll_deg +right/-left, dz_mm), free-form Freestyle description, or LCD face expression.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: ['kind'],
         properties: {
           kind: { type: 'string', enum: ['posture', 'freestyle_gesture', 'face_expression', 'head_pan_tilt'] },
+          preset: { type: 'string', enum: ['stand', 'sit', 'crouch', 'lay_down', 'rest', 'orient', 'head_tilt', 'nod', 'perk_up', 'wave', 'bow', 'stretch', 'shrug'] },
           description: { type: 'string' },
           expression: { type: 'string' },
+          yaw_deg: { type: 'number' },
+          pitch_deg: { type: 'number' },
+          roll_deg: { type: 'number' },
+          dz_mm: { type: 'number' },
+          side: { type: 'string', enum: ['left', 'right'] },
+          cycles: { type: 'integer' },
           pan_deg: { type: 'number' },
           tilt_deg: { type: 'number' },
         },

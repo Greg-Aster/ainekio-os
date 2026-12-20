@@ -53,3 +53,239 @@ test('motion descriptions use the advertised action contract and require their a
     assert.ok(parsed.errors.length)
   }
 })
+
+test('prepareEnvironmentCommand admits structured EnvironmentMotionIntent and synthesizes deterministic description', () => {
+  const work = prepareEnvironmentCommand(
+    { type: 'requestMotion', intent: { preset: 'nod', yaw_deg: -14, cycles: 2 } },
+    { sessionId: 'p4' },
+  )
+  assert.equal(work.input.type, 'requestMotion')
+  assert.equal(work.input.description, 'nod (yaw=-14.0, cycles=2)')
+  assert.deepEqual(work.input.intent, { preset: 'nod', yaw_deg: -14, cycles: 2 })
+
+  assert.throws(
+    () => prepareEnvironmentCommand({ type: 'requestMotion', intent: { preset: 'backflip' as any } }, { sessionId: 'p4' }),
+    /Unsupported motion intent preset/,
+  )
+  assert.throws(
+    () => prepareEnvironmentCommand({ type: 'requestMotion', intent: { cycles: 2 } }, { sessionId: 'p4' }),
+    /requires a preset or attitude offset/,
+  )
+  assert.throws(
+    () => prepareEnvironmentCommand({ type: 'stop', intent: { preset: 'stand' } }, { sessionId: 'p4' }),
+    /only valid for requestMotion/,
+  )
+})
+
+test('compactRobotBaseline projects factual robot.stance from joint_feedback and omits it when absent', async () => {
+  const { buildToolLoopInitialUserMessage } = await import('../../environment-interface/tool-loop.js')
+  const makeEnvelope = (imu?: Record<string, unknown>, outputsReleased = false) =>
+    JSON.parse(
+      buildToolLoopInitialUserMessage({
+        origin: 'human',
+        speaker: 'Owner',
+        request: 'Hi',
+        observation: {
+          sessionId: 'p4',
+          environmentId: 'ainekio',
+          adapter: 'ainekio-gateway',
+          timestamp: '2026-12-20T12:00:00Z',
+          capabilities: { actions: ['requestMotion', 'move', 'stop'] },
+          state: {
+            adapterConnected: true,
+            body: { authenticated: true, robotId: 'p4', cameraReady: true, motionAvailable: true },
+            gateway: {
+              robots: {
+                p4: {
+                  status: {
+                    ...(outputsReleased ? { outputs_released: true } : {}),
+                    ...(imu ? { imu } : {}),
+                  },
+                },
+              },
+            },
+          },
+        } as any,
+        quietHours: { enabled: false, active: false },
+        timestamp: '2026-12-20T12:00:00Z',
+      }),
+    )
+
+  // Absent joint_feedback -> stance omitted
+  assert.equal('stance' in makeEnvelope().robot, false)
+
+  // Standing, seated, crouched, prone, and released stances
+  const standAngles = [0, -5.46, -62.08, 0, -5.46, -62.08, 0, -5.46, -62.08, 0, -5.46, -62.08]
+  const sitAngles = [0, -21.8, -10.64, 0, -21.8, -10.64, 0, 13.74, -65.79, 0, 13.74, -65.79]
+  const crouchAngles = [0, -21.5, -36.0, 0, -21.5, -36.0, 0, -21.5, -36.0, 0, -21.5, -36.0]
+  const proneAngles = [-28, 33.34, 50.91, -28, 33.34, 50.91, -28, 33.34, 50.91, -28, 33.34, 50.91]
+
+  assert.equal(makeEnvelope({ joint_feedback: { filtered_model_deg: standAngles, usable_mask: 0xfff } }).robot.stance, 'stand')
+  assert.equal(makeEnvelope({ joint_feedback: { filtered_model_deg: sitAngles, usable_mask: 0xfff } }).robot.stance, 'sit')
+  assert.equal(makeEnvelope({ joint_feedback: { filtered_model_deg: crouchAngles, usable_mask: 0xfff } }).robot.stance, 'crouch')
+  assert.equal(makeEnvelope({ joint_feedback: { filtered_model_deg: proneAngles, usable_mask: 0xfff } }).robot.stance, 'prone')
+  assert.equal(makeEnvelope({ joint_feedback: { filtered_model_deg: sitAngles, usable_mask: 0xfff } }, true).robot.stance, 'released')
+})
+
+test('control_posture_or_expression routes parameterized NeuralPose intents concurrently on 1-pass terminal speech and blocks on mid-loop or free-form choreography', async () => {
+  const { setEnvironmentBridgeEnabled } = await import('../../environment-interface/store.js')
+  await import('../index.js')
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+
+  setEnvironmentBridgeEnabled(true)
+  const fullObs = {
+    environmentId: 'fixture',
+    adapter: 'ainekio-gateway',
+    sessionId: 'p4-emote',
+    timestamp: new Date().toISOString(),
+    capabilities: {
+      actions: ['requestMotion', 'move', 'stop', 'faceExpression', 'captureImage'],
+      expressionLibrary: [{ name: 'happy' }, { name: 'curious' }, { name: 'nod' }],
+      visual: true,
+      movement: true,
+    },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, cameraReady: true, motionAvailable: true, robotId: 'p4' },
+    },
+  }
+
+  // 1. 1-pass terminal speech + parameterized NeuralPose emote exits non-blocking with executionScope: 'independent'
+  const dispatches1: any[] = []
+  let waitForEventCalled = false
+  const exec1 = {
+    executionId: 'exec-emote-1',
+    occurrenceId: 'occ-emote-1',
+    events: () => [],
+    pendingEvents: () => [],
+    waitForEvent: () => {
+      waitForEventCalled = true
+      throw new Error('Must not block on physical completion for 1-pass concurrent terminal emote')
+    },
+    task: () => null,
+    recordTask: () => {},
+    recordFrames: () => {},
+    dispatch: (intent: any) => {
+      dispatches1.push(intent)
+      return { effectId: `eff-${dispatches1.length}` }
+    },
+  }
+
+  const disp1 = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
+      toolCalls: [
+        {
+          id: 'c-nod',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({
+              kind: 'freestyle_gesture',
+              preset: 'nod',
+              expression: 'happy',
+              yaw_deg: -14,
+              pitch_deg: 5,
+              cycles: 2,
+            }),
+          },
+        },
+        {
+          id: 'c-done',
+          type: 'function',
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: JSON.stringify({
+              status: 'completed',
+              summary: 'Oriented toward speaker and nodded hello.',
+              speak_final: 'Hey there, good to see you!',
+            }),
+          },
+        },
+      ],
+      observation: fullObs,
+      sessionId: 'p4-emote',
+      origin: 'human',
+    },
+    { username: 'emote-test-user', graphExecution: exec1 } as any,
+    {},
+  )
+
+  assert.equal(disp1.speechText, 'Hey there, good to see you!')
+  const workDispatches1 = dispatches1.filter(d => d.kind === 'coordinator_work')
+  assert.equal(workDispatches1.length, 1)
+  assert.equal(workDispatches1[0].payload.executionScope, 'independent')
+  assert.deepEqual(workDispatches1[0].payload.input.intent, {
+    preset: 'nod',
+    yaw_deg: -14,
+    pitch_deg: 5,
+    cycles: 2,
+    face: 'happy',
+  })
+
+  const wait1 = await embodiedToolWaitNode.execute(
+    { dispatchState: disp1.dispatchState, observation: fullObs },
+    { username: 'emote-test-user', graphExecution: exec1 } as any,
+    {},
+  )
+  assert.equal(waitForEventCalled, false)
+  assert.equal(wait1.done, true)
+  assert.equal(wait1.hasMoreSteps, false)
+  assert.equal(wait1.finalReply, 'Hey there, good to see you!')
+  assert.equal(wait1.bridgeRecord?.status, 'admitted')
+  const nodToolMsg = wait1.messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'c-nod')
+  assert.ok(nodToolMsg)
+  const nodDelta = JSON.parse(String(nodToolMsg.content))
+  assert.equal(nodDelta.status, 'admitted')
+  assert.equal(nodDelta.applied, false)
+  assert.equal(nodDelta.concurrent_with_speech, true)
+
+  // 2. Free-form description without structured parameters omits intent (routes to :8794/generate) and keeps blocking wait
+  const dispatches2: any[] = []
+  const exec2 = {
+    ...exec1,
+    executionId: 'exec-emote-2',
+    dispatch: (intent: any) => {
+      dispatches2.push(intent)
+      return { effectId: `eff2-${dispatches2.length}` }
+    },
+  }
+  const disp2 = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
+      toolCalls: [
+        {
+          id: 'c-free',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({ kind: 'freestyle_gesture', description: 'do an improvised moonwalk flourish' }),
+          },
+        },
+        {
+          id: 'c-done-2',
+          type: 'function',
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: JSON.stringify({
+              status: 'completed',
+              summary: 'Performed moonwalk.',
+              speak_final: 'Watch this!',
+            }),
+          },
+        },
+      ],
+      observation: fullObs,
+      sessionId: 'p4-emote',
+      origin: 'human',
+    },
+    { username: 'emote-test-user', graphExecution: exec2 } as any,
+    {},
+  )
+  const workDispatches2 = dispatches2.filter(d => d.kind === 'coordinator_work')
+  assert.equal(workDispatches2.length, 1)
+  assert.equal(workDispatches2[0].payload.executionScope, undefined)
+  assert.equal('intent' in workDispatches2[0].payload.input, false)
+  assert.equal(disp2.dispatchState.pendingItems[0]?.nonBlocking, undefined)
+})

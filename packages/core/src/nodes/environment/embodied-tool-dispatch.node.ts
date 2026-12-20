@@ -19,6 +19,11 @@ import {
   type PendingToolDispatchItem,
   type ToolCallHistoryEntry,
 } from '../../environment-interface/tool-loop.js';
+import {
+  describeMotionIntent,
+  extractToolMotionIntent,
+  shouldDispatchConcurrentTerminalEmote,
+} from '../../environment-interface/posture-intent.js';
 import { validEnvironmentJpegDataUrl } from '../../environment-interface/visual-correlation.js';
 import {
   resolveInspectedTrackIdsForSense,
@@ -911,6 +916,11 @@ export const embodiedToolDispatchNode = defineNode({
     const speechParts: string[] = [];
     const innerSpeechParts: string[] = [];
     let terminal: EmbodiedTerminalObjective | null = null;
+    const concurrentTerminalEmote = shouldDispatchConcurrentTerminalEmote(toolCalls, {
+      isInnerCompose,
+      assistantText,
+      origin,
+    });
 
     for (const tc of toolCalls) {
       const callId = tc.id || `call_${randomUUID().slice(0, 8)}`;
@@ -1613,7 +1623,7 @@ export const embodiedToolDispatchNode = defineNode({
               expression,
               displayToken: token,
               displayTimeoutMs: 60_000,
-              displayBackground: false,
+              displayBackground: concurrentTerminalEmote,
             },
             {
               allowedActions: ['faceExpression'],
@@ -1640,7 +1650,7 @@ export const embodiedToolDispatchNode = defineNode({
           const eff = context.graphExecution!.dispatch({
             kind: 'coordinator_work',
             actionId: prepared.input.id,
-            payload: prepared,
+            payload: concurrentTerminalEmote ? { ...prepared, executionScope: 'independent' as const } : prepared,
           });
           pendingItems.push({
             toolCallId: callId,
@@ -1653,12 +1663,23 @@ export const embodiedToolDispatchNode = defineNode({
             effectId: eff.effectId,
             sessionId,
             requestedAction: { id: prepared.input.id, type: 'faceExpression', expression },
+            ...(concurrentTerminalEmote ? { nonBlocking: true } : {}),
           });
           continue;
         }
 
         if (kind === 'posture' || kind === 'freestyle_gesture') {
-          const description = typeof args.description === 'string' ? args.description.trim() : '';
+          const allowedExpressions = capabilities?.expressionLibrary?.map(e => e.name) ?? [];
+          const extracted = extractToolMotionIntent(args, allowedExpressions);
+          if (extracted.error) {
+            pendingItems.push({
+              toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
+              immediateResult: { status: 'invalid_arguments', reason: 'invalid_arguments', error: extracted.error },
+            });
+            continue;
+          }
+          const rawDescription = typeof args.description === 'string' ? args.description.trim() : '';
+          const description = rawDescription || (extracted.intent ? describeMotionIntent(extracted.intent) : '');
           if (!description) {
             pendingItems.push({
               toolCallId: callId,
@@ -1667,13 +1688,19 @@ export const embodiedToolDispatchNode = defineNode({
               args,
               duplicateMeta,
               kind: 'immediate',
-              immediateResult: { status: 'invalid_arguments', error: `${kind} requires a non-empty description` },
+              immediateResult: { status: 'invalid_arguments', error: `${kind} requires a non-empty description or preset/attitude offset` },
             });
             continue;
           }
           const actionId = randomUUID();
           const prep = safePrepareEnvironmentCommand(
-            { id: actionId, type: 'requestMotion', sessionId, description },
+            {
+              id: actionId,
+              type: 'requestMotion',
+              sessionId,
+              description,
+              ...(extracted.intent ? { intent: extracted.intent } : {}),
+            },
             {
               allowedActions: ['requestMotion'],
               sessionId,
@@ -1699,7 +1726,7 @@ export const embodiedToolDispatchNode = defineNode({
           const eff = context.graphExecution!.dispatch({
             kind: 'coordinator_work',
             actionId: prepared.input.id,
-            payload: prepared,
+            payload: concurrentTerminalEmote ? { ...prepared, executionScope: 'independent' as const } : prepared,
           });
           pendingItems.push({
             toolCallId: callId,
@@ -1711,7 +1738,13 @@ export const embodiedToolDispatchNode = defineNode({
             actionId: prepared.input.id,
             effectId: eff.effectId,
             sessionId,
-            requestedAction: { id: prepared.input.id, type: 'requestMotion', description },
+            requestedAction: {
+              id: prepared.input.id,
+              type: 'requestMotion',
+              description,
+              ...(extracted.intent ? { intent: extracted.intent } : {}),
+            },
+            ...(concurrentTerminalEmote ? { nonBlocking: true } : {}),
           });
           continue;
         }
