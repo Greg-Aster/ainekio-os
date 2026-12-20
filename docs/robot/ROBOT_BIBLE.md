@@ -200,8 +200,14 @@ owner-confirmed and non-negotiable:
      toggled on (`muted: false`) or off non-destructively in the Flow Editor at
      any time (disconnecting or removing the node remains optional).
    - **Switch Stage 1 — MetaHuman Chat Interface speaker control (profile `etc/voice.json`):**
-     Selects **`Off`** (`speechDisabled: true`), **`Browser`** (`outputTarget: "local"`),
-     or **`Body Control`** (`outputTarget: "robot"`).
+     Selects **`Off`** (`speechDisabled: true`), **`Browser`** (`outputTarget: "local"`,
+     reporting Web Audio `playback_state` transitions via `/api/tts-queue-delivery`
+     to Core [`local-playback-state.ts`](../../packages/core/src/tts/local-playback-state.ts)
+     for `+650 ms` reverb-tail robot-mic echo suppression and Bridge
+     `environment.external_speech` → Body Control per-socket `set_external_speech`
+     duplex leases), or **`Body Control`** (`outputTarget: "robot"`). Per-card
+     in-tab **Speak** replay plays locally in the browser tab regardless of the
+     Stage-1 setting without interrupting active `Body Control` speech.
    - **Switch Stage 2 — Body Control Speech Output switch (Ainekio `speech-output.json`):**
      When routed to `Body Control`, directs playback to either **`robot`**
      (physical robot I2S speaker via `gateway.tts_speak`) or **`computer`**
@@ -444,13 +450,19 @@ function has been demonstrated on the current installation.
 - Each responsibility has one implementation owner. Repairs correct that owner and
   affected consumers, including removal of superseded paths. Repository instructions
   govern changes to prompts, contracts, runtime restrictions and physical behavior.
-- Physical motion separates three distinct responsibilities: Freestyle generates a
-  motion program once from the request, the 50 Hz `NeuralPose` policy executes that
-  program with closed-loop sensorimotor plasticity across starting angles, floor
-  friction and disturbances, and the body's hardware thermal fuse independently cuts
-  power and notifies Ainekio OS only on genuine mechanical binds. Movement defects
-  are repaired in the neural policy or kinematics—never by adding recursive LLM
-  movement-recalculation loops or host-side target clamps.
+- Physical motion separates three distinct responsibilities: Freestyle compiles
+  structured parameterized `NeuralPose` posture/gaze `intent` offsets locally on the
+  4-bar `PoseManifold` in `< 2 ms` from cached RAM sensor state (sit-aware across
+  `sit`, `crouch`, and `stand` stances, projected into model context via factual
+  `robot.stance`, and admitting 1-pass concurrent speech + terminal emote exits—with
+  procedural `NeuralPosePresence` speech-RMS motion retired) or generates a free-form
+  motion program once from `requestMotion.description`; the 50 Hz `NeuralPose` policy
+  executes that program with closed-loop sensorimotor plasticity across starting
+  angles, floor friction and disturbances; and the body's hardware thermal fuse
+  independently cuts power and notifies Ainekio OS only on genuine mechanical binds.
+  Movement defects are repaired in the neural policy or kinematics—never by adding
+  procedural speech-shiver scripts, recursive LLM movement-recalculation loops, or
+  host-side target clamps.
 - **Standing-hold `stop` vs. emergency PWM servo release (`V2`):** On ESP32-P4
   ([`controller_motion.c`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/firmware/esp32p4-wifi6/main/controller_motion.c)),
   `stop` with `detach: true` (`move_body(mode: "stop", release_servos: true)` →

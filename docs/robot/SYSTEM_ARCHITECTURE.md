@@ -207,7 +207,7 @@ flowchart LR
 
 ### Body Control and movement
 
-Body Control runs on the desktop or robot-local host. Freestyle's generator runs as a separate HTTP service (`8794`) that produces one compact motion program per semantic request; `NeuralPose` (`experiments/freestyle/neural_pose/`) executes that program at 50 Hz over `walk_nominal_v1` with continuous sensorimotor adaptation. Firmware executes physical commands (including `walk_target` foot offsets, analytic gaits and the embedded Microduck neural policy) and independently enforces last-ditch `I²t` servo thermal cutoff (`jam_enabled`); returned feedback establishes what happened.
+Body Control runs on the desktop or robot-local host. Freestyle's coordinator compiles structured `requestMotion.intent` posture/gaze offsets locally on the 4-bar `PoseManifold` in `< 2 ms` from fresh (`<= 1.0 s`) gateway RAM sensor state (sit-aware, zero LLM call, replacing retired procedural `NeuralPosePresence` speech-RMS motion), while Freestyle's generator runs as a separate HTTP service (`8794`) that produces one compact motion program per free-form semantic `requestMotion.description`; `NeuralPose` (`experiments/freestyle/neural_pose/`) executes both at 50 Hz over `walk_nominal_v1` with continuous sensorimotor adaptation. Firmware executes physical commands (including `walk_target` foot offsets, analytic gaits and the embedded Microduck neural policy) and independently enforces last-ditch `I²t` servo thermal cutoff (`jam_enabled`); returned feedback establishes what happened.
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"darkMode":true,"background":"#0f172a","primaryColor":"#29233e","primaryTextColor":"#ede9fe","primaryBorderColor":"#b39aef","lineColor":"#94a3b8","edgeLabelBackground":"#17202d","clusterBkg":"#151e2c","clusterBorder":"#526176","titleColor":"#e2e8f0","fontSize":"16px"},"flowchart":{"nodeSpacing":20,"rankSpacing":35,"useMaxWidth":true}}}%%
@@ -524,7 +524,9 @@ changes.
    response; `enableThinking: true` on `body_event` and `autonomy` turns).
    `Loop Context Init` emits `[system, ...priorUserAssistantTurns, activeTurnUserEnvelope]`
    so prior dialogue turns form a native KV-cacheable prefix while volatile robot
-   state, deduplicated `recent_inner_dialogue`, freshness-bounded `ForegroundMindState`
+   state (including factual `robot.stance` from [`posture-intent.ts`](../../packages/core/src/environment-interface/posture-intent.ts)
+   and `{ available: false, reason: "camera_offline" }` perception attribution when
+   `cameraReady === false`), deduplicated `recent_inner_dialogue`, freshness-bounded `ForegroundMindState`
    dream/daydream residue (`18h` / `4h`), and `timestamp` sit exclusively in the
    final `user` envelope; it selects `modelRole` (`persona` for human and body-event
    turns, `autonomy` for autonomous turns) and injects bootstrap `persona_prompt`
@@ -593,14 +595,27 @@ changes.
    Core's stream and sends the action to the gateway's
    [environment adapter](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/environment_adapter/server.py).
    The adapter translates the semantic request (including direct `stop` with `detach: true` when requested) and correlates its result.
-5. For `requestMotion.description` (`control_posture_or_expression` with `posture` or `freestyle_gesture`),
+5. For `requestMotion` (`control_posture_or_expression` with `posture` or `freestyle_gesture`),
    [`GatewayService.request_motion`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/server/service.py)
-   calls the [Freestyle coordinator](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/bridge.py).
-   Its [generator](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/generator.py) produces one
-   motion program from the request and observations; [`NeuralPose`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/neural_pose/executor.py)
+   calls the [Freestyle coordinator](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/bridge.py),
+   reusing fresh (`<= 1.0 s`) cached gateway RAM sensor telemetry (`body_sensor_observation`)
+   without an extra robot RPC round-trip. When a structured parameterized `intent`
+   (`preset` / `yaw_deg` / `pitch_deg` / `roll_deg` / `dz_mm` / `side` / `cycles`) is
+   supplied, [`compile_parameterized_intent`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/neural_pose/goals.py)
+   solves sit-aware 4-bar manifold goals locally in `< 2 ms` (preserving current
+   `sit`, `crouch`, or `stand` stance and skipping `:8794` and duplicate same-epoch
+   re-sampling); otherwise its [generator](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/generator.py)
+   produces one motion program from the free-form `description` and observations.
+   [`NeuralPose`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/experiments/freestyle/neural_pose/executor.py)
    projects those goals onto the closed 4-bar manifold and streams 50 Hz `walk_target`
    foot offsets through the gateway connection, adapting continuously to measured 4th-wire
-   positions, floor friction and attitude without re-invoking the generator.
+   positions, floor friction and attitude without re-invoking the generator (procedural
+   `NeuralPosePresence` speech-RMS motion is retired). When a terminal turn combines
+   `complete_or_park_objective`, outward speech, and a `face_expression` or
+   parameterized `intent` emote (with no `move_body`, `sense_environment`, or
+   `delegate_operator`), `embodied_tool_dispatch` admits the emote with
+   `executionScope: "independent"` (`nonBlocking: true`) so `embodied_tool_wait`
+   exits in 1 pass concurrently with speech.
 6. P4's [controller](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/firmware/esp32p4-wifi6/main/controller.c)
    receives the wire command. Its [body executor](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/firmware/esp32p4-wifi6/main/body.c)
    owns calibrated output, 4th-wire shaft telemetry and independent `I²t` thermal
@@ -621,8 +636,10 @@ changes.
    `robot-status-mode.json`). Submission, execution completion and achievement of
    a physical goal remain distinct results.
 
-**Motion ownership:** Freestyle owns one-shot semantic program generation (including
-startup/wake stretch); `NeuralPose` owns 50 Hz closed-loop posture and gesture
+**Motion ownership:** Freestyle owns `< 2 ms` sit-aware parameterized `intent`
+compilation (`compile_parameterized_intent`) and one-shot free-form semantic
+program generation (including startup/wake stretch), with procedural
+`NeuralPosePresence` speech-RMS motion retired; `NeuralPose` owns 50 Hz closed-loop posture and gesture
 execution with C-side `stand_enabled` disabled so firmware never runs a competing
 posture replanner; and P4's `jam_enabled` thermal fuse is strictly separate from
 Freestyle, releasing servo outputs (`outputs_released: true`) and forwarding a
@@ -681,12 +698,24 @@ earlier movement's outcome. See
   Bridge → Switch Stage 2 (Body Control `speech-output.json`: `robot` physical I2S
   speaker via `gateway.tts_speak` or `computer` host audio device via
   `_process_computer_speech` with `set_external_speech`). Playback receipts return
-  to the originating work. Browser audio uses the existing browser delivery
-  selection (`<TTSQueueConsumer />`).
+  to the originating work. For `Browser` audio (`<TTSQueueConsumer />`) and
+  independent per-card in-tab **Speak** replay (which plays locally in the tab
+  without interrupting active `Body Control` speech), [`useTTS.ts`](../../apps/site/src/lib/client/composables/useTTS.ts)
+  reports Web Audio `playback_state` start/end transitions to `/api/tts-queue-delivery` →
+  Core [`tts/local-playback-state.ts`](../../packages/core/src/tts/local-playback-state.ts)
+  suppresses echoed robot-mic utterances (`local_tts_echo`, active window + `650 ms`
+  reverb tail while preserving human barge-in) and emits `external-speech` SSE
+  transitions → Bridge `environment.external_speech` → Body Control `EnvironmentAdapter`
+  per-socket `gateway.set_external_speech` duplex leases (`90 s` max lease +
+  disconnect cleanup).
 - **Seeing:** P4 camera frames → gateway [camera plugin](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/plugins.py)
   and configured [perception owner](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/perception.py) →
-  adapter/Bridge → selected graph image or observation. Acquisition, recognition,
-  metric estimates and retained image identity are separate contracts.
+  [adapter](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/environment_adapter/server.py)/Bridge
+  (immediately pushing `environment.observation` on `camera_ready` transitions and
+  rejecting stale cached frames/analyses when `camera_ready` is `false` or expired) →
+  selected graph image or observation (`camera_offline` / `stale_frame` attributed
+  honestly in `embodied_tool_dispatch`, `embodied_tool_wait`, and `Robot Status Out`).
+  Acquisition, recognition, metric estimates and retained image identity are separate contracts.
 - **Body events:** P4 IMU/feedback/device events → gateway event owner → Bridge →
   configured event workflow. The workflow selects the response. Telemetry also
   updates subscribed active tasks without becoming a new user conversation.
@@ -703,7 +732,7 @@ Paths below are implementation owners, not proposed replacement services.
 | Connections, authentication, command sequences and body receipts | Ainekio [`Master/gateway/server/`](https://github.com/Greg-Aster/Ainekio-bot/tree/dev/Master/gateway/server); adapter `translation.py` and `action_receipts.py` own semantic translation/correlation |
 | Host neural gait simulation, training and policy service | Ainekio [`Master/gateway/neural_gait/`](https://github.com/Greg-Aster/Ainekio-bot/tree/dev/Master/gateway/neural_gait) (`server.py` on port `8796`, `microduck.py`, `microduck_actor.py`) and [`gait_learning_service.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/gait_learning_service.py) |
 | Authenticated robot maintenance HTTP | Ainekio [`robot_learning_transport.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/robot_learning_transport.py); gait service owns its supplied persistent transport, while Freestyle owns its supplied sparse transport |
-| Learned movement generation and execution | Ainekio [`experiments/freestyle/`](https://github.com/Greg-Aster/Ainekio-bot/tree/dev/experiments/freestyle), loaded by `dashboard/server.py`; this is an active runtime dependency despite the directory name |
+| Learned movement generation and execution | Ainekio [`experiments/freestyle/`](https://github.com/Greg-Aster/Ainekio-bot/tree/dev/experiments/freestyle) (`bridge.py` RAM-sensor fast path and `neural_pose/goals.py` `< 2 ms` sit-aware `compile_parameterized_intent`, loaded by `dashboard/server.py`; procedural `neural_pose/presence.py` is retired) and Core [`environment-interface/posture-intent.ts`](../../packages/core/src/environment-interface/posture-intent.ts) (`deriveRobotPostureStance`, `extractToolMotionIntent`, `shouldDispatchConcurrentTerminalEmote`); this is an active runtime dependency despite the directory name |
 | Compact episode diagnostics | Ainekio [`Master/gateway/episodes.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/episodes.py), served at `GET /api/episodes` by `dashboard/server.py` and via `python3 -m gateway.episodes` |
 | Host selection, reconnect and tunnel lifecycle | Ainekio OS [connection lifecycle](../../brain/agents/environment-bridge/), [`forwarder.ts`](../../brain/agents/environment-bridge/forwarder.ts) and Bridge `core.ts` |
 | Work admission and finite execution | Core [`queue/queue-system.ts`](../../packages/core/src/queue/queue-system.ts), `execution-engine.ts`; other processes submit through `work-submission.ts` |
