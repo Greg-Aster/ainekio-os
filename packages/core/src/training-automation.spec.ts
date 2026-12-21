@@ -1632,6 +1632,113 @@ test('Safeguard 1 (ReST^EM): verifyToolLoopTrajectoryReceipts and extractVerifie
   assert.equal(kioskVerdict.verified, false)
   assert.ok(kioskVerdict.reasons.includes('red_flag:kiosk_self_intro'))
 
+  // *Asterisk* stage directions in outward speech (Case-A, speak_aloud conversation, or speak_final)
+  // and status:"invalid_arguments" tool receipts MUST be rejected, while <think> / mode:"inner" mentioning *asterisk* stays valid
+  const caseAStageDirection = {
+    executionId: 'exec-stage-dir-case-a',
+    messages: [
+      { role: 'user', content: 'Wave your arms and be furious!' },
+      { role: 'assistant', content: '*waves arms wildly* *stomps foot repeatedly* Behold Kanzigeroth!' },
+    ],
+  }
+  const caseAStageVerdict = verifyToolLoopTrajectoryReceipts(caseAStageDirection, { status: 'completed' })
+  assert.equal(caseAStageVerdict.verified, false)
+  assert.ok(caseAStageVerdict.reasons.includes('red_flag:unacted_stage_direction_speech'))
+
+  const speakFinalStageDirection = {
+    executionId: 'exec-stage-dir-speak-final',
+    messages: [
+      { role: 'user', content: 'Be furious!' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{
+          id: 'c1',
+          type: 'function' as const,
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: { status: 'completed', summary: 'Acted furious.', speak_final: '*face contorting in fury* Tremble before me!' },
+          },
+        }],
+      },
+    ],
+  }
+  const speakFinalStageVerdict = verifyToolLoopTrajectoryReceipts(speakFinalStageDirection, { status: 'completed' })
+  assert.equal(speakFinalStageVerdict.verified, false)
+  assert.ok(speakFinalStageVerdict.reasons.includes('red_flag:unacted_stage_direction_speech'))
+
+  const invalidArgsReceiptTrajectory = {
+    executionId: 'exec-invalid-args-receipt',
+    messages: [
+      { role: 'user', content: 'Stomp your paw dramatically' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{
+          id: 'c1',
+          type: 'function' as const,
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: { kind: 'freestyle_gesture', cycles: 2 },
+          },
+        }],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'c1',
+        name: 'control_posture_or_expression',
+        content: JSON.stringify({ status: 'invalid_arguments', error: 'Structured motion parameters require preset or yaw_deg/pitch_deg/roll_deg/dz_mm' }),
+      },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{
+          id: 'c2',
+          type: 'function' as const,
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: { status: 'completed', summary: 'Finished.', speak_final: 'All done.' },
+          },
+        }],
+      },
+    ],
+  }
+  const invalidArgsReceiptVerdict = verifyToolLoopTrajectoryReceipts(invalidArgsReceiptTrajectory, { status: 'completed' })
+  assert.equal(invalidArgsReceiptVerdict.verified, false)
+  assert.ok(invalidArgsReceiptVerdict.reasons.includes('red_flag:invalid_arguments_tool_receipt'))
+
+  const validPhysicalEmoteWithInnerThinking = {
+    executionId: 'exec-valid-emote-clean-speech',
+    messages: [
+      { role: 'user', content: 'Wave your arms and be furious!' },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: 'Call control_posture_or_expression instead of writing *asterisk* stage directions in speech.',
+        tool_calls: [
+          { id: 'c1', type: 'function' as const, function: { name: 'control_posture_or_expression', arguments: { kind: 'posture', preset: 'wave' } } },
+          { id: 'c2', type: 'function' as const, function: { name: 'control_posture_or_expression', arguments: { kind: 'face_expression', expression: 'angry' } } },
+          { id: 'c3', type: 'function' as const, function: { name: 'speak_aloud', arguments: { text: '*internal note*', mode: 'inner' } } },
+          {
+            id: 'c4',
+            type: 'function' as const,
+            function: {
+              name: 'complete_or_park_objective',
+              arguments: { status: 'completed', summary: 'Waved and showed angry expression.', speak_final: 'Behold the fury of Kanzigeroth!' },
+            },
+          },
+        ],
+      },
+    ],
+    receipts: [
+      { toolCallId: 'c1', toolName: 'control_posture_or_expression', status: 'completed' },
+      { toolCallId: 'c2', toolName: 'control_posture_or_expression', status: 'completed' },
+      { toolCallId: 'c3', toolName: 'speak_aloud', status: 'completed' },
+    ],
+  }
+  const validEmoteVerdict = verifyToolLoopTrajectoryReceipts(validPhysicalEmoteWithInnerThinking, { status: 'completed' })
+  assert.equal(validEmoteVerdict.verified, true, `Expected clean emote trajectory to verify, got: ${validEmoteVerdict.reasons.join(', ')}`)
+
   // Non-canonical tool name, invalid JSON arguments, and aborted executions MUST be rejected
   const badTool = {
     executionId: 'exec-bad-tool',
@@ -1853,7 +1960,7 @@ test('Safeguard 4 (Versioned Lineage Archive & Post-Wake Canary Rollback): recor
         options: {
           endpoint: 'http://127.0.0.1:8080',
           model: 'qwen4-35b-a3b',
-          promptDistilled: true,
+          promptDistilled: false,
           lora: [{ path: realPersonaPath, scale: 1 }, { path: realToolLoopV1, scale: 1 }],
         },
         metadata: {
@@ -1861,7 +1968,7 @@ test('Safeguard 4 (Versioned Lineage Archive & Post-Wake Canary Rollback): recor
           specialist: 'tool-loop',
           artifactPath: realToolLoopV1,
           personaLoraPath: realPersonaPath,
-          promptDistilled: true,
+          promptDistilled: false,
         },
       },
       'llama-cpp-lora.coder-v1': {
@@ -1957,6 +2064,8 @@ test('Safeguard 4 (Versioned Lineage Archive & Post-Wake Canary Rollback): recor
   // Verify models.json co-loading & models.ini after promotion
   const regAfterPromo = JSON.parse(fs.readFileSync(modelsJsonPath, 'utf8'))
   assert.equal(regAfterPromo.cognitiveModeMappings.environment.persona, promotedToolLoop.modelId)
+  assert.equal(regAfterPromo.models[promotedToolLoop.modelId].options.promptDistilled, false)
+  assert.equal(regAfterPromo.models[promotedToolLoop.modelId].metadata.promptDistilled, false)
   assert.deepEqual(regAfterPromo.models[promotedToolLoop.modelId].options.lora, [
     { path: realPersonaPath, scale: 1 },
     { path: realToolLoopV2, scale: 1 },

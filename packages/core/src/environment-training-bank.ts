@@ -40,6 +40,7 @@ const EXPLICIT_SERVO_RELEASE_RE = /\b(relax|release|disarm|power\s*(?:off|down)|
 const KIOSK_SELF_INTRO_RE = /\bhello\s*,?\s*i\s*(?:am|'m)\s+ainekio\b/i
 const GPS_TEXT_LEAK_RE = /\bgps\b/i
 const VISUALLY_SPOTTED_RE = /\bvisually\s+spotted\b/i
+const STAGE_DIRECTION_SPEECH_RE = /(?<!\*)\*(?!\s|\*)([^*\n]*[A-Za-z][^*\n]*?)(?<!\s|\*)\*(?!\*)/
 const VERIFIED_TOOL_LOOP_FILE = 'environment/verified-tool-loop.jsonl'
 
 export interface ToolLoopToolCallRecord {
@@ -837,6 +838,13 @@ export function verifyToolLoopTrajectoryReceipts(
       addReason(`aborted_receipt_status:${receipt.status}`)
     }
     if (
+      receipt.status === 'invalid_arguments'
+      || (isPlainObject(receipt.payload)
+        && (receipt.payload.status === 'invalid_arguments' || receipt.payload.reason === 'invalid_arguments'))
+    ) {
+      addReason('red_flag:invalid_arguments_tool_receipt')
+    }
+    if (
       typeof receipt.error === 'string'
       && receipt.error.trim().length > 0
       && (receipt.kind === 'work_result' || receipt.kind === 'execution_error' || receipt.status === 'failed' || receipt.status === 'error')
@@ -944,6 +952,9 @@ export function verifyToolLoopTrajectoryReceipts(
       const toolName = msg.name || (callId ? toolCallNameById.get(callId) : undefined) || ''
       const parsed = parseJsonObjectLoose(msg.content)
       if (parsed) {
+        if (parsed.status === 'invalid_arguments' || parsed.reason === 'invalid_arguments') {
+          addReason('red_flag:invalid_arguments_tool_receipt')
+        }
         if (toolName === 'sense_environment' || (!toolName && looksLikeSenseReceiptPayload(parsed))) {
           applySenseReceiptPayload(parsed)
         } else if (toolName === 'move_body') {
@@ -984,6 +995,7 @@ export function verifyToolLoopTrajectoryReceipts(
     }
 
     const assistantTexts: string[] = []
+    const outwardSpokenTexts: string[] = []
     const contentText = extractMessageText(msg.content)
     if (contentText.trim()) assistantTexts.push(contentText)
     if (typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim()) {
@@ -998,6 +1010,9 @@ export function verifyToolLoopTrajectoryReceipts(
     }
 
     const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : []
+    if (toolCalls.length === 0 && contentText.trim()) {
+      outwardSpokenTexts.push(contentText)
+    }
     for (let callIdx = 0; callIdx < toolCalls.length; callIdx += 1) {
       const tc = toolCalls[callIdx]
       toolCallCount += 1
@@ -1024,6 +1039,9 @@ export function verifyToolLoopTrajectoryReceipts(
 
       if (name === 'speak_aloud' && typeof args.text === 'string' && args.text.trim()) {
         assistantTexts.push(args.text)
+        if (args.mode !== 'inner') {
+          outwardSpokenTexts.push(args.text)
+        }
       }
 
       if (name === 'complete_or_park_objective') {
@@ -1037,6 +1055,7 @@ export function verifyToolLoopTrajectoryReceipts(
         if (commitSummary) assistantTexts.push(commitSummary)
         if (typeof args.speak_final === 'string' && args.speak_final.trim()) {
           assistantTexts.push(args.speak_final)
+          outwardSpokenTexts.push(args.speak_final)
         }
       }
 
@@ -1060,6 +1079,9 @@ export function verifyToolLoopTrajectoryReceipts(
     if (VISUALLY_SPOTTED_RE.test(joinedAssistantText) && !(seenSenseReceipt && groundedVisualEvidence)) {
       addReason('red_flag:ungrounded_visual_sighting')
     }
+    if (outwardSpokenTexts.some(text => STAGE_DIRECTION_SPEECH_RE.test(text))) {
+      addReason('red_flag:unacted_stage_direction_speech')
+    }
   }
 
   if (assistantTurnCount === 0) {
@@ -1081,6 +1103,15 @@ export function verifyToolLoopTrajectoryReceipts(
     if (VISUALLY_SPOTTED_RE.test(outcome.terminalReply) && !(seenSenseReceipt && groundedVisualEvidence)) {
       addReason('red_flag:ungrounded_visual_sighting')
     }
+    if (STAGE_DIRECTION_SPEECH_RE.test(outcome.terminalReply)) {
+      addReason('red_flag:unacted_stage_direction_speech')
+    }
+  }
+  if (
+    typeof outcome?.terminalObjective?.speak_final === 'string'
+    && STAGE_DIRECTION_SPEECH_RE.test(outcome.terminalObjective.speak_final)
+  ) {
+    addReason('red_flag:unacted_stage_direction_speech')
   }
   if (
     outcome?.terminalObjective
