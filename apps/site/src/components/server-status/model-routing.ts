@@ -134,12 +134,18 @@ export function resolveLocalPresetModel(params: {
   );
   const effectiveFamily: '9b' | '35b' = localFamily ?? (hasRegisteredQwen35b ? '35b' : '9b');
 
+  const isRolledBackOrSuperseded = (m: AvailableModel): boolean =>
+    m.metadata?.rolledBack === true
+    || Boolean(typeof m.metadata?.rolledBackAt === 'string' && m.metadata.rolledBackAt.trim())
+    || m.metadata?.lineageActive === false;
+
   if (effectiveFamily === '35b') {
     const activePersonaIds = [defaultRoleAssignments?.persona, cognitiveModeMappings?.dual?.persona]
       .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
     const standalonePersona35bLoras = availableModels.filter(
       m => m.provider === 'llama-cpp'
         && m.model === 'qwen4-35b-a3b'
+        && !isRolledBackOrSuperseded(m)
         && !m.metadata?.specialist
         && typeof m.metadata?.trainingRunLabel === 'string'
         && m.metadata.trainingRunLabel.trim().length > 0,
@@ -152,9 +158,16 @@ export function resolveLocalPresetModel(params: {
       return preferredPersona35b?.id ?? baseQwen35b?.id;
     }
     if (role === 'coder') {
+      const activeCoderIds = [
+        defaultRoleAssignments?.coder,
+        cognitiveModeMappings?.[targetMode]?.coder,
+        cognitiveModeMappings?.agent?.coder,
+        cognitiveModeMappings?.dual?.coder,
+      ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
       const coder35bLoras = availableModels.filter(
         m => m.provider === 'llama-cpp'
           && m.model === 'qwen4-35b-a3b'
+          && !isRolledBackOrSuperseded(m)
           && Boolean(m.adapters?.length || m.options?.lora?.length)
           && (
             m.metadata?.specialist === 'coder'
@@ -162,7 +175,12 @@ export function resolveLocalPresetModel(params: {
             || (Array.isArray(m.roles) && m.roles.includes('coder') && !m.metadata?.specialist && !m.metadata?.trainingRunLabel)
           ),
       );
-      return coder35bLoras.length > 0 ? coder35bLoras.at(-1)!.id : baseQwen35b?.id;
+      const preferredCoder35b = coder35bLoras.find(
+        m => activeCoderIds.includes(m.id)
+          || (Array.isArray(m.aliases) && m.aliases.some(alias => activeCoderIds.includes(alias)))
+          || m.metadata?.lineageActive === true,
+      ) ?? coder35bLoras.at(-1);
+      return preferredCoder35b?.id ?? baseQwen35b?.id;
     }
     return baseQwen35b?.id;
   }
@@ -173,6 +191,7 @@ export function resolveLocalPresetModel(params: {
     const standalonePersona9bLoras = availableModels.filter(
       m => m.provider === 'llama-cpp'
         && m.model === 'qwen3.5:9b'
+        && !isRolledBackOrSuperseded(m)
         && !m.metadata?.specialist
         && typeof m.metadata?.trainingRunLabel === 'string'
         && m.metadata.trainingRunLabel.trim().length > 0,
