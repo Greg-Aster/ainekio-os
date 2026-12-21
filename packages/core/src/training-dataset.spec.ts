@@ -209,3 +209,83 @@ test('structural validator excludes test-harness fixtures, leaked curator meta-r
   assert.equal(exportedCuratedIds.has('telemetry-loop-1'), false)
   assert.equal(selected.excluded['contaminated-harness-or-meta'], 4)
 })
+
+test('multi-day hardware bridge sessionIds scope split groups by UTC day without leaking same-day turns or poisoning later days', () => {
+  const settings = parseTrainingDataSettings({
+    includePersona: false,
+    objective: 'assistant-continuation',
+    objectivesByMode: { dual: 'assistant-continuation', environment: 'assistant-continuation' },
+    evaluationPercent: 25,
+    seed: 'bridge-day-split-seed',
+  })
+  const sources: EpisodicEvent[] = []
+  // 1) Single-day web chat session -> keeps group 'session:chat-single-day'
+  for (let turn = 0; turn < 2; turn++) {
+    for (const [offset, role] of (['user', 'assistant'] as const).entries()) {
+      sources.push({
+        id: `chat-${turn}-${role}`,
+        type: 'conversation',
+        timestamp: new Date(Date.parse('2026-12-16T18:00:00Z') + (turn * 10 + offset) * 1000).toISOString(),
+        content: `${role} single day chat turn ${turn}`,
+        metadata: { role, sessionId: 'chat-single-day', cognitiveMode: 'environment', idempotencyKey: `chat-${turn}:${role}` },
+      })
+    }
+  }
+  // 2) Persistent bridge stream 'ainekio-01' across 12 UTC days (3 turns per day)
+  const days = Array.from({ length: 12 }, (_, idx) => `2026-12-${String(idx + 9).padStart(2, '0')}`)
+  for (const day of days) {
+    for (let turn = 0; turn < 3; turn++) {
+      for (const [offset, role] of (['user', 'assistant'] as const).entries()) {
+        sources.push({
+          id: `bridge-${day}-${turn}-${role}`,
+          type: 'conversation',
+          timestamp: new Date(Date.parse(`${day}T15:00:00Z`) + (turn * 10 + offset) * 1000).toISOString(),
+          content: `${role} bridge ${day} turn ${turn}`,
+          metadata: { role, sessionId: 'ainekio-01', cognitiveMode: 'environment', idempotencyKey: `bridge-${day}-${turn}:${role}` },
+        })
+      }
+    }
+  }
+
+  const assembly = assembleCuratorSources(sources.map(s => ({ ...s, path: `/tmp/${s.id}.json` })))
+  const records = assembly.memories.map(m => parseCuratorResponse(JSON.stringify({
+    conversationalEssence: 'Clean V2 exchange',
+    suitableForTraining: true,
+  }), m, '2026-12-21T00:00:00Z'))
+
+  // Simulate historical split conflict ONLY on day 1 ('2026-12-09'): turn 0 in train, turn 1 in evaluation
+  const history: TrainingDatasetHistory = {
+    assignments: {
+      'source:bridge-2026-12-09-0-user': 'train',
+      'source:bridge-2026-12-09-1-user': 'evaluation',
+    },
+    completedSampleIds: [],
+  }
+
+  const selected = selectPersonalizationDataset(
+    { sources, records, cutoff: '2026-12-21T01:00:00Z' },
+    settings,
+    { history, modeFilter: 'environment' },
+  )
+  const allSelected = [...selected.train, ...selected.evaluation]
+
+  // (a) Single-day chat session keeps 'session:chat-single-day'
+  const singleDayRows = allSelected.filter(r => r.metadata.group.startsWith('session:chat-single-day'))
+  assert.equal(singleDayRows.length, 2)
+  assert.ok(singleDayRows.every(r => r.metadata.group === 'session:chat-single-day'))
+
+  // (b) Multi-day bridge stream scopes groups as 'session:ainekio-01:<YYYY-MM-DD>' with 0 train/eval group overlap
+  const bridgeRows = allSelected.filter(r => r.metadata.group.startsWith('session:ainekio-01:'))
+  assert.equal(bridgeRows.length, 11 * 3, 'All 11 clean UTC days (33 turns) are retained')
+  const trainGroups = new Set(selected.train.map(r => r.metadata.group))
+  const evalGroups = new Set(selected.evaluation.map(r => r.metadata.group))
+  for (const g of trainGroups) {
+    assert.equal(evalGroups.has(g), false, `Group ${g} must not overlap between train and evaluation`)
+  }
+  assert.ok(selected.train.some(r => r.metadata.group.startsWith('session:ainekio-01:')))
+  assert.ok(selected.evaluation.some(r => r.metadata.group.startsWith('session:ainekio-01:')))
+
+  // (c) Historical split conflict on 2026-12-09 excludes ONLY 2026-12-09 (3 turns), never days 2026-12-10..20
+  assert.equal(selected.excluded['historical-split-conflict'], 3)
+  assert.equal(allSelected.some(r => r.metadata.group === 'session:ainekio-01:2026-12-09'), false)
+})

@@ -342,6 +342,13 @@ function orderRows(rows: PersonalizationSample[], seed: string): Personalization
 function objectiveForMode(settings: TrainingDataSettings, mode: CognitiveMode): TrainingObjective {
   return mode === 'dual' || mode === 'environment' ? settings.objectivesByMode[mode] : settings.objective
 }
+function utcDayKey(timestamp: string): string {
+  const parsed = Date.parse(timestamp)
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString().slice(0, 10) : timestamp.slice(0, 10)
+}
+function sessionSplitGroup(sessionId: string, timestamp: string, multiDaySessions: ReadonlySet<string>): string {
+  return multiDaySessions.has(sessionId) ? `session:${sessionId}:${utcDayKey(timestamp)}` : `session:${sessionId}`
+}
 function sample(
   record: CuratedMemory, sourceIds: string[], hashes: Record<string, string>,
   prompt: string, response: string, group: string, settings: TrainingDataSettings,
@@ -427,13 +434,31 @@ export function selectPersonalizationDataset(
     return true
   }).filter(isTrainingCuratedMemory)
   const candidates: PersonalizationSample[] = []
+  const sessionDays = new Map<string, Set<string>>()
+  const noteSessionDay = (sessionId: string | undefined, timestamp: string) => {
+    if (!sessionId) return
+    const set = sessionDays.get(sessionId) ?? new Set<string>()
+    set.add(utcDayKey(timestamp))
+    sessionDays.set(sessionId, set)
+  }
+  for (const record of eligible) noteSessionDay(record.provenance?.sessionId, record.originalTimestamp)
+  for (const source of inspection.sources) {
+    if (source.type === 'conversation' && typeof source.metadata?.sessionId === 'string' && source.metadata.sessionId) {
+      noteSessionDay(source.metadata.sessionId, source.timestamp)
+    }
+  }
+  const multiDaySessions = new Set(
+    [...sessionDays.entries()].filter(([, daySet]) => daySet.size > 1).map(([sessionId]) => sessionId),
+  )
   const objectiveFor = (record: CuratedMemory) => objectiveForMode(settings, record.cognitiveMode)
   const assistantRecords = eligible.filter(record => objectiveFor(record) === 'assistant-continuation')
   const humanRecords = eligible.filter(record => objectiveFor(record) === 'human-continuation')
   for (const record of assistantRecords) candidates.push(sample(
     record, record.sourceMemoryIds, record.provenance!.sourceHashes,
     record.userMessage, record.assistantResponse,
-    record.provenance!.sessionId ? 'session:' + record.provenance!.sessionId : 'source:' + record.sourceMemoryIds[0],
+    record.provenance!.sessionId
+      ? sessionSplitGroup(record.provenance!.sessionId, record.originalTimestamp, multiDaySessions)
+      : 'source:' + record.sourceMemoryIds[0],
     settings,
   ))
   {
@@ -462,7 +487,7 @@ export function selectPersonalizationDataset(
             || record.cognitiveMode !== previous.cognitiveMode || Date.parse(preceding.timestamp) >= Date.parse(human.timestamp)) continue
         candidates.push(sample(record, [preceding.id, human.id], {
           [preceding.id]: episodicSourceHash(preceding), [human.id]: episodicSourceHash(human),
-        }, previous.assistantResponse, record.userMessage, 'session:' + sessionId, settings, [previous.id, record.id]))
+        }, previous.assistantResponse, record.userMessage, sessionSplitGroup(sessionId, record.originalTimestamp, multiDaySessions), settings, [previous.id, record.id]))
         usedRecords.add(record.id)
       }
     }
