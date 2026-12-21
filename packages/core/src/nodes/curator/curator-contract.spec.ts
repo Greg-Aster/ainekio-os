@@ -740,6 +740,8 @@ test('C3-5B: CuratorLLMNode forwards strict two-branch CURATOR_RESPONSE_JSON_SCH
   const rejectedBranch = branches.find(b => b.properties?.suitableForTraining?.const === false)
   assert.ok(acceptedBranch.required.includes('userMessage'))
   assert.ok(acceptedBranch.required.includes('assistantResponse'))
+  assert.ok(acceptedBranch.required.includes('rejectionReason'))
+  assert.deepEqual(acceptedBranch.required, rejectedBranch.required)
   assert.equal(acceptedBranch.properties.userMessage.minLength, 1)
   assert.equal(acceptedBranch.properties.assistantResponse.minLength, 1)
   assert.ok(rejectedBranch.required.includes('rejectionReason'))

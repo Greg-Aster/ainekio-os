@@ -31,6 +31,7 @@ export const CURATOR_RESPONSE_JSON_SCHEMA: Record<string, unknown> = {
         'assistantResponse',
         'context',
         'flags',
+        'rejectionReason',
         'suitableForTraining',
       ],
       properties: {
@@ -39,7 +40,7 @@ export const CURATOR_RESPONSE_JSON_SCHEMA: Record<string, unknown> = {
         assistantResponse: { type: 'string', minLength: 1 },
         context: { type: 'string' },
         flags: { type: 'array', items: { type: 'string' } },
-        rejectionReason: { type: 'string' },
+        rejectionReason: { anyOf: [{ type: 'null' }, { const: '' }] },
         suitableForTraining: { const: true },
       },
     },
@@ -48,6 +49,8 @@ export const CURATOR_RESPONSE_JSON_SCHEMA: Record<string, unknown> = {
       additionalProperties: false,
       required: [
         'conversationalEssence',
+        'userMessage',
+        'assistantResponse',
         'context',
         'flags',
         'rejectionReason',
