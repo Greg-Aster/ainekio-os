@@ -53,10 +53,13 @@ test('sleep workflow admits exactly one ordered stage at a time', async () => {
       assert.equal(active[0].originatingCognitiveMode, 'environment')
       assert.equal(active[0].input.args?.includes('--username') ?? false, false)
       if (stage.handler === 'vector.index-build') assert.equal(active[0].input.agentId, undefined)
+      if (stage.id === 'organize-memory') {
+        assert.deepEqual(active[0].input.args, ['--all', '--limit=50'])
+      }
       if (stage.id === 'curate-memory') {
         const sessionStartedAt = runtime.readSleepRuntimeState().currentSession?.startedAt
         assert.ok(sessionStartedAt)
-        assert.deepEqual(active[0].input.args, ['--cutoff', sessionStartedAt, '--limit=120'])
+        assert.deepEqual(active[0].input.args, ['--cutoff', sessionStartedAt, '--all', '--limit=120'])
       }
       if (stage.handler === 'agent.environment-training-curator') {
         assert.equal(active[0].input.agentId, 'environment-training-curator')
@@ -183,7 +186,7 @@ test('sleep-owned agents have no independent autonomy schedules', async () => {
   assert.ok(scheduledAwake.every(agent => JSON.stringify(agent.allowedModes) === JSON.stringify(['semi'])))
   assert.equal(config.agents['robot-autonomy-controller'].enabled, true)
   assert.deepEqual(config.agents['robot-autonomy-controller'].allowedModes, ['semi', 'full'])
-  assert.deepEqual(config.agents['sleep-workflow'].allowedModes, ['semi', 'full'])
+  assert.deepEqual(config.agents['sleep-workflow'].allowedModes, ['reactive', 'semi', 'full'])
   assert.equal(SLEEP_WORKFLOW_STAGES.filter(stage => stage.id.includes('desire')).length, 1)
   assert.equal(SLEEP_WORKFLOW_STAGES.find(stage => stage.id.includes('desire'))?.agentId, 'desire-agent')
   assert.equal(SLEEP_WORKFLOW_STAGES.at(-1)?.handler, 'vector.index-build')

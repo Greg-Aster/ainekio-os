@@ -109,6 +109,7 @@
       "lifecycle": "workflow",
       "handler": "workflow.sleep",
       "allowedModes": [
+        "reactive",
         "semi",
         "full"
       ],

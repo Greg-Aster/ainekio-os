@@ -31,9 +31,9 @@ interface SleepWorkflowMarker {
 }
 
 export const SLEEP_WORKFLOW_STAGES: readonly SleepWorkflowStage[] = [
-  { id: 'organize-memory', displayName: 'Organize memories', type: 'memory_curate', handler: 'agent.organizer', agentId: 'organizer', args: ['--limit=20'], maxAttempts: 2 },
+  { id: 'organize-memory', displayName: 'Organize memories', type: 'memory_curate', handler: 'agent.organizer', agentId: 'organizer', args: ['--all', '--limit=50'], maxAttempts: 2 },
   { id: 'review-persona', displayName: 'Review persona learnings', type: 'psychoanalyze', handler: 'agent.psychoanalyzer', agentId: 'psychoanalyzer', maxAttempts: 2 },
-  { id: 'curate-memory', displayName: 'Curate training memories', type: 'training_curate', handler: 'agent.curator', agentId: 'curator', args: ['--limit=120'], maxAttempts: 2 },
+  { id: 'curate-memory', displayName: 'Curate training memories', type: 'training_curate', handler: 'agent.curator', agentId: 'curator', args: ['--all', '--limit=120'], maxAttempts: 2 },
   { id: 'curate-environment-decisions', displayName: 'Propose Environment decision reviews', type: 'training_curate', handler: 'agent.environment-training-curator', agentId: 'environment-training-curator', maxAttempts: 2 },
   { id: 'train-personalization', displayName: 'Train a personalization candidate', type: 'generic', resource: 'local-llm', handler: 'training.personalization', maxAttempts: 1 },
   { id: 'train-tool-loop', displayName: 'Consolidate Task tool-loop LoRA', type: 'generic', resource: 'local-llm', handler: 'training.tool-loop', maxAttempts: 1 },

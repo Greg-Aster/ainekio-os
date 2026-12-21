@@ -351,7 +351,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
     usesLLM: true,
     priority: 'low',
     risk: 'standard',
-    defaultTrigger: { type: 'time-of-day', schedule: '02:00' },
+    defaultTrigger: { type: 'time-of-day', schedule: '02:00', allowedModes: ['reactive', 'semi', 'full'] },
     tags: ['sleep', 'workflow'],
   },
   'train-of-thought': {
