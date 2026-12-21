@@ -255,56 +255,70 @@ export function isUnpromptedAutonomousConversation(
 }
 
 /**
- * Excludes tool-executing, multi-step `\n\n`-flattened, or non-human embodied
- * Environment Mode turns from plain-text tool-free `[system, user, assistant]`
- * Persona SFT exports so Persona LoRAs shape companion voice and reflective
- * syntheses without learning to suppress `<tool_call>` emission.
+ * Excludes tool-executing, non-human embodied, async callback, or legacy
+ * multi-step `\n\n`-flattened Environment Mode turns from plain-text tool-free
+ * `[system, user, assistant]` Persona SFT exports using factual turn provenance.
+ * Multi-paragraph human dialogue that carries factual tool-free `embodiedTurn`
+ * provenance is preserved; the `\n\n` fallback applies only to legacy
+ * pre-attribution Environment Mode conversation records (`embodiedTurn === undefined`).
  */
 export function isToolExecutingOrNonHumanEmbodiedRecord(
   record: Pick<CuratedMemory, 'cognitiveMode' | 'memoryType' | 'assistantResponse' | 'sourceMemoryIds'>,
   sourcesById?: ReadonlyMap<string, Pick<EpisodicMemory, 'type' | 'content' | 'response' | 'metadata'>>,
 ): boolean {
-  const assistantText = typeof record.assistantResponse === 'string' ? record.assistantResponse.trim() : '';
-  if (
-    record.cognitiveMode === 'environment'
-    && record.memoryType === 'conversation'
-    && /\r?\n\s*\r?\n/.test(assistantText)
-  ) {
-    return true;
-  }
-  if (!sourcesById) return false;
-
   const checkOrigin = record.cognitiveMode === 'environment' || record.memoryType === 'conversation';
-  for (const sourceId of record.sourceMemoryIds) {
-    const source = sourcesById.get(sourceId);
-    const meta = isPlainObject(source?.metadata) ? source.metadata : null;
-    if (!meta) continue;
+  let hasRecordedEmbodiedTurn = false;
 
-    const embodiedTurn = isPlainObject(meta.embodiedTurn) ? meta.embodiedTurn : null;
-    if (
-      embodiedTurn
-      && (
-        (Array.isArray(embodiedTurn.toolsExecuted) && embodiedTurn.toolsExecuted.length > 0)
-        || embodiedTurn.hadPhysicalActionReceipt === true
-        || embodiedTurn.hadVisualFrameReceipt === true
-      )
-    ) {
-      return true;
-    }
+  if (sourcesById) {
+    for (const sourceId of record.sourceMemoryIds) {
+      const source = sourcesById.get(sourceId);
+      const meta = isPlainObject(source?.metadata) ? source.metadata : null;
+      if (!meta) continue;
 
-    if (checkOrigin) {
-      const origin = typeof meta.origin === 'string' ? meta.origin.trim() : '';
-      const turnOrigin = embodiedTurn && typeof embodiedTurn.origin === 'string' ? embodiedTurn.origin.trim() : '';
-      if (
-        (origin.length > 0 && origin !== 'human')
-        || (turnOrigin.length > 0 && turnOrigin !== 'human')
-        || meta.source === 'autonomy'
-        || meta.dialogueSource === 'robot-autonomy-controller'
-      ) {
+      if (String(meta.idempotencyKey ?? '').startsWith('big-brother-tools:')) {
         return true;
+      }
+
+      const embodiedTurn = isPlainObject(meta.embodiedTurn) ? meta.embodiedTurn : null;
+      if (embodiedTurn) {
+        hasRecordedEmbodiedTurn = true;
+        if (
+          (Array.isArray(embodiedTurn.toolsExecuted) && embodiedTurn.toolsExecuted.length > 0)
+          || embodiedTurn.hadPhysicalActionReceipt === true
+          || embodiedTurn.hadVisualFrameReceipt === true
+          || (typeof embodiedTurn.stepCount === 'number' && embodiedTurn.stepCount > 1)
+        ) {
+          return true;
+        }
+      }
+
+      if (checkOrigin) {
+        const origin = typeof meta.origin === 'string' ? meta.origin.trim() : '';
+        const turnOrigin = embodiedTurn && typeof embodiedTurn.origin === 'string' ? embodiedTurn.origin.trim() : '';
+        if (
+          (origin.length > 0 && origin !== 'human')
+          || (turnOrigin.length > 0 && turnOrigin !== 'human')
+          || meta.source === 'autonomy'
+          || meta.dialogueSource === 'robot-autonomy-controller'
+          || meta.dialogueSource === 'robot-wake-up'
+        ) {
+          return true;
+        }
       }
     }
   }
+
+  if (
+    !hasRecordedEmbodiedTurn
+    && record.cognitiveMode === 'environment'
+    && record.memoryType === 'conversation'
+  ) {
+    const assistantText = typeof record.assistantResponse === 'string' ? record.assistantResponse.trim() : '';
+    if (/\r?\n\s*\r?\n/.test(assistantText)) {
+      return true;
+    }
+  }
+
   return false;
 }
 

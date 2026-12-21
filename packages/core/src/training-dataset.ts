@@ -17,16 +17,20 @@ import { assembleCuratorSources } from './nodes/curator/source-assembler.js'
 import { parseTrainingDataSettings, validatePersonalizationSample, type PersonalizationSample, type TrainingDataSettings, type CognitiveMode, type TrainingObjective } from './training-schema.js'
 import { isOperationalStatusInnerEntry } from './subconscious-governor/foreground-mind.js'
 
-const HARNESS_IDENTITY_PATTERN = /\b(?:Robot Function Tester|Greg['’]s test agent)\b/i
-const LEAKED_CURATOR_META_RESPONSE_PATTERN = /^(?:None provided\s*\(standalone\b|This is a standalone (?:creative writing|memory|reflection)\b)|(?:\bdoes not contain a conversational exchange between user and assistant\b)/i
-const RAW_TELEMETRY_ECHO_LOOP_PATTERN = /\bconfidence["']?\s*[:=]?\s*0(?:\.0+)?\b[\s\S]*\bcamera_ready\s*:\s*false\b|\bcamera_ready\s*:\s*false\b[\s\S]*\bconfidence["']?\s*[:=]?\s*0(?:\.0+)?\b/i
-const RAW_DELEGATION_JSON_PATTERN = /^\s*\{\s*"(?:currentInstruction|delegatedRequest)"\s*:/
 const HARNESS_TAGS = new Set(['test-harness', 'smoke-test', 'qualification-fixture'])
+const HARNESS_ACTORS = new Set(['test-harness', 'smoke-test', 'qualification-fixture', 'robot function tester'])
+
+function isHarnessIdentityField(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const normalized = value.trim().toLowerCase()
+  return normalized.length > 0 && HARNESS_ACTORS.has(normalized)
+}
 
 /**
- * Structural validator rejecting test-harness fixtures, operational controller
- * status logs, leaked Curator meta-records, and raw telemetry echo loops from
- * entering Persona SFT exports.
+ * Provenance and structural validator rejecting test-harness fixtures,
+ * async/non-human/tool-executing embodied turns, operational controller status
+ * logs, and structurally invalid standalone synthetic prompts from Persona SFT exports.
+ * Semantic prose review belongs solely to `curator-llm.node.ts`.
  */
 export function isContaminatedPersonalizationRecord(
   record: CuratedMemory,
@@ -38,18 +42,8 @@ export function isContaminatedPersonalizationRecord(
   const userText = typeof record.userMessage === 'string' ? record.userMessage.trim() : ''
   const assistantText = typeof record.assistantResponse === 'string' ? record.assistantResponse.trim() : ''
   if (
-    HARNESS_IDENTITY_PATTERN.test(userText)
-    || HARNESS_IDENTITY_PATTERN.test(assistantText)
-    || HARNESS_IDENTITY_PATTERN.test(record.context)
-    || HARNESS_IDENTITY_PATTERN.test(record.conversationalEssence)
-  ) {
-    return true
-  }
-  if (
-    LEAKED_CURATOR_META_RESPONSE_PATTERN.test(assistantText)
-    || RAW_TELEMETRY_ECHO_LOOP_PATTERN.test(assistantText)
-    || RAW_DELEGATION_JSON_PATTERN.test(assistantText)
-    || (record.provenance?.kind === 'synthetic-exchange' && /^(?:none|n\/a|null)\b/i.test(userText))
+    record.provenance?.kind === 'synthetic-exchange'
+    && (/^(?:none|n\/a|null)\b/i.test(userText) || userText === assistantText)
   ) {
     return true
   }
@@ -69,8 +63,9 @@ export function isContaminatedPersonalizationRecord(
           meta.testHarness === true
           || meta.syntheticTest === true
           || String(meta.idempotencyKey ?? '').startsWith('big-brother-tools:')
-          || HARNESS_IDENTITY_PATTERN.test(String(meta.senderName ?? ''))
-          || HARNESS_IDENTITY_PATTERN.test(String(meta.actor ?? ''))
+          || isHarnessIdentityField(meta.senderName)
+          || isHarnessIdentityField(meta.actor)
+          || isHarnessIdentityField(meta.source)
         ) {
           return true
         }

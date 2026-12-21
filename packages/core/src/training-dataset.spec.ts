@@ -166,19 +166,17 @@ test('saved exposure keeps whole sessions in their original split when controls 
   assert.ok([...conflict.train, ...conflict.evaluation].every(item => item.metadata.group !== group))
 })
 
-test('structural validator excludes test-harness fixtures, leaked curator meta-records, and raw telemetry echo loops from SFT exports', () => {
+test('provenance validator excludes test-harness metadata/flags, async big-brother callbacks, operational inner logs, and invalid synthetic prompts without prose regexes', () => {
   const input = fixture(12)
   const settings = parseTrainingDataSettings({
     includePersona: false,
     objective: 'assistant-continuation',
     objectivesByMode: { dual: 'assistant-continuation', environment: 'assistant-continuation' },
   })
-  const baseRecord = input.records[0]!
-  const harnessByContent = {
-    ...baseRecord,
-    id: 'harness-content-1',
-    userMessage: 'Ainekio, this is Greg’s Robot Function Tester. Take a fresh picture.',
-    assistantResponse: 'Yes, Greg is at his desk.',
+  const harnessByFlag = {
+    ...input.records[0]!,
+    id: 'harness-flag-1',
+    flags: ['test-harness'],
   }
   const harnessBySourceMeta = {
     ...input.records[1]!,
@@ -187,15 +185,18 @@ test('structural validator excludes test-harness fixtures, leaked curator meta-r
   const metaSource = input.sources.find(s => s.id === harnessBySourceMeta.sourceMemoryIds[0])!
   metaSource.metadata = { ...metaSource.metadata, testHarness: true }
 
-  const leakedCuratorMeta = {
+  const harnessBySender = {
     ...input.records[2]!,
-    id: 'leaked-meta-1',
-    assistantResponse: "This is a standalone creative writing piece in 'dream' cognitive mode. It does not contain a conversational exchange between user and assistant.",
+    id: 'harness-sender-1',
   }
-  const telemetryLoop = {
+  const senderSource = input.sources.find(s => s.id === harnessBySender.sourceMemoryIds[0])!
+  senderSource.metadata = { ...senderSource.metadata, senderName: 'Robot Function Tester' }
+
+  const placeholderSynthetic = {
     ...input.records[3]!,
-    id: 'telemetry-loop-1',
-    assistantResponse: 'I did not catch that clearly — the frame shows camera_ready:false with confidence 0.0 and no motion data.',
+    id: 'placeholder-synthetic-1',
+    userMessage: 'None (standalone reflection)',
+    provenance: { ...input.records[3]!.provenance!, kind: 'synthetic-exchange' as const },
   }
   const asyncBigBrotherCallback = {
     ...input.records[4]!,
@@ -203,31 +204,33 @@ test('structural validator excludes test-harness fixtures, leaked curator meta-r
   }
   const bbSource = input.sources.find(s => s.id === asyncBigBrotherCallback.sourceMemoryIds[1])!
   bbSource.metadata = { ...bbSource.metadata, idempotencyKey: 'big-brother-tools:task-1:effect:0:assistant' }
-  const rawDelegationJson = {
+
+  const verbatimSynthetic = {
     ...input.records[5]!,
-    id: 'raw-delegation-json-1',
-    assistantResponse: '{"currentInstruction":"what is on port 3099?","delegatedRequest":"Check port 3099"}',
+    id: 'verbatim-synthetic-1',
+    userMessage: input.records[5]!.assistantResponse,
+    provenance: { ...input.records[5]!.provenance!, kind: 'synthetic-exchange' as const },
   }
 
   const mutatedRecords = [
-    harnessByContent,
+    harnessByFlag,
     harnessBySourceMeta,
-    leakedCuratorMeta,
-    telemetryLoop,
+    harnessBySender,
+    placeholderSynthetic,
     asyncBigBrotherCallback,
-    rawDelegationJson,
+    verbatimSynthetic,
     ...input.records.slice(6),
   ]
   const selected = selectPersonalizationDataset({ ...input, records: mutatedRecords }, settings)
   const exportedCuratedIds = new Set(
     [...selected.train, ...selected.evaluation].flatMap(row => row.metadata.curatedRecordIds),
   )
-  assert.equal(exportedCuratedIds.has('harness-content-1'), false)
+  assert.equal(exportedCuratedIds.has('harness-flag-1'), false)
   assert.equal(exportedCuratedIds.has('harness-meta-1'), false)
-  assert.equal(exportedCuratedIds.has('leaked-meta-1'), false)
-  assert.equal(exportedCuratedIds.has('telemetry-loop-1'), false)
+  assert.equal(exportedCuratedIds.has('harness-sender-1'), false)
+  assert.equal(exportedCuratedIds.has('placeholder-synthetic-1'), false)
   assert.equal(exportedCuratedIds.has('big-brother-cb-1'), false)
-  assert.equal(exportedCuratedIds.has('raw-delegation-json-1'), false)
+  assert.equal(exportedCuratedIds.has('verbatim-synthetic-1'), false)
   assert.equal(selected.excluded['contaminated-harness-or-meta'], 6)
 })
 
@@ -410,7 +413,7 @@ test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-hu
   })
 
   const sources: EpisodicEvent[] = [
-    // 1) Valid 1-turn tool-free human Environment Mode exchange -> KEEP
+    // 1) Valid 1-turn tool-free multi-paragraph human Environment Mode exchange with embodiedTurn -> KEEP
     {
       id: 'clean-human-u',
       type: 'conversation',
@@ -422,7 +425,7 @@ test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-hu
       id: 'clean-human-a',
       type: 'conversation',
       timestamp: '2026-12-20T18:00:02.000Z',
-      content: 'Rested and glad to hear your voice, Greg.',
+      content: 'Rested and glad to hear your voice, Greg.\n\nThe evening feels calm and unhurried.',
       metadata: {
         role: 'assistant',
         origin: 'human',
@@ -526,7 +529,7 @@ test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-hu
   const keptResponses = kept.map(row => row.messages.at(-1)?.content)
 
   assert.equal(kept.length, 2)
-  assert.ok(keptResponses.includes('Rested and glad to hear your voice, Greg.'))
+  assert.ok(keptResponses.includes('Rested and glad to hear your voice, Greg.\n\nThe evening feels calm and unhurried.'))
   assert.ok(keptResponses.includes('Quiet evening in the workshop.\n\nListening before moving keeps our rhythm natural.'))
   assert.equal(selected.excluded['contaminated-harness-or-meta'], 3)
 })
