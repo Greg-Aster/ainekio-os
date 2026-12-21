@@ -194,6 +194,7 @@ async function executeReasoningStateMachine(params: {
             ...(capabilities.model.maxTokens > 0 ? { maxTokens: capabilities.model.maxTokens } : {}),
             repeatPenalty: capabilities.model.repeatPenalty,
             enableThinking: snapshot.enableThinking,
+            ...(snapshot.enableThinking && snapshot.reasoningEffort ? { reasoningEffort: snapshot.reasoningEffort } : {}),
           },
           onProgress: context.emitProgress,
           signal,

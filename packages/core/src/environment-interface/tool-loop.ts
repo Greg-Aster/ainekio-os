@@ -1030,6 +1030,7 @@ export interface EmbodiedToolLoopState {
   userMessageEntry?: Record<string, unknown>;
   modelRole?: string;
   enableThinking?: boolean;
+  reasoningEffort?: string;
   spokenConversationParts?: string[];
   /** Count of `spokenConversationParts` already persisted to Conversation Buffer via `deliver-reply`. */
   deliveredConversationCount?: number;

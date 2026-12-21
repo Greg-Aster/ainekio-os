@@ -236,3 +236,43 @@ test('adapter cache TTL is 5 minutes, forwards id_slot, and invalidates caches a
     unsubscribe()
   }
 })
+
+test('chat_template_kwargs forwards reasoning_effort only when enableThinking is true (avoiding Qwen4 Jinja conflict)', async () => {
+  const seenKwargs: Array<Record<string, unknown>> = []
+  rawHandler = (req, res) => {
+    void (async () => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      res.setHeader('Content-Type', 'application/json')
+      if (req.url === '/v1/chat/completions') {
+        const parsed = JSON.parse(body)
+        seenKwargs.push(parsed.chat_template_kwargs)
+        res.end(JSON.stringify({
+          model: 'fixture-model',
+          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+        }))
+        return
+      }
+      res.writeHead(404)
+      res.end('{}')
+    })()
+  }
+
+  await callLlamaCpp(baseConfig, [{ role: 'user', content: 'autonomy turn' }], {
+    enableThinking: true,
+    reasoningEffort: 'low',
+  })
+  await callLlamaCpp(baseConfig, [{ role: 'user', content: 'fast body_event turn' }], {
+    enableThinking: false,
+    reasoningEffort: 'low',
+  })
+  await callLlamaCpp(baseConfig, [{ role: 'user', content: 'default human turn' }], {
+    enableThinking: false,
+  })
+
+  assert.deepEqual(seenKwargs, [
+    { enable_thinking: true, reasoning_effort: 'low' },
+    { enable_thinking: false },
+    { enable_thinking: false },
+  ])
+})

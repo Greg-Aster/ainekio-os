@@ -75,6 +75,11 @@ function applyEmbodiedWaitOutput(snapshot: ReasoningTurnSnapshot, waitOut: Recor
   snapshot.embodiedDispatchState = null;
   snapshot.awaitingTtsResult = null;
   if (typeof waitOut.enableThinking === 'boolean') snapshot.enableThinking = waitOut.enableThinking;
+  if ('reasoningEffort' in waitOut) {
+    snapshot.reasoningEffort = typeof waitOut.reasoningEffort === 'string' && waitOut.reasoningEffort.trim()
+      ? waitOut.reasoningEffort.trim()
+      : undefined;
+  }
   if (waitOut.observation) snapshot.embodiedObservation = waitOut.observation;
   if (waitOut.bridgeRecord) snapshot.embodiedBridgeRecord = waitOut.bridgeRecord;
   if (waitOut.terminalFeedback) snapshot.embodiedTerminalFeedback = waitOut.terminalFeedback;
@@ -307,6 +312,7 @@ export async function dispatchModelToolCalls(params: {
       supportsImages: snapshot.supportsImages,
       modelRole: snapshot.modelRole,
       enableThinking: snapshot.enableThinking,
+      ...(snapshot.reasoningEffort ? { reasoningEffort: snapshot.reasoningEffort } : {}),
       loopState: snapshot.embodiedLoopState,
       observation: snapshot.embodiedObservation,
       sessionId: snapshot.sessionId,

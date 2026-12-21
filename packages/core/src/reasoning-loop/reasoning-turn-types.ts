@@ -59,6 +59,7 @@ export interface ReasoningTurnSnapshot extends StepExecutionSnapshot {
   sessionId: string;
   modelRole: string;
   enableThinking: boolean;
+  reasoningEffort?: string;
   supportsImages: boolean;
   messages: ProviderMessage[];
   stepCount: number;

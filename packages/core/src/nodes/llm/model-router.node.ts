@@ -54,6 +54,14 @@ export const ModelRouterNode: NodeDefinition = defineNode({
     const cachePrompt = typeof inputs.cachePrompt === 'boolean'
       ? inputs.cachePrompt
       : (typeof properties?.cachePrompt === 'boolean' ? properties.cachePrompt : undefined);
+    const enableThinking = typeof inputs.enableThinking === 'boolean'
+      ? inputs.enableThinking
+      : properties?.enableThinking === true;
+    const reasoningEffort = typeof inputs.reasoningEffort === 'string' && inputs.reasoningEffort.trim()
+      ? inputs.reasoningEffort.trim()
+      : (typeof properties?.reasoningEffort === 'string' && properties.reasoningEffort.trim()
+        ? properties.reasoningEffort.trim()
+        : undefined);
 
     const invokeModel = () => callLLM({
       role,
@@ -66,9 +74,8 @@ export const ModelRouterNode: NodeDefinition = defineNode({
         ...(toolChoice !== undefined ? { toolChoice } : {}),
         ...(parallelToolCalls !== undefined ? { parallelToolCalls } : {}),
         ...(cachePrompt !== undefined ? { cachePrompt } : {}),
-        enableThinking: typeof inputs.enableThinking === 'boolean'
-          ? inputs.enableThinking
-          : properties?.enableThinking === true,
+        enableThinking,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
         maxTokens: properties?.maxTokens ?? 2048,
         repeatPenalty: properties?.repeatPenalty ?? 1.15,
         temperature: properties?.temperature ?? 0.7,

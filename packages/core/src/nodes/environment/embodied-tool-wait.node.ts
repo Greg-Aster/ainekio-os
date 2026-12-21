@@ -1339,6 +1339,7 @@ export const embodiedToolWaitNode = defineNode({
     { name: 'messages', type: 'array', description: 'Append-only provider message array for the next reasoning-model loop iteration.' },
     { name: 'loopState', type: 'object', description: 'Carried loop metadata for the next embodied_tool_dispatch iteration.' },
     { name: 'enableThinking', type: 'boolean', description: 'Carried selective thinking flag for loop iterations 2..N (true when escalated via delegatePlanning).' },
+    { name: 'reasoningEffort', type: 'string', optional: true, description: 'Carried provider reasoning effort tier for loop iterations 2..N.' },
     { name: 'hasMoreSteps', type: 'boolean', description: 'True while the native tool loop should continue to another model turn.' },
     { name: 'done', type: 'boolean', description: 'True when the loop has reached a terminal outcome.' },
     { name: 'hasFinalReply', type: 'boolean', description: 'True when done and a non-empty user-visible final reply should be delivered.' },
@@ -2359,6 +2360,9 @@ export const embodiedToolWaitNode = defineNode({
     // 6. Terminal vs. Continue decision (NO Gate-3 maxSteps cap!)
     const isInnerCompose = context.composeTarget === 'inner';
     const nextEnableThinking = Boolean(state.enableThinking);
+    const nextReasoningEffort = typeof state.reasoningEffort === 'string' && state.reasoningEffort.trim()
+      ? state.reasoningEffort.trim()
+      : undefined;
     const inReplyTo = state.userMessageEntry?.role === 'user' && isRecord(state.userMessageEntry.meta)
       ? state.userMessageEntry.meta.idempotencyKey
       : undefined;
@@ -2466,6 +2470,7 @@ export const embodiedToolWaitNode = defineNode({
         userMessageEntry: state.userMessageEntry,
         modelRole: state.modelRole,
         enableThinking: nextEnableThinking,
+        ...(nextReasoningEffort ? { reasoningEffort: nextReasoningEffort } : {}),
         spokenConversationParts: state.spokenConversationParts ?? [],
         deliveredConversationCount: nextDeliveredCount,
         ...(nextLastDeliveredKey ? { lastDeliveredKey: nextLastDeliveredKey } : {}),
@@ -2494,6 +2499,7 @@ export const embodiedToolWaitNode = defineNode({
         messages: nextMessages,
         loopState: nextLoopState,
         enableThinking: nextEnableThinking,
+        reasoningEffort: nextReasoningEffort,
         hasMoreSteps: true,
         done: false,
         hasFinalReply: hasMidLoopReply,
@@ -2710,6 +2716,7 @@ export const embodiedToolWaitNode = defineNode({
       messages: nextMessages,
       loopState: null,
       enableThinking: nextEnableThinking,
+      reasoningEffort: nextReasoningEffort,
       hasMoreSteps: false,
       done: true,
       hasFinalReply,

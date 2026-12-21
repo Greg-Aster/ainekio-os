@@ -1864,7 +1864,8 @@ test('C17-W3: unified body_event turns produce factual messages, enable thinking
       },
       { purpose: 'tool_loop' },
     )
-    assert.equal(withVision.enableThinking, true, 'body_event turns must enable thinking')
+    assert.equal(withVision.enableThinking, false, 'body_event turns run with enableThinking=false for immediate responsiveness')
+    assert.equal(withVision.reasoningEffort, undefined)
     assert.equal(withVision.supportsImages, true)
     assert.equal(Array.isArray(withVision.loopMessages[1].content), true, 'inline wake image must be attached as multimodal parts')
     const parts = withVision.loopMessages[1].content as Array<Record<string, any>>
@@ -1893,7 +1894,8 @@ test('C17-W3: unified body_event turns produce factual messages, enable thinking
       { username, cognitiveMode: 'environment', currentTime: '2026-12-14T10:00:02Z' },
       { purpose: 'tool_loop' },
     )
-    assert.equal(withPng.enableThinking, true)
+    assert.equal(withPng.enableThinking, false)
+    assert.equal(withPng.reasoningEffort, undefined)
     assert.equal(Array.isArray(withPng.loopMessages[1].content), true)
     assert.equal((withPng.loopMessages[1].content as any[])[0].image_url.url, pngDataUrl)
 
@@ -1909,7 +1911,8 @@ test('C17-W3: unified body_event turns produce factual messages, enable thinking
       { username, cognitiveMode: 'environment', currentTime: '2026-12-14T10:00:03Z' },
       { purpose: 'tool_loop' },
     )
-    assert.equal(withoutVisual.enableThinking, true)
+    assert.equal(withoutVisual.enableThinking, false)
+    assert.equal(withoutVisual.reasoningEffort, undefined)
     assert.equal(typeof withoutVisual.loopMessages[1].content, 'string')
 
     // Text-only model (supportsImages === false) -> falls back cleanly to plain string even when visual is present
@@ -1919,9 +1922,20 @@ test('C17-W3: unified body_event turns produce factual messages, enable thinking
       { username, cognitiveMode: 'environment', currentTime: '2026-12-14T10:00:04Z' },
       { purpose: 'tool_loop' },
     )
-    assert.equal(textOnly.enableThinking, true)
+    assert.equal(textOnly.enableThinking, false)
+    assert.equal(textOnly.reasoningEffort, undefined)
     assert.equal(textOnly.supportsImages, false)
     assert.equal(typeof textOnly.loopMessages[1].content, 'string')
+
+    // Autonomy turn -> enables bounded thinking with reasoningEffort='low'
+    const autonomyOut = await environmentContextBuilderNode.execute(
+      { origin: 'autonomy', instruction: 'Explore nearby sector', observation: noVisualObs },
+      { username, cognitiveMode: 'environment', currentTime: '2026-12-14T10:00:05Z' },
+      { purpose: 'tool_loop' },
+    )
+    assert.equal(autonomyOut.enableThinking, true)
+    assert.equal(autonomyOut.reasoningEffort, 'low')
+    assert.equal(autonomyOut.context.reasoningEffort, 'low')
   } finally {
     invalidateModelCache()
     fs.rmSync(profile.root, { recursive: true, force: true })

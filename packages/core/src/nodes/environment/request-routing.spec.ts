@@ -646,7 +646,7 @@ test('Web Chat sessionId resolves to connected Environment Bridge session across
   assert.equal(dispatchFromWebChat.speechText, 'Good morning! I am doing great.')
 })
 
-test('selective enableThinking disables thinking on interactive human turns while enabling it for body_event and autonomy turns (plus bounded recentInnerDialogue)', async () => {
+test('selective enableThinking disables thinking on interactive human and body_event turns while enabling bounded reasoningEffort="low" for autonomy turns (plus bounded recentInnerDialogue)', async () => {
   setEnvironmentBridgeEnabled(true)
   recordEnvironmentObservation(observation as any)
   const unsubscribe = subscribeEnvironmentActions('robot-1', () => {})
@@ -710,6 +710,7 @@ test('selective enableThinking disables thinking on interactive human turns whil
     const chatReasoningCalls = chatRes.recordedCalls.filter(c => c.role === 'persona')
     assert.equal(chatReasoningCalls.length, 1)
     assert.equal(chatReasoningCalls[0].options.enableThinking, false, 'Interactive human turn must invoke reasoning-model with enableThinking === false')
+    assert.equal(chatReasoningCalls[0].options.reasoningEffort, undefined, 'Interactive human turn must omit reasoningEffort')
     assert.deepEqual(chatReasoningCalls[0].messages[1], { role: 'user', content: 'Hello there!' })
     const chatUserEnvelope = JSON.parse(String(chatReasoningCalls[0].messages.at(-1)?.content))
     assert.equal('recent_dialogue' in chatUserEnvelope, false)
@@ -721,7 +722,7 @@ test('selective enableThinking disables thinking on interactive human turns whil
     assert.equal(chatUserEnvelope.recent_inner_dialogue[0].content.includes('<think>'), false)
     assert.equal(chatUserEnvelope.recent_inner_dialogue[0].content.includes('</think>'), false)
 
-    // 2. Context-aware body_event turn -> enableThinking === true for causal situational comprehension
+    // 2. Physical body_event turn -> enableThinking === false for immediate physical responsiveness
     const bodyEventRes = await runScenario({
       context: {
         origin: 'body_event',
@@ -732,11 +733,12 @@ test('selective enableThinking disables thinking on interactive human turns whil
           event: { kind: 'bump', timestamp: '2026-11-28T14:00:00Z' },
         },
       },
-      turns: [{ content: 'Whoa, felt a tiny bump.', thinking: 'Check what bumped me in context.', toolCalls: [], finishReason: 'stop' }],
+      turns: [{ content: 'Whoa, felt a tiny bump.', thinking: '', toolCalls: [], finishReason: 'stop' }],
     })
     const bodyEventCalls = bodyEventRes.recordedCalls.filter(c => c.role === 'persona')
     assert.equal(bodyEventCalls.length, 1)
-    assert.equal(bodyEventCalls[0].options.enableThinking, true, 'body_event must invoke reasoning-model with enableThinking === true')
+    assert.equal(bodyEventCalls[0].options.enableThinking, false, 'body_event must invoke reasoning-model with enableThinking === false')
+    assert.equal(bodyEventCalls[0].options.reasoningEffort, undefined, 'body_event must omit reasoningEffort')
 
     // 3. Direct multi-step human tool loop -> enableThinking === false with zero pre-triage calls
     const multiStepRes = await runScenario({
@@ -770,8 +772,13 @@ test('selective enableThinking disables thinking on interactive human turns whil
       [false, false],
       'Interactive human loop invokes reasoning-model directly with enableThinking === false',
     )
+    assert.deepEqual(
+      multiStepCalls.map(c => c.options.reasoningEffort),
+      [undefined, undefined],
+      'Interactive human loop omits reasoningEffort across iterations',
+    )
 
-    // 4. origin: "autonomy" turn -> enableThinking === true across loop iterations
+    // 4. origin: "autonomy" turn -> enableThinking === true and reasoningEffort === "low" across loop iterations
     const autonomyRes = await runScenario({
       context: {
         origin: 'autonomy',
@@ -812,6 +819,11 @@ test('selective enableThinking disables thinking on interactive human turns whil
       autonomyCalls.map(c => c.options.enableThinking),
       [true, true],
       'origin="autonomy" must invoke reasoning-model with enableThinking === true across every loop step',
+    )
+    assert.deepEqual(
+      autonomyCalls.map(c => c.options.reasoningEffort),
+      ['low', 'low'],
+      'origin="autonomy" must carry reasoningEffort === "low" across every loop step',
     )
   } finally {
     unsubscribe()

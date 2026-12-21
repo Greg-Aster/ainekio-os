@@ -96,7 +96,8 @@ export async function executeToolLoopContextInit(
     : inputs.origin === 'body_event'
       ? 'body_event'
       : 'human';
-  const enableThinking = origin === 'autonomy' || origin === 'body_event';
+  const enableThinking = origin === 'autonomy';
+  const reasoningEffort = origin === 'autonomy' ? 'low' : undefined;
   const rawInstruction = (typeof inputs.instruction === 'string' && inputs.instruction.trim())
     || (typeof inputs.userInstruction === 'string' && inputs.userInstruction.trim())
     || (isRecord(inputs.plannerDecision) && typeof inputs.plannerDecision.instruction === 'string'
@@ -344,6 +345,7 @@ export async function executeToolLoopContextInit(
     supportsImages,
     modelRole,
     enableThinking,
+    reasoningEffort,
     frames: inlineBodyEventVisual ? [inlineBodyEventVisual.frame] : [],
     message: userContent,
     currentInstruction: rawInstruction,
@@ -353,6 +355,7 @@ export async function executeToolLoopContextInit(
       kind: 'environment_tool_loop',
       origin,
       enableThinking,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       quietHours,
       supportsImages,
       modelRole,

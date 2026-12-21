@@ -243,6 +243,7 @@ export async function initializeReasoningTurn(params: InitTurnParams): Promise<R
   let messages: ProviderMessage[];
   let modelRole = capabilities.model.role || 'persona';
   let enableThinking = capabilities.model.enableThinkingDefault;
+  let reasoningEffort: string | undefined;
   let supportsImages = false;
   const embodiedObservation = (bridgeOut?.observation ?? context.environmentObservation ?? null) as Record<string, unknown> | null;
   let embodiedFrames: unknown[] = [];
@@ -273,6 +274,9 @@ export async function initializeReasoningTurn(params: InitTurnParams): Promise<R
     messages = Array.isArray(initOut.loopMessages) ? initOut.loopMessages : [];
     modelRole = origin === 'autonomy' ? 'autonomy' : (capabilities.model.role || initOut.modelRole || 'persona');
     enableThinking = Boolean(initOut.enableThinking || capabilities.model.enableThinkingDefault);
+    reasoningEffort = typeof initOut.reasoningEffort === 'string' && initOut.reasoningEffort.trim()
+      ? initOut.reasoningEffort.trim()
+      : undefined;
     supportsImages = initOut.supportsImages === true;
     embodiedFrames = Array.isArray(initOut.frames) ? initOut.frames : [];
     if (ctxInitNode) {
@@ -305,6 +309,7 @@ export async function initializeReasoningTurn(params: InitTurnParams): Promise<R
     sessionId,
     modelRole,
     enableThinking,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     supportsImages,
     messages,
     tools: [...capabilities.tools],

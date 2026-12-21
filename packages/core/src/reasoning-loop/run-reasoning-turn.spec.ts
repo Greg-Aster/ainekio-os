@@ -741,8 +741,13 @@ test('5. Embodied Capability-Loop Graph: real executeToolLoopContextInit + embod
   };
 
   let llmCalls = 0;
+  const seenThinkingOpts: Array<{ enableThinking?: boolean; reasoningEffort?: string }> = [];
   const mockEmbodiedLLM = async (opts: RouterCallOptions): Promise<RouterResponse> => {
     llmCalls += 1;
+    seenThinkingOpts.push({
+      enableThinking: opts.options?.enableThinking,
+      reasoningEffort: opts.options?.reasoningEffort,
+    });
     assert.deepEqual(
       (opts.options?.tools ?? []).map(t => t.function.name),
       [...CANONICAL_EMBODIED_TOOL_NAMES],
@@ -800,5 +805,34 @@ test('5. Embodied Capability-Loop Graph: real executeToolLoopContextInit + embod
   const effect = summarizeEnvironmentGraphEffect(state);
   assert.equal(effect.robotStatusPersisted, true);
   assert.equal((effect.objectiveEvaluation as Record<string, unknown> | undefined)?.objectiveComplete, true);
+  assert.deepEqual(seenThinkingOpts, [{ enableThinking: false, reasoningEffort: undefined }]);
+
+  // Autonomy turn on capability-loop carries enableThinking=true and reasoningEffort='low'
+  const autonomyState = await withUserContext({ userId: 'u-owner', username: OWNER, role: 'owner' }, () =>
+    runGraph({
+      graph: embodiedGraph,
+      context: {
+        username: OWNER,
+        userId: 'u-owner',
+        userRole: 'owner',
+        sessionId: 'sess-embodied-auto-1',
+        cognitiveMode: 'environment',
+        origin: 'autonomy',
+        userMessage: '',
+        robotOperatorContext: {
+          plannerDecision: {
+            observed: 'Quiet room.',
+            instruction: 'Check room quietly.',
+            reason: 'Autonomous check.',
+            decidedAt: '2026-12-20T14:00:00Z',
+          },
+          robotObserver: { cycleId: 'cap-auto-1', step: 1, triggerSource: 'autonomy', requestedBy: 'robot-autonomy-controller', graph: 'environment' },
+        },
+        callLLM: mockEmbodiedLLM,
+      },
+    }),
+  );
+  assert.equal(autonomyState.status, 'completed', autonomyState.error?.stack);
+  assert.deepEqual(seenThinkingOpts.at(-1), { enableThinking: true, reasoningEffort: 'low' });
 });
 

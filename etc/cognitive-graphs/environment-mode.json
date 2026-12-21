@@ -112,7 +112,7 @@
             "messages"
           ]
         },
-        "comment": "Direct KV-cached native 6-tool loop across iterations 1..N. Thinking is off on interactive human iteration 1 for low-latency responses and enabled dynamically on body_event and autonomy turns."
+        "comment": "Direct KV-cached native 6-tool loop across iterations 1..N. Thinking is off on interactive human and physical body_event turns for low-latency responsiveness and runs with bounded reasoning_effort='low' on autonomy turns."
       }
     },
     {
@@ -527,6 +527,17 @@
       }
     },
     {
+      "id": "e-init-loop-reasoning-effort",
+      "source": "loop-context-init",
+      "sourceHandle": "reasoningEffort",
+      "target": "reasoning-model",
+      "targetHandle": "reasoningEffort",
+      "type": "default",
+      "data": {
+        "type": "string"
+      }
+    },
+    {
       "id": "e-model-response-dispatch",
       "source": "reasoning-model",
       "sourceHandle": "response",
@@ -623,6 +634,17 @@
       "type": "default",
       "data": {
         "type": "boolean"
+      }
+    },
+    {
+      "id": "e-init-reasoning-effort-dispatch",
+      "source": "loop-context-init",
+      "sourceHandle": "reasoningEffort",
+      "target": "tool-dispatch",
+      "targetHandle": "reasoningEffort",
+      "type": "default",
+      "data": {
+        "type": "string"
       }
     },
     {
@@ -861,6 +883,22 @@
       "type": "default",
       "data": {
         "type": "boolean",
+        "loop": true,
+        "when": {
+          "output": "hasMoreSteps",
+          "truthy": true
+        }
+      }
+    },
+    {
+      "id": "e-loop-reasoning-effort-model",
+      "source": "tool-wait",
+      "sourceHandle": "reasoningEffort",
+      "target": "reasoning-model",
+      "targetHandle": "reasoningEffort",
+      "type": "default",
+      "data": {
+        "type": "string",
         "loop": true,
         "when": {
           "output": "hasMoreSteps",

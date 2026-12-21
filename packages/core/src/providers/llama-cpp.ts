@@ -474,6 +474,12 @@ export async function callLlamaCpp(
     return { id, scale: adapter.scale }
   })
   const hasTools = Array.isArray(options.tools) && options.tools.length > 0
+  const enableThinking = options.enableThinking ?? config.enableThinking
+  const reasoningEffort = enableThinking
+    && typeof options.reasoningEffort === 'string'
+    && options.reasoningEffort.trim()
+    ? options.reasoningEffort.trim()
+    : undefined
   let response: any
   try {
     response = await requestJson(config.endpoint, '/v1/chat/completions', {
@@ -497,7 +503,10 @@ export async function callLlamaCpp(
         ...(options.minP !== undefined ? { min_p: options.minP } : {}),
         ...(options.repeatPenalty !== undefined ? { repeat_penalty: options.repeatPenalty } : {}),
         ...(options.seed !== undefined ? { seed: options.seed } : {}),
-        chat_template_kwargs: { enable_thinking: options.enableThinking ?? config.enableThinking },
+        chat_template_kwargs: {
+          enable_thinking: enableThinking,
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+        },
         // Do not combine response_format JSON schema with native tools; let llama-server's
         // lazy tool grammar own tool-call formatting.
         // Some chat templates treat an empty schema as no output constraint.

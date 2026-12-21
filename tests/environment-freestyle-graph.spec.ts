@@ -112,7 +112,9 @@ test('Environment Mode runs the unified 14-node direct native tool loop with vis
   assert.equal(hasEdge('loop-context-init', 'tools', 'reasoning-model', 'tools'), true);
   assert.equal(hasEdge('loop-context-init', 'modelRole', 'reasoning-model', 'role'), true);
   assert.equal(hasEdge('loop-context-init', 'enableThinking', 'reasoning-model', 'enableThinking'), true);
+  assert.equal(hasEdge('loop-context-init', 'reasoningEffort', 'reasoning-model', 'reasoningEffort'), true);
   assert.equal(hasEdge('loop-context-init', 'enableThinking', 'tool-dispatch', 'enableThinking'), true);
+  assert.equal(hasEdge('loop-context-init', 'reasoningEffort', 'tool-dispatch', 'reasoningEffort'), true);
   const initMsgEdge = graph.edges.find(edge => edge.source === 'loop-context-init' && edge.sourceHandle === 'messages' && edge.target === 'reasoning-model');
   const initThinkingEdge = graph.edges.find(edge => edge.source === 'loop-context-init' && edge.sourceHandle === 'enableThinking' && edge.target === 'reasoning-model');
   assert.equal(initMsgEdge?.data?.when, undefined, 'loop-context-init.messages feeds reasoning-model unconditionally');
@@ -129,6 +131,7 @@ test('Environment Mode runs the unified 14-node direct native tool loop with vis
   assert.equal(hasEdge('tool-dispatch', 'dispatchState', 'tool-wait', 'dispatchState'), true);
   assert.equal(hasEdge('tool-wait', 'messages', 'reasoning-model', 'messages'), true);
   assert.equal(hasEdge('tool-wait', 'enableThinking', 'reasoning-model', 'enableThinking'), true);
+  assert.equal(hasEdge('tool-wait', 'reasoningEffort', 'reasoning-model', 'reasoningEffort'), true);
   assert.equal(hasEdge('tool-wait', 'loopState', 'tool-dispatch', 'loopState'), true);
   assert.equal(hasEdge('tool-wait', 'deliveryContext', 'deliver-reply', 'context'), true);
   assert.equal(hasEdge('tool-wait', 'visualObservation', 'image-out', 'visualObservation'), true);

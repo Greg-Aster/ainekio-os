@@ -757,6 +757,7 @@ export const embodiedToolDispatchNode = defineNode({
     { name: 'supportsImages', type: 'boolean', optional: true, description: 'Whether the active loop model supports multimodal image_url tool responses.' },
     { name: 'modelRole', type: 'string', optional: true, description: 'Semantic role resolved for the active reasoning loop.' },
     { name: 'enableThinking', type: 'boolean', optional: true, description: 'Initial selective thinking flag from Loop Context Init.' },
+    { name: 'reasoningEffort', type: 'string', optional: true, description: 'Initial reasoning effort tier from Loop Context Init.' },
     { name: 'loopState', type: 'object', optional: true, description: 'Carried append-only loop state from the previous embodied_tool_wait iteration.' },
     { name: 'observation', type: 'object', optional: true, description: 'Current Environment Bridge observation.' },
     { name: 'sessionId', type: 'string', optional: true, description: 'Target Environment Bridge session ID.' },
@@ -789,6 +790,10 @@ export const embodiedToolDispatchNode = defineNode({
     const userMessageEntry = prior?.userMessageEntry ?? (isRecord(inputs.userMessageEntry) ? inputs.userMessageEntry : undefined);
     const modelRole = prior?.modelRole ?? (typeof inputs.modelRole === 'string' ? inputs.modelRole : undefined);
     const enableThinking = prior?.enableThinking ?? (inputs.enableThinking === true);
+    const reasoningEffort = prior?.reasoningEffort
+      ?? (typeof inputs.reasoningEffort === 'string' && inputs.reasoningEffort.trim()
+        ? inputs.reasoningEffort.trim()
+        : undefined);
 
     const suppliedObs = isRecord(inputs.observation) ? inputs.observation as unknown as EnvironmentObservation : null;
     const bodyInfo = resolveBodyAvailability(
@@ -826,6 +831,7 @@ export const embodiedToolDispatchNode = defineNode({
       userMessageEntry,
       modelRole,
       enableThinking,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       spokenConversationParts,
       deliveredConversationCount,
       ...(prior?.lastDeliveredKey ? { lastDeliveredKey: prior.lastDeliveredKey } : {}),
