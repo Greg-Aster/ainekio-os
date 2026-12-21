@@ -4190,3 +4190,137 @@ test('direct terminal Big Brother work routes completion to terminal buffer with
     unsubscribeAttr()
   }
 })
+
+test('autonomy tool-free Case A routes unvoiced deliberation to inner thought instead of outward TTS/conversation while human and body_event retain outward delivery and live_body_events drain into role:tool', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+
+  // 1. Autonomy Case A (no tool calls) -> inner thought ONLY, zero outward speech or conversation buffer delivery
+  const autoDispatch = await embodiedToolDispatchNode.execute(
+    {
+      origin: 'autonomy',
+      instruction: 'Full Auto curiosity wakeup',
+      response: 'I have been still for 276 seconds and want to explore around my room.',
+      toolCalls: [],
+      initialMessages: [
+        { role: 'system', content: 'System' },
+        { role: 'user', content: '{}' },
+      ],
+      sessionId: 'auto-case-a-session',
+    },
+    { username: 'h3-user', sessionId: 'auto-case-a-session' } as any,
+    {},
+  )
+  assert.equal(autoDispatch.hasConversationSpeech, false)
+  assert.equal(autoDispatch.speechText, '')
+  assert.equal(autoDispatch.hasInnerThoughts, true)
+  assert.equal(autoDispatch.innerEntries.length, 1)
+  assert.equal(autoDispatch.innerEntries[0].content, 'I have been still for 276 seconds and want to explore around my room.')
+
+  const autoWait = await embodiedToolWaitNode.execute(
+    { dispatchState: autoDispatch.dispatchState },
+    { username: 'h3-user', sessionId: 'auto-case-a-session' } as any,
+    {},
+  )
+  assert.equal(autoWait.done, true)
+  assert.equal(autoWait.hasFinalReply, false, 'Tool-free autonomy deliberation must not write to outward Conversation Buffer')
+
+  // 2. Human & body_event Case A -> retain outward conversation speech delivery
+  for (const outwardOrigin of ['human', 'body_event'] as const) {
+    const outDispatch = await embodiedToolDispatchNode.execute(
+      {
+        origin: outwardOrigin,
+        instruction: 'hello',
+        response: `Outward ${outwardOrigin} reply`,
+        toolCalls: [],
+        initialMessages: [
+          { role: 'system', content: 'System' },
+          { role: 'user', content: '{}' },
+        ],
+        sessionId: 'outward-case-a-session',
+      },
+      { username: 'h3-user', sessionId: 'outward-case-a-session' } as any,
+      {},
+    )
+    assert.equal(outDispatch.hasConversationSpeech, true)
+    assert.equal(outDispatch.speechText, `Outward ${outwardOrigin} reply`)
+    const outWait = await embodiedToolWaitNode.execute(
+      { dispatchState: outDispatch.dispatchState },
+      { username: 'h3-user', sessionId: 'outward-case-a-session' } as any,
+      {},
+    )
+    assert.equal(outWait.hasFinalReply, true)
+    assert.equal(outWait.finalReply, `Outward ${outwardOrigin} reply`)
+  }
+
+  // 3. Live body_event (rapid_movement) during an active tool step drains into role:'tool' live_body_events
+  const waitWithBodyEvent = await embodiedToolWaitNode.execute(
+    {
+      dispatchState: {
+        messages: [
+          { role: 'system', content: 'System' },
+          { role: 'user', content: '{"origin":"human","request":"pretend you are a cat"}' },
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'tc-sense-cat', type: 'function', function: { name: 'sense_environment', arguments: '{}' } }],
+          },
+        ],
+        callHistory: {},
+        lastFrameId: null,
+        stepCount: 1,
+        sessionId: 'cat-live-body-session',
+        origin: 'human',
+        instruction: 'pretend you are a cat',
+        supportsImages: false,
+        responseMetadata: {},
+        pendingItems: [{
+          toolCallId: 'tc-sense-cat',
+          toolName: 'sense_environment',
+          canonicalKey: 'sense_environment:{}',
+          args: {},
+          kind: 'immediate',
+          immediateResult: { status: 'ok' },
+          sessionId: 'cat-live-body-session',
+        }],
+        terminal: null,
+      },
+    },
+    {
+      username: 'h3-user',
+      graphExecution: {
+        executionId: 'exec-cat-live',
+        occurrenceId: 'occ-cat-live',
+        pendingEvents: () => [],
+        task: () => null,
+        recordTask: () => {},
+        recordFrames: () => {},
+        dispatch: () => ({ effectId: 'eff-unused' }),
+        events: () => [{
+          eventId: 'be-rapid-1',
+          kind: 'body_event',
+          createdAt: 1797826668275,
+          payload: {
+            kind: 'rapid_movement',
+            bodyEvent: {
+              data: {
+                kind: 'rapid_movement',
+                rotation_dps: 190.939,
+                acceleration_change_g: 0.008,
+                tilt_degrees: 3.024,
+              },
+            },
+          },
+        }],
+        waitForEvent: () => { throw new Error('unexpected wait') },
+      } as any,
+    } as any,
+    {},
+  )
+  const toolMsg = (waitWithBodyEvent.messages as any[]).find(m => m.role === 'tool')
+  const parsedTool = JSON.parse(String(toolMsg.content))
+  assert.equal(parsedTool.live_body_events?.length, 1)
+  assert.equal(parsedTool.live_body_events[0].event_id, 'be-rapid-1')
+  assert.equal(parsedTool.live_body_events[0].kind, 'rapid_movement')
+  assert.equal(parsedTool.live_body_events[0].rotation_dps, 190.94)
+})

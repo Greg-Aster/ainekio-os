@@ -33,6 +33,11 @@ import {
   type EnvironmentObservation,
   type EnvironmentVisualFrame,
 } from '../../environment-interface/types.js';
+import {
+  collectSurfacedBodyEventIds,
+  extractLiveBodyEvent,
+  type LiveBodyEventNotice,
+} from '../../environment-interface/body-events.js';
 import { validEnvironmentJpegDataUrl } from '../../environment-interface/visual-correlation.js';
 import {
   computeVisualFrameChange,
@@ -1381,8 +1386,11 @@ export const embodiedToolWaitNode = defineNode({
     const resumedObjective = extractResumedObjective(context as Record<string, unknown>);
     const alreadySurfacedSubconsciousIds = collectSurfacedSubconsciousEventIds(messages);
     const seenSubconsciousEventIds = new Set<string>(alreadySurfacedSubconsciousIds);
+    const alreadySurfacedBodyEventIds = collectSurfacedBodyEventIds(messages);
+    const seenBodyEventIds = new Set<string>(alreadySurfacedBodyEventIds);
     const steeringNotices: SteeringNotice[] = [];
     const subconsciousSteerNotices: SubconsciousSteerNotice[] = [];
+    const liveBodyEventNotices: LiveBodyEventNotice[] = [];
     const getSubconsciousPark = (): SubconsciousParkNotice | null => parkedBySubconscious;
     let parkedBySubconscious: SubconsciousParkNotice | null = null;
     let cancelledByUser = false;
@@ -1456,6 +1464,14 @@ export const embodiedToolWaitNode = defineNode({
           seenSubconsciousEventIds.add(event.eventId);
           const park = extractSubconsciousPark(event);
           if (park) parkedBySubconscious = park;
+        }
+        return;
+      }
+      if (event.kind === 'body_event') {
+        if (!seenBodyEventIds.has(event.eventId)) {
+          seenBodyEventIds.add(event.eventId);
+          const notice = extractLiveBodyEvent(event);
+          if (notice) liveBodyEventNotices.push(notice);
         }
         return;
       }
@@ -1810,9 +1826,13 @@ export const embodiedToolWaitNode = defineNode({
         const event = execution.waitForEvent('pending_steering');
         consumeEvent(event);
       }
-      // Also capture subconscious_steer / subconscious_park events consumed during child robot-active-task waits
+      // Also capture subconscious_steer / subconscious_park / body_event events consumed during child robot-active-task waits
       for (const existing of execution.events()) {
-        if (existing.kind === 'subconscious_steer' || existing.kind === 'subconscious_park') {
+        if (
+          existing.kind === 'subconscious_steer'
+          || existing.kind === 'subconscious_park'
+          || existing.kind === 'body_event'
+        ) {
           consumeEvent(existing);
         }
       }
@@ -2249,6 +2269,12 @@ export const embodiedToolWaitNode = defineNode({
                 })),
               }
             : {}),
+          // Attach non-cancelling physical body events (e.g. rapid_movement) collected during this step
+          ...(i === lastToolIdx && liveBodyEventNotices.length > 0
+            ? {
+                live_body_events: liveBodyEventNotices,
+              }
+            : {}),
         };
 
         // Update factual duplicate history
@@ -2464,6 +2490,7 @@ export const embodiedToolWaitNode = defineNode({
         )
         && steeringNotices.length === 0
         && subconsciousSteerNotices.length === 0
+        && liveBodyEventNotices.length === 0
         && !parkedBySubconscious;
       const nextLoopState: EmbodiedLoopStateWithObstructions = {
         messages: nextMessages,

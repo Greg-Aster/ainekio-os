@@ -865,11 +865,11 @@ export const embodiedToolDispatchNode = defineNode({
     // Case A: Plain assistant reply with no tool calls -> terminal loop exit!
     if (toolCalls.length === 0) {
       const normalized = normalizeAutonomousSilence(assistantText, origin);
-      const suppressSoloSpeechEcho = prior?.priorStepWasSoloConversationSpeech === true
-        && spokenConversationParts.length > 0;
+      const routeToInner = isInnerCompose || origin === 'autonomy';
+      const suppressSoloSpeechEcho = prior?.priorStepWasSoloConversationSpeech === true && spokenConversationParts.length > 0;
       let emitSpeechText = '';
       const plainInnerSpeechParts: string[] = [];
-      if (normalized && isInnerCompose) {
+      if (normalized && routeToInner) {
         plainInnerSpeechParts.push(normalized);
       } else if (normalized && !suppressSoloSpeechEcho) {
         const normKey = normalizeSpokenComparison(normalized);
@@ -883,18 +883,12 @@ export const embodiedToolDispatchNode = defineNode({
           emitSpeechText = normalized;
         }
       }
-      const inner = buildInnerThoughtOutputs(
-        assistantThinking,
-        plainInnerSpeechParts,
-        stepCount,
-        origin,
-        Boolean(emitSpeechText),
-      );
+      const inner = buildInnerThoughtOutputs(assistantThinking, plainInnerSpeechParts, stepCount, origin, Boolean(emitSpeechText));
       const joinedSpoken = spokenConversationParts.join(' ').trim();
       const terminal: EmbodiedTerminalObjective = {
         status: 'completed',
         summary: joinedSpoken || normalized || 'Completed without spoken reply.',
-        ...((!isInnerCompose && !suppressSoloSpeechEcho && normalized) ? { speak_final: normalized } : {}),
+        ...((!routeToInner && !suppressSoloSpeechEcho && normalized) ? { speak_final: normalized } : {}),
       };
       const dispatchState: EmbodiedDispatchStateWithObstructions = {
         ...baseState,

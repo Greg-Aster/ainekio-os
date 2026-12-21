@@ -2009,3 +2009,79 @@ test('tool_loop reports camera_offline perception attribution and maintains alte
     { role: 'assistant', content: 'C' },
   ])
 })
+
+test('tool_loop ignores generic Body Control "Operator" senderName and excludes unsolicited autonomous monologues from synthetic dialogue prefixes', async () => {
+  const { resolveToolLoopHumanSpeaker } = await import('./context-tool-loop-companion.js')
+  const voiceObs = {
+    ...observation(),
+    text: [{
+      id: 'voice-1',
+      source: 'player',
+      text: 'hello',
+      timestamp: '2026-12-21T04:02:44Z',
+      senderName: 'Operator',
+      channel: 'body-control',
+    }],
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', cameraReady: true, motionAvailable: true },
+    },
+  } as unknown as EnvironmentObservation
+
+  const resolvedToHumanName = resolveToolLoopHumanSpeaker({
+    owner: 'Ainekio',
+    personaName: 'Ainekio',
+    companionContext: { persona_name: 'Ainekio', human_name: 'Greg' },
+    observation: voiceObs,
+  })
+  assert.equal(resolvedToHumanName, 'Greg', 'Generic "Operator" senderName must fall back to configured human_name')
+
+  const resolvedToUserFallback = resolveToolLoopHumanSpeaker({
+    owner: 'Ainekio',
+    personaName: 'Ainekio',
+    companionContext: { persona_name: 'Ainekio' },
+    observation: voiceObs,
+  })
+  assert.equal(resolvedToUserFallback, 'user', 'Generic "Operator" senderName without human_name must fall back to "user"')
+
+  const built = await environmentContextBuilderNode.execute(
+    {
+      origin: 'human',
+      instruction: 'please wander around pretending you are a cat and make meowing noises',
+      observation: voiceObs,
+      conversationHistory: [
+        {
+          role: 'user',
+          content: 'please wander around the room pretending you are a cat',
+          timestamp: 1797826350541,
+        },
+        {
+          role: 'assistant',
+          content: 'I see someone standing near an open doorway in the room ahead.',
+          timestamp: 1797826356065,
+          meta: { origin: 'human' },
+        },
+        {
+          role: 'assistant',
+          content: 'Curious how deep the night room goes past that doorway — turning over toward sectors 4→5→3.',
+          timestamp: 1797826405184,
+          meta: { source: 'autonomy', dialogueSource: 'robot-autonomy-controller' },
+        },
+        {
+          role: 'assistant',
+          content: 'I have been still for 276 seconds and want to explore around my room.',
+          timestamp: 1797826476930,
+          meta: { source: 'autonomy', dialogueSource: 'robot-autonomy-controller' },
+        },
+      ],
+    },
+    { username: 'Ainekio', cognitiveMode: 'environment', currentTime: '2026-12-21T04:16:34Z' },
+    { purpose: 'tool_loop' },
+  )
+
+  const dialoguePrefix = built.loopMessages.slice(1, -1)
+  assert.deepEqual(dialoguePrefix, [
+    { role: 'user', content: 'please wander around the room pretending you are a cat' },
+    { role: 'assistant', content: 'I see someone standing near an open doorway in the room ahead.' },
+  ], 'Autonomous monologues must never merge into synthetic multi-paragraph replies to prior human turns')
+})

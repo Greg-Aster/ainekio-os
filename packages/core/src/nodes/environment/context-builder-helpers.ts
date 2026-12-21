@@ -45,7 +45,7 @@ export function conversationMessages(
   value: unknown,
   includeRecent: boolean,
   currentInstruction: string,
-): Array<{ role: string; content: string; timestamp?: string | number }> {
+): Array<{ role: string; content: string; timestamp?: string | number; meta?: Record<string, unknown> }> {
   if (!includeRecent) return [];
   const candidates = Array.isArray(value)
     ? value
@@ -59,6 +59,7 @@ export function conversationMessages(
       role: typeof message.role === 'string' ? message.role : 'user',
       content: typeof message.content === 'string' ? message.content.trim() : '',
       ...(message.timestamp !== undefined ? { timestamp: message.timestamp as string | number } : {}),
+      ...(isRecord(message.meta) ? { meta: message.meta } : {}),
     }))
     .filter(message => ['user', 'assistant'].includes(message.role) && message.content);
 

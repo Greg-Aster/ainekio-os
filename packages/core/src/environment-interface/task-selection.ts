@@ -196,7 +196,12 @@ export { projectSelectorState };
  * canonical buffer's dates and source identities through model presentation. */
 export function projectEnvironmentHistory(value: unknown) {
   const entries = Array.isArray(value) ? value : isRecord(value) && Array.isArray(value.messages) ? value.messages : [];
-  const conversation: Array<{ role: string; content: string; timestamp?: string | number }> = [];
+  const conversation: Array<{
+    role: string;
+    content: string;
+    timestamp?: string | number;
+    meta?: Record<string, unknown>;
+  }> = [];
   const innerDialogue: Array<Record<string, unknown>> = [];
   for (const entry of entries) {
     if (!isRecord(entry) || typeof entry.content !== 'string' || !entry.content.trim()) continue;
@@ -207,7 +212,25 @@ export function projectEnvironmentHistory(value: unknown) {
       innerDialogue.push({ type: meta.originalRole, timestamp, source: meta.dialogueSource,
         content: entry.content.trim() });
     } else if (entry.role === 'user' || entry.role === 'assistant') {
-      conversation.push({ role: entry.role, content: entry.content.trim(), ...(timestamp ? { timestamp } : {}) });
+      const hasAttributionMeta = (
+        typeof meta.source === 'string'
+        || typeof meta.origin === 'string'
+        || typeof meta.dialogueSource === 'string'
+        || typeof meta.inReplyTo === 'string'
+      );
+      conversation.push({
+        role: entry.role,
+        content: entry.content.trim(),
+        ...(timestamp ? { timestamp } : {}),
+        ...(hasAttributionMeta ? {
+          meta: {
+            ...(typeof meta.source === 'string' ? { source: meta.source } : {}),
+            ...(typeof meta.origin === 'string' ? { origin: meta.origin } : {}),
+            ...(typeof meta.dialogueSource === 'string' ? { dialogueSource: meta.dialogueSource } : {}),
+            ...(typeof meta.inReplyTo === 'string' ? { inReplyTo: meta.inReplyTo } : {}),
+          },
+        } : {}),
+      });
     }
   }
   return { conversation, innerDialogue };

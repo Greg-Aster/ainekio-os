@@ -15,6 +15,7 @@ const GENERIC_HUMAN_SPEAKER_NAMES = new Set([
   'robot microphone',
   'microphone',
   'mic',
+  'operator',
   'player',
   'user',
   'human',
