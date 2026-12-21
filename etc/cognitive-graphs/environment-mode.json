@@ -112,7 +112,7 @@
             "messages"
           ]
         },
-        "comment": "Direct KV-cached native 6-tool loop across iterations 1..N. Thinking is off on interactive human and physical body_event turns for low-latency responsiveness and runs with bounded reasoning_effort='low' on autonomy turns."
+        "comment": "Direct KV-cached native 6-tool loop across iterations 1..N. Runs with uniform enableThinking=true and reasoningEffort='low' across human, body_event, and autonomy turns (bounded by llama-server reasoning-budget) so token-0 KV cache stays intact across turn transitions."
       }
     },
     {

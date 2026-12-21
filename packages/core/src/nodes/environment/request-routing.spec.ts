@@ -246,10 +246,11 @@ test('unified environment-mode runs direct native tool loop for physical gesture
     ])
     assert.equal(direct.state.status, 'completed', direct.state.error?.stack)
     assert.deepEqual(calls.map(c => c.role), ['persona', 'persona'])
-    assert.deepEqual(calls.map(c => c.options.enableThinking), [false, false])
+    assert.deepEqual(calls.map(c => c.options.enableThinking), [true, true])
+    assert.deepEqual(calls.map(c => c.options.reasoningEffort), ['low', 'low'])
     assert.deepEqual(direct.spoken, [])
 
-    // Direct plain-text reply runs in a single persona call with enableThinking=false
+    // Direct plain-text reply runs in a single persona call with uniform enableThinking=true, reasoningEffort='low'
     const directChat = await runTurn([{
       content: 'Sure thing, waving now!',
       thinking: 'Replying warmly.',
@@ -258,7 +259,8 @@ test('unified environment-mode runs direct native tool loop for physical gesture
     }])
     assert.equal(directChat.state.status, 'completed', directChat.state.error?.stack)
     assert.deepEqual(calls.map(c => c.role), ['persona'])
-    assert.equal(calls[0].options.enableThinking, false, 'Interactive human iteration 1 runs with enableThinking=false')
+    assert.equal(calls[0].options.enableThinking, true, 'Interactive human iteration 1 runs with uniform enableThinking=true')
+    assert.equal(calls[0].options.reasoningEffort, 'low')
     assert.deepEqual(directChat.spoken, ['Sure thing, waving now!'])
     assert.deepEqual(directChat.spokenThoughts, [], 'Outward conversation reply is never cancelled by competing dev inner TTS on the same step')
   } finally {
@@ -427,9 +429,9 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
     const personaCalls = calls.filter(c => c.role === 'persona')
     assert.equal(personaCalls.length, 4)
     assert.equal(
-      personaCalls.every(c => c.options.enableThinking === false),
+      personaCalls.every(c => c.options.enableThinking === true && c.options.reasoningEffort === 'low'),
       true,
-      'Interactive human turns start with enableThinking=false across direct loop steps',
+      'Interactive human turns run with uniform enableThinking=true, reasoningEffort="low" across direct loop steps',
     )
     assert.equal(personaCalls[0].messages[0].content, personaCalls[3].messages[0].content, 'messages[0] stays byte-identical across all loop turns')
     const initialUserMsgCount = personaCalls[0].messages.filter((m: any) => m.role === 'user').length
@@ -646,7 +648,7 @@ test('Web Chat sessionId resolves to connected Environment Bridge session across
   assert.equal(dispatchFromWebChat.speechText, 'Good morning! I am doing great.')
 })
 
-test('selective enableThinking disables thinking on interactive human and body_event turns while enabling bounded reasoningEffort="low" for autonomy turns (plus bounded recentInnerDialogue)', async () => {
+test('uniform enableThinking=true and reasoningEffort="low" across human, body_event, and autonomy turns preserves token-0 KV cache (plus bounded recentInnerDialogue)', async () => {
   setEnvironmentBridgeEnabled(true)
   recordEnvironmentObservation(observation as any)
   const unsubscribe = subscribeEnvironmentActions('robot-1', () => {})
@@ -692,7 +694,7 @@ test('selective enableThinking disables thinking on interactive human and body_e
   }
 
   try {
-    // 1. Direct interactive human chat turn -> 1 persona call with enableThinking === false + recentInnerDialogue stripped & bounded <= 320 chars
+    // 1. Direct interactive human chat turn -> 1 persona call with uniform enableThinking === true, reasoningEffort === 'low' + recentInnerDialogue stripped & bounded <= 320 chars
     const chatRes = await runScenario({
       context: { userMessage: 'sorry about the shake. you are in a virtual world' },
       history: [
@@ -709,8 +711,8 @@ test('selective enableThinking disables thinking on interactive human and body_e
     assert.deepEqual(chatRes.recordedCalls.map(c => c.role), ['persona'])
     const chatReasoningCalls = chatRes.recordedCalls.filter(c => c.role === 'persona')
     assert.equal(chatReasoningCalls.length, 1)
-    assert.equal(chatReasoningCalls[0].options.enableThinking, false, 'Interactive human turn must invoke reasoning-model with enableThinking === false')
-    assert.equal(chatReasoningCalls[0].options.reasoningEffort, undefined, 'Interactive human turn must omit reasoningEffort')
+    assert.equal(chatReasoningCalls[0].options.enableThinking, true, 'Interactive human turn must invoke reasoning-model with uniform enableThinking === true')
+    assert.equal(chatReasoningCalls[0].options.reasoningEffort, 'low', 'Interactive human turn must carry uniform reasoningEffort === "low"')
     assert.deepEqual(chatReasoningCalls[0].messages[1], { role: 'user', content: 'Hello there!' })
     const chatUserEnvelope = JSON.parse(String(chatReasoningCalls[0].messages.at(-1)?.content))
     assert.equal('recent_dialogue' in chatUserEnvelope, false)
@@ -722,7 +724,7 @@ test('selective enableThinking disables thinking on interactive human and body_e
     assert.equal(chatUserEnvelope.recent_inner_dialogue[0].content.includes('<think>'), false)
     assert.equal(chatUserEnvelope.recent_inner_dialogue[0].content.includes('</think>'), false)
 
-    // 2. Physical body_event turn -> enableThinking === false for immediate physical responsiveness
+    // 2. Physical body_event turn -> uniform enableThinking === true, reasoningEffort === 'low' for cross-turn KV cache continuity
     const bodyEventRes = await runScenario({
       context: {
         origin: 'body_event',
@@ -737,10 +739,10 @@ test('selective enableThinking disables thinking on interactive human and body_e
     })
     const bodyEventCalls = bodyEventRes.recordedCalls.filter(c => c.role === 'persona')
     assert.equal(bodyEventCalls.length, 1)
-    assert.equal(bodyEventCalls[0].options.enableThinking, false, 'body_event must invoke reasoning-model with enableThinking === false')
-    assert.equal(bodyEventCalls[0].options.reasoningEffort, undefined, 'body_event must omit reasoningEffort')
+    assert.equal(bodyEventCalls[0].options.enableThinking, true, 'body_event must invoke reasoning-model with uniform enableThinking === true')
+    assert.equal(bodyEventCalls[0].options.reasoningEffort, 'low', 'body_event must carry uniform reasoningEffort === "low"')
 
-    // 3. Direct multi-step human tool loop -> enableThinking === false with zero pre-triage calls
+    // 3. Direct multi-step human tool loop -> uniform enableThinking === true, reasoningEffort === 'low' with zero pre-triage calls
     const multiStepRes = await runScenario({
       context: { userMessage: 'can you help me find the duck in the scene' },
       turns: [
@@ -769,13 +771,13 @@ test('selective enableThinking disables thinking on interactive human and body_e
     const multiStepCalls = multiStepRes.recordedCalls.filter(c => c.role === 'persona')
     assert.deepEqual(
       multiStepCalls.map(c => c.options.enableThinking),
-      [false, false],
-      'Interactive human loop invokes reasoning-model directly with enableThinking === false',
+      [true, true],
+      'Interactive human loop invokes reasoning-model directly with uniform enableThinking === true',
     )
     assert.deepEqual(
       multiStepCalls.map(c => c.options.reasoningEffort),
-      [undefined, undefined],
-      'Interactive human loop omits reasoningEffort across iterations',
+      ['low', 'low'],
+      'Interactive human loop carries uniform reasoningEffort === "low" across iterations',
     )
 
     // 4. origin: "autonomy" turn -> enableThinking === true and reasoningEffort === "low" across loop iterations
@@ -988,8 +990,8 @@ test('Issue #1 regression: direct tool loop handles simultaneous motion+speech, 
     assert.deepEqual(simOmitFinal.recordedCalls.map(c => c.role), ['persona', 'persona'])
     assert.deepEqual(
       simOmitFinal.recordedCalls.filter(c => c.role === 'persona').map(c => c.options.enableThinking),
-      [false, false],
-      'Direct embodied reply keeps enableThinking=false on reasoning-model without waking 0.8B pre-triage or 1-shot selector',
+      [true, true],
+      'Direct embodied reply keeps uniform enableThinking=true on reasoning-model without waking 0.8B pre-triage or 1-shot selector',
     )
     assert.equal(simOmitFinal.dispatchedActions.length, 1)
     assert.equal(simOmitFinal.dispatchedActions[0].type, 'requestMotion')
@@ -1149,7 +1151,7 @@ test('Issue #1 regression: direct tool loop handles simultaneous motion+speech, 
     })
     const piPersonaCalls = piChoreo.recordedCalls.filter(c => c.role === 'persona')
     assert.equal(piPersonaCalls.length, 3)
-    assert.deepEqual(piPersonaCalls.map(c => c.options.enableThinking), [false, false, false])
+    assert.deepEqual(piPersonaCalls.map(c => c.options.enableThinking), [true, true, true])
     assert.deepEqual(
       piChoreo.dispatchedActions.map(a => a.description),
       ['lift front-right paw', 'happy dance'],

@@ -96,8 +96,8 @@ export async function executeToolLoopContextInit(
     : inputs.origin === 'body_event'
       ? 'body_event'
       : 'human';
-  const enableThinking = origin === 'autonomy';
-  const reasoningEffort = origin === 'autonomy' ? 'low' : undefined;
+  const enableThinking = true;
+  const reasoningEffort = 'low';
   const rawInstruction = (typeof inputs.instruction === 'string' && inputs.instruction.trim())
     || (typeof inputs.userInstruction === 'string' && inputs.userInstruction.trim())
     || (isRecord(inputs.plannerDecision) && typeof inputs.plannerDecision.instruction === 'string'

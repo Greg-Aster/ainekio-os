@@ -259,7 +259,8 @@ test('Environment Mode routes combined motion+speech to Conversation TTS Output 
     }),
     model_router: async (inputs: Record<string, any>) => {
       assert.equal(inputs.role, 'persona');
-      assert.equal(inputs.enableThinking, false);
+      assert.equal(inputs.enableThinking, true);
+      assert.equal(inputs.reasoningEffort, 'low');
       if (!includeSpeech) {
         return {
           response: '',
