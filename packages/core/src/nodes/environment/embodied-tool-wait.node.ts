@@ -13,6 +13,7 @@ import {
   evictSupersededStepImages,
   measuredRobotBatteryVoltage,
   perceptionFrameId,
+  summarizeEmbodiedTurnAttribution,
   wrapSignedYawDeg,
   type EmbodiedTerminalObjective,
   type EmbodiedToolDispatchState,
@@ -2422,6 +2423,13 @@ export const embodiedToolWaitNode = defineNode({
               origin: state.origin,
               loopStep: state.stepCount,
               progressUpdate: true,
+              embodiedTurn: summarizeEmbodiedTurnAttribution({
+                messages: nextMessages,
+                origin: state.origin,
+                objectiveStatus: 'in_progress',
+                stepCount: state.stepCount,
+                observedFramesById,
+              }),
             },
             environmentConversationSpeak: false,
           }
@@ -2650,6 +2658,13 @@ export const embodiedToolWaitNode = defineNode({
     }
 
     const terminalBodyMeta = resolveEmbodiedBodyMetadata(latestObservation, state.sessionId || null);
+    const embodiedTurn = summarizeEmbodiedTurnAttribution({
+      messages: nextMessages,
+      origin: state.origin,
+      objectiveStatus: effectiveTerminal.status,
+      stepCount: state.stepCount,
+      observedFramesById,
+    });
     const deliveryMetadata = {
       ...state.responseMetadata,
       ...(inReplyTo ? { inReplyTo } : {}),
@@ -2657,6 +2672,8 @@ export const embodiedToolWaitNode = defineNode({
       ...(terminalBodyMeta ? { body: terminalBodyMeta } : {}),
       origin: state.origin,
       objectiveStatus: effectiveTerminal.status,
+      terminalReply: true,
+      embodiedTurn,
     };
 
     const deliveryContext = hasFinalReply

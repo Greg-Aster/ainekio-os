@@ -4022,4 +4022,171 @@ test('direct terminal Big Brother work routes completion to terminal buffer with
     environmentId: 'attic-studio',
     isSimulated: false,
   })
+  assert.equal(waitOut.deliveryContext?.environmentConversationMetadata?.terminalReply, true)
+  assert.deepEqual(waitOut.deliveryContext?.environmentConversationMetadata?.embodiedTurn, {
+    origin: 'human',
+    objectiveStatus: 'completed',
+    stepCount: 1,
+    toolsExecuted: [],
+    hadPhysicalActionReceipt: false,
+    hadVisualFrameReceipt: false,
+  })
+
+  // Multi-step turn with sense_environment + control_posture_or_expression records factual tool & receipt provenance
+  const { recordEnvironmentObservation, subscribeEnvironmentActions } = await import('../../environment-interface/store.js')
+  const attrSessionId = 'sim-turn-attr-session'
+  setEnvironmentBridgeEnabled(true)
+  const unsubscribeAttr = subscribeEnvironmentActions(attrSessionId, () => {})
+  try {
+    const actionEvents: any[] = []
+    let dispatchedCount = 0
+    const multiStepExec = {
+      executionId: 'exec-turn-attr-2',
+      occurrenceId: 'occ-turn-attr-2',
+      pendingEvents: () => [],
+      dispatch: () => ({ effectId: `eff-attr-${++dispatchedCount}` }),
+      events: () => actionEvents,
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      frame: () => null,
+      waitForEvent: () => { throw new Error('unexpected wait') },
+    } as any
+    const richObs: any = {
+      id: 'obs-attr-rich',
+      environmentId: 'attic-studio',
+      adapter: 'ainekio-gateway',
+      sessionId: attrSessionId,
+      timestamp: new Date().toISOString(),
+      capabilities: { actions: ['requestMotion', 'faceExpression'], visual: true, movement: true },
+      state: { body: { robotId: 'hw-1', simulated: false, authenticated: true, cameraReady: true } },
+      visual: {
+        id: 'ainekio-camera-attr-frame-1',
+        mimeType: 'image/jpeg',
+        timestamp: new Date().toISOString(),
+        dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+      },
+    }
+    recordEnvironmentObservation(richObs)
+
+    const step1Dispatch = await embodiedToolDispatchNode.execute(
+      {
+        response: '',
+        thinking: '',
+        toolCalls: [
+          {
+            id: 'call_sense_1',
+            type: 'function',
+            function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true }) },
+          },
+          {
+            id: 'call_speak_1',
+            type: 'function',
+            function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Checking ahead now.', mode: 'conversation' }) },
+          },
+        ],
+        instruction: 'Look ahead and bow.',
+        origin: 'human',
+        observation: richObs,
+        initialMessages: [{ role: 'user', content: 'Look ahead and bow.' }],
+      },
+      { username, sessionId: attrSessionId, graphExecution: multiStepExec } as any,
+      {},
+    )
+    for (let idx = 1; idx <= dispatchedCount; idx += 1) {
+      actionEvents.push({
+        eventId: `evt-vis-${idx}`,
+        kind: 'work_result',
+        payload: {
+          effectId: `eff-attr-${idx}`,
+          result: {
+            state: 'completed',
+            result: {
+              visual: richObs.visual,
+            },
+          },
+        },
+      })
+    }
+    const step1Wait = await embodiedToolWaitNode.execute(
+      { dispatchState: step1Dispatch.dispatchState, observation: richObs },
+      { username, sessionId: attrSessionId, graphExecution: multiStepExec } as any,
+      {},
+    )
+    assert.equal(step1Wait.deliveryContext?.environmentConversationMetadata?.progressUpdate, true)
+    assert.equal(step1Wait.deliveryContext?.environmentConversationMetadata?.embodiedTurn?.objectiveStatus, 'in_progress')
+    assert.equal(step1Wait.deliveryContext?.environmentConversationMetadata?.embodiedTurn?.hadVisualFrameReceipt, true)
+
+    // Step 2: execute posture + complete_or_park_objective with physical_result receipt
+    const step2Dispatch = await embodiedToolDispatchNode.execute(
+      {
+        response: '',
+        thinking: '',
+        toolCalls: [
+          {
+            id: 'call_bow_2',
+            type: 'function',
+            function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'posture', preset: 'bow' }) },
+          },
+          {
+            id: 'call_done_2',
+            type: 'function',
+            function: {
+              name: 'complete_or_park_objective',
+              arguments: JSON.stringify({
+                status: 'completed',
+                summary: 'Inspected ahead and bowed.',
+                speak_final: 'All clear ahead—taking a bow for you!',
+              }),
+            },
+          },
+        ],
+        observation: richObs,
+        loopState: step1Wait.loopState,
+      },
+      { username, sessionId: attrSessionId, graphExecution: multiStepExec } as any,
+      {},
+    )
+    for (const item of step2Dispatch.dispatchState.pendingItems) {
+      if (item.actionId) {
+        actionEvents.push({
+          eventId: `evt-phys-${item.actionId}`,
+          kind: 'physical_result',
+          actionId: item.actionId,
+          payload: {
+            feedback: {
+              id: `fb-${item.actionId}`,
+              actionId: item.actionId,
+              type: 'completed',
+              timestamp: new Date().toISOString(),
+            },
+          },
+        })
+      }
+    }
+    const step2Wait = await embodiedToolWaitNode.execute(
+      { dispatchState: step2Dispatch.dispatchState, observation: richObs },
+      { username, sessionId: attrSessionId, graphExecution: multiStepExec } as any,
+      {},
+    )
+    assert.equal(step2Wait.done, true)
+    assert.equal(step2Wait.hasFinalReply, true)
+    const terminalMeta = step2Wait.deliveryContext?.environmentConversationMetadata
+    assert.equal(terminalMeta?.terminalReply, true)
+    assert.equal(terminalMeta?.embodiedTurn?.objectiveStatus, 'completed')
+    assert.equal(terminalMeta?.embodiedTurn?.stepCount, 2)
+    assert.equal(terminalMeta?.embodiedTurn?.hadVisualFrameReceipt, true)
+    assert.equal(terminalMeta?.embodiedTurn?.hadPhysicalActionReceipt, true)
+    assert.deepEqual(
+      terminalMeta?.embodiedTurn?.toolsExecuted?.map((t: any) => ({ tool: t.tool, mode: t.mode, action: t.action, status: t.status })),
+      [
+        { tool: 'sense_environment', mode: 'inspect_frame', action: undefined, status: 'ok' },
+        { tool: 'speak_aloud', mode: 'conversation', action: undefined, status: 'submitted_to_local_playback' },
+        { tool: 'control_posture_or_expression', mode: 'posture', action: 'bow', status: 'admitted' },
+        { tool: 'complete_or_park_objective', mode: 'completed', action: undefined, status: 'completed' },
+      ],
+    )
+  } finally {
+    unsubscribeAttr()
+  }
 })

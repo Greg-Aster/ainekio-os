@@ -1152,3 +1152,9 @@ export function describePendingToolActivity(
   }
   return `${parts.join(' · ')}…`;
 }
+
+export {
+  summarizeEmbodiedTurnAttribution,
+  type EmbodiedTurnAttribution,
+  type EmbodiedTurnToolSummary,
+} from './types.js';

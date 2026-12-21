@@ -392,3 +392,162 @@ export interface EnvironmentBridgeSummary {
   pendingCommandCount: number;
   sessions: Array<EnvironmentSessionState & { pendingCommandCount: number }>;
 }
+
+export interface EmbodiedTurnToolSummary {
+  tool: string;
+  mode?: string;
+  action?: string;
+  status: string;
+}
+
+export interface EmbodiedTurnAttribution {
+  origin: 'human' | 'body_event' | 'autonomy';
+  objectiveStatus: 'completed' | 'parked' | 'failed' | 'await_user' | 'cancelled' | 'in_progress';
+  stepCount: number;
+  toolsExecuted: EmbodiedTurnToolSummary[];
+  hadPhysicalActionReceipt: boolean;
+  hadVisualFrameReceipt: boolean;
+}
+
+function isPlainTurnRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseTurnToolCallArguments(raw: unknown): Record<string, unknown> {
+  if (isPlainTurnRecord(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return isPlainTurnRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseTurnToolReceiptDelta(content: unknown): Record<string, unknown> | null {
+  const rawText = typeof content === 'string'
+    ? content
+    : Array.isArray(content)
+      ? (content.find((part: any) => part?.type === 'text') as { text?: string } | undefined)?.text ?? ''
+      : '';
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  for (const candidate of [trimmed, trimmed.split('\n')[0] ?? '']) {
+    if (!candidate) continue;
+    try {
+      const parsed = JSON.parse(candidate);
+      if (isPlainTurnRecord(parsed)) return parsed;
+    } catch {
+      // Fall through to first-line fallback when evicted frame note follows JSON.
+    }
+  }
+  return null;
+}
+
+function summarizeTurnToolCall(
+  tool: string,
+  args: Record<string, unknown>,
+  delta: Record<string, unknown> | null,
+): { summary: EmbodiedTurnToolSummary; physicalReceipt: boolean; visualReceipt: boolean } {
+  let mode: string | undefined;
+  let action: string | undefined;
+  if (tool === 'move_body') {
+    if (typeof args.mode === 'string' && args.mode.trim()) mode = args.mode.trim();
+    if (typeof args.direction === 'string' && args.direction.trim()) action = args.direction.trim();
+    else if (typeof args.target_label_or_id === 'string' && args.target_label_or_id.trim()) action = args.target_label_or_id.trim();
+  } else if (tool === 'control_posture_or_expression') {
+    if (typeof args.kind === 'string' && args.kind.trim()) mode = args.kind.trim();
+    if (typeof args.preset === 'string' && args.preset.trim()) action = args.preset.trim();
+    else if (typeof args.expression === 'string' && args.expression.trim()) action = args.expression.trim();
+    else if (typeof args.description === 'string' && args.description.trim()) action = args.description.trim().slice(0, 80);
+  } else if (tool === 'sense_environment') {
+    if (args.capture_photo === true) mode = 'capture_photo';
+    else if (args.inspect_frame === true) mode = 'inspect_frame';
+    else if (Array.isArray(args.points) && args.points.length > 0) mode = 'points';
+    else if (args.depth === true) mode = 'depth';
+    else if (args.curiosity_sectors === true) mode = 'curiosity_sectors';
+    else mode = 'snapshot';
+  } else if (tool === 'speak_aloud') {
+    mode = typeof args.mode === 'string' && args.mode.trim() ? args.mode.trim() : 'conversation';
+  } else if (tool === 'delegate_operator') {
+    if (typeof args.target === 'string' && args.target.trim()) mode = args.target.trim();
+    if (typeof args.agent_id === 'string' && args.agent_id.trim()) action = args.agent_id.trim();
+  } else if (tool === 'complete_or_park_objective') {
+    if (typeof args.status === 'string' && args.status.trim()) mode = args.status.trim();
+  }
+
+  const status = typeof delta?.status === 'string' && delta.status.trim()
+    ? delta.status.trim()
+    : delta?.admitted === true ? 'admitted'
+      : delta?.admitted === false ? 'rejected'
+        : delta?.queued === true ? 'queued'
+          : delta?.queued === false ? 'skipped'
+            : 'ok';
+
+  const physicalReceipt = (tool === 'move_body' || tool === 'control_posture_or_expression')
+    && (status === 'completed' || status === 'ok' || status === 'admitted');
+  const visualReceipt = tool === 'sense_environment'
+    && delta?.visual_unavailable !== true
+    && status !== 'camera_offline'
+    && status !== 'invalid_arguments'
+    && typeof delta?.frame_id === 'string'
+    && delta.frame_id.trim().length > 0;
+
+  return {
+    summary: { tool, ...(mode ? { mode } : {}), ...(action ? { action } : {}), status },
+    physicalReceipt,
+    visualReceipt,
+  };
+}
+
+export function summarizeEmbodiedTurnAttribution(params: {
+  messages: ReadonlyArray<{
+    role: string;
+    content?: unknown;
+    tool_call_id?: string;
+    tool_calls?: ReadonlyArray<{ id?: string; function?: { name?: string; arguments?: unknown } }>;
+  }>;
+  origin: EmbodiedTurnAttribution['origin'];
+  objectiveStatus: EmbodiedTurnAttribution['objectiveStatus'];
+  stepCount: number;
+  observedFramesById?: Record<string, unknown>;
+}): EmbodiedTurnAttribution {
+  let startIndex = 0;
+  for (let idx = params.messages.length - 1; idx >= 0; idx -= 1) {
+    if (params.messages[idx]?.role === 'user') {
+      startIndex = idx + 1;
+      break;
+    }
+  }
+  const activeSlice = params.messages.slice(startIndex);
+  const deltaByCallId = new Map<string, Record<string, unknown> | null>();
+  for (const msg of activeSlice) {
+    if (msg.role === 'tool' && typeof msg.tool_call_id === 'string' && msg.tool_call_id) {
+      deltaByCallId.set(msg.tool_call_id, parseTurnToolReceiptDelta(msg.content));
+    }
+  }
+  const toolsExecuted: EmbodiedTurnToolSummary[] = [];
+  let hadPhysicalActionReceipt = false;
+  let hadVisualFrameReceipt = Boolean(params.observedFramesById && Object.keys(params.observedFramesById).length > 0);
+  for (const msg of activeSlice) {
+    if (msg.role !== 'assistant' || !Array.isArray(msg.tool_calls)) continue;
+    for (const tc of msg.tool_calls) {
+      const toolName = typeof tc?.function?.name === 'string' ? tc.function.name.trim() : '';
+      if (!toolName) continue;
+      const args = parseTurnToolCallArguments(tc.function?.arguments);
+      const delta = typeof tc.id === 'string' && deltaByCallId.has(tc.id) ? (deltaByCallId.get(tc.id) ?? null) : null;
+      const entry = summarizeTurnToolCall(toolName, args, delta);
+      toolsExecuted.push(entry.summary);
+      if (entry.physicalReceipt) hadPhysicalActionReceipt = true;
+      if (entry.visualReceipt) hadVisualFrameReceipt = true;
+    }
+  }
+  return {
+    origin: params.origin,
+    objectiveStatus: params.objectiveStatus,
+    stepCount: params.stepCount,
+    toolsExecuted,
+    hadPhysicalActionReceipt,
+    hadVisualFrameReceipt,
+  };
+}
