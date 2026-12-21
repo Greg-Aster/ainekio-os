@@ -288,4 +288,91 @@ test('control_posture_or_expression routes parameterized NeuralPose intents conc
   assert.equal(workDispatches2[0].payload.executionScope, undefined)
   assert.equal('intent' in workDispatches2[0].payload.input, false)
   assert.equal(disp2.dispatchState.pendingItems[0]?.nonBlocking, undefined)
+
+  // 3. Free-form freestyle_gesture with auxiliary cycles/side/expression (and no preset/attitude)
+  //    routes cleanly to free-form requestMotion instead of failing with invalid_arguments!
+  const dispatches3: any[] = []
+  const exec3 = {
+    ...exec1,
+    executionId: 'exec-emote-3',
+    dispatch: (intent: any) => {
+      dispatches3.push(intent)
+      return { effectId: `eff3-${dispatches3.length}` }
+    },
+  }
+  const disp3 = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
+      toolCalls: [
+        {
+          id: 'c-kanzigeroth',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({
+              kind: 'freestyle_gesture',
+              description: 'Raise both front legs high above head in a menacing pose, then slam them down slowly like crushing something beneath paws',
+              cycles: 1,
+            }),
+          },
+        },
+        {
+          id: 'c-stomp-mod',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({
+              kind: 'freestyle_gesture',
+              description: 'stomp front paw fiercely',
+              side: 'right',
+              cycles: 2,
+              expression: 'curious',
+            }),
+          },
+        },
+      ],
+      observation: fullObs,
+      sessionId: 'p4-emote',
+      origin: 'human',
+    },
+    { username: 'emote-test-user', graphExecution: exec3 } as any,
+    {},
+  )
+  const workDispatches3 = dispatches3.filter(d => d.kind === 'coordinator_work')
+  assert.equal(workDispatches3.length, 2, 'Both free-form freestyle_gesture calls with cycles/side must dispatch cleanly')
+  assert.equal('intent' in workDispatches3[0].payload.input, false)
+  assert.equal(
+    workDispatches3[0].payload.input.description,
+    'Raise both front legs high above head in a menacing pose, then slam them down slowly like crushing something beneath paws',
+  )
+  assert.equal('intent' in workDispatches3[1].payload.input, false)
+  assert.equal(
+    workDispatches3[1].payload.input.description,
+    'stomp front paw fiercely (right side, 2 cycles, curious expression)',
+  )
+  assert.equal(disp3.dispatchState.pendingItems.every((item: any) => item.kind === 'environment_action'), true)
+
+  // Missing both description and primary preset/attitude still rejects with invalid_arguments
+  const dispInvalid = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
+      toolCalls: [
+        {
+          id: 'c-bad-empty',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({ kind: 'freestyle_gesture', cycles: 2 }),
+          },
+        },
+      ],
+      observation: fullObs,
+      sessionId: 'p4-emote',
+      origin: 'human',
+    },
+    { username: 'emote-test-user', graphExecution: exec3 } as any,
+    {},
+  )
+  assert.equal(dispInvalid.dispatchState.pendingItems[0]?.kind, 'immediate')
+  assert.equal(dispInvalid.dispatchState.pendingItems[0]?.immediateResult?.status, 'invalid_arguments')
 })

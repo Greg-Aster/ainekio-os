@@ -81,7 +81,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly OpenAIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'control_posture_or_expression',
-      description: 'Execute fast parameterized posture/social gesture (preset and/or torso yaw_deg +left/-right, pitch_deg +up/-down, roll_deg +right/-left, dz_mm), free-form Freestyle description, or LCD face expression.',
+      description: 'Physically enact a quadruped posture, front-paw/body gesture, or LCD face expression instead of writing *stage directions* in text: fast parameterized preset/attitude (preset and/or yaw_deg +left/-right, pitch_deg +up/-down, roll_deg +right/-left, dz_mm), free-form 12-servo choreography (kind="freestyle_gesture" with description), or kind="face_expression".',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -107,7 +107,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly OpenAIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'speak_aloud',
-      description: 'Emit mid-loop spoken update (conversation) or inner thought (inner) without exiting loop.',
+      description: 'Emit mid-loop spoken words to TTS (mode="conversation", plain spoken dialogue only without *asterisk* stage directions) or private inner thought (mode="inner") without exiting loop.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -141,7 +141,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly OpenAIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'complete_or_park_objective',
-      description: 'Terminate loop, commit objective status/evidence, and optionally speak final reply.',
+      description: 'Terminate loop, commit objective status/evidence, and optionally speak final reply via TTS (speak_final: plain spoken words only, no *stage directions*).',
       parameters: {
         type: 'object',
         additionalProperties: false,

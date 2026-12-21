@@ -129,7 +129,51 @@ export function describeMotionIntent(intent: EnvironmentMotionIntent): string {
 export function extractToolMotionIntent(
   args: Record<string, unknown>,
   allowedExpressions?: readonly string[],
-): { intent?: EnvironmentMotionIntent; error?: string } {
+): { intent?: EnvironmentMotionIntent; freeFormDescription?: string; error?: string } {
+  const hasPrimaryStructuredTarget = (['preset', 'yaw_deg', 'pitch_deg', 'roll_deg', 'dz_mm'] as const)
+    .some(key => args[key] !== undefined && args[key] !== null);
+  const rawDescription = typeof args.description === 'string' ? args.description.trim() : '';
+
+  if (!hasPrimaryStructuredTarget && rawDescription) {
+    const modifiers: string[] = [];
+    if (args.side !== undefined && args.side !== null) {
+      if (typeof args.side !== 'string') {
+        return { error: 'Motion intent side must be left or right' };
+      }
+      const side = args.side.trim().toLowerCase();
+      if (side) {
+        if (side !== 'left' && side !== 'right') {
+          return { error: 'Motion intent side must be left or right' };
+        }
+        if (!new RegExp(`\\b${side}\\b`, 'i').test(rawDescription)) {
+          modifiers.push(`${side} side`);
+        }
+      }
+    }
+    if (args.cycles !== undefined && args.cycles !== null) {
+      if (typeof args.cycles !== 'number' || !Number.isInteger(args.cycles) || args.cycles < 1 || args.cycles > 6) {
+        return { error: 'Motion intent cycles must be an integer between 1 and 6' };
+      }
+      if (args.cycles > 1 && !/\b(?:\d+|twice|thrice|times?|cycles?)\b/i.test(rawDescription)) {
+        modifiers.push(`${args.cycles} cycles`);
+      }
+    }
+    if (typeof args.expression === 'string' && args.expression.trim()) {
+      const expr = args.expression.trim();
+      if (allowedExpressions && allowedExpressions.length > 0 && !allowedExpressions.includes(expr)) {
+        return { error: `Unsupported face expression: "${expr}"` };
+      }
+      const escapedExpr = expr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (!new RegExp(`\\b${escapedExpr}\\b`, 'i').test(rawDescription)) {
+        modifiers.push(`${expr} expression`);
+      }
+    }
+    const freeFormDescription = modifiers.length > 0
+      ? `${rawDescription} (${modifiers.join(', ')})`
+      : rawDescription;
+    return { freeFormDescription };
+  }
+
   const rawCandidate: Record<string, unknown> = {};
   let sawStructuredField = false;
   for (const key of ['preset', 'yaw_deg', 'pitch_deg', 'roll_deg', 'dz_mm', 'side', 'cycles'] as const) {

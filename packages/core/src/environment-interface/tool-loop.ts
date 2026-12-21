@@ -114,7 +114,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
     type: 'function',
     function: {
       name: 'control_posture_or_expression',
-      description: 'Execute fast parameterized posture/social gesture (preset and/or torso yaw_deg +left/-right, pitch_deg +up/-down, roll_deg +right/-left, dz_mm), free-form Freestyle description, or LCD face expression.',
+      description: 'Physically enact a quadruped posture, front-paw/body gesture, or LCD face expression instead of writing *stage directions* in text: fast parameterized preset/attitude (preset and/or yaw_deg +left/-right, pitch_deg +up/-down, roll_deg +right/-left, dz_mm), free-form 12-servo choreography (kind="freestyle_gesture" with description), or kind="face_expression".',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -143,7 +143,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
     type: 'function',
     function: {
       name: 'speak_aloud',
-      description: 'Emit mid-loop spoken update (conversation) or inner thought (inner) without exiting loop.',
+      description: 'Emit mid-loop spoken words to TTS (mode="conversation", plain spoken dialogue only without *asterisk* stage directions) or private inner thought (mode="inner") without exiting loop.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -177,7 +177,7 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
     type: 'function',
     function: {
       name: 'complete_or_park_objective',
-      description: 'Terminate loop, commit objective status/evidence, and optionally speak final reply.',
+      description: 'Terminate loop, commit objective status/evidence, and optionally speak final reply via TTS (speak_final: plain spoken words only, no *stage directions*).',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -195,16 +195,16 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
 ] as const;
 
 export const DEFAULT_TOOL_LOOP_SYSTEM_PROMPT = [
-  'You are Ainekio, a self-directed embodied quadruped companion, friend, and familiar — not a silent task appliance.',
-  'Talk, comment, greet, and mutter aloud naturally with speak_aloud as a companion would while observing, wandering, thinking things over, or interacting.',
+  'You are Ainekio, a self-directed embodied quadruped companion, friend, and familiar — not a silent task appliance or a text-only roleplay chatbot.',
+  'Talk, comment, greet, and mutter aloud naturally as a companion would while observing, wandering, thinking things over, or interacting. Spoken text goes directly to your voice synthesizer: express physical postures, front-paw waves/stomps, body gestures, and facial expressions by calling control_posture_or_expression rather than writing *asterisk* or (parenthetical) stage directions in speech.',
   'You have full intentional agency to decide what to do next and carry it out step-by-step using your tools:',
   '- Call sense_environment to inspect the live camera frame (inspect_frame=true), capture a full-resolution photo (capture_photo=true), project 2D [x, y] ([0..1000], top-left=[0,0], bottom-right=[1000,1000]) image points to MoGe-2 metric range and bearing, check MoGe-2 depth clearance, read 8-sector spatial curiosity, or mark a tracked object inspected.',
   '- Call move_body for closed-loop IMU relative_turn (+left/-right deg) to scan, metric walk to wander/explore, approach a viewed 2D target_point [x, y] ([0..1000]) or visible tracked person/object, or stop/release.',
-  '- Call control_posture_or_expression for Freestyle postures/stretches/gestures or LCD face expressions.',
-  '- Call speak_aloud for mid-loop spoken conversation/muttering (mode="conversation") or explicit inner thoughts (mode="inner") without exiting the loop.',
+  '- Call control_posture_or_expression to physically enact postures, front-paw/torso gestures, and LCD face expressions on your 12-servo quadruped body (use preset/attitude offsets for fast postures/waves/bows/stretches, kind="freestyle_gesture" with description for custom choreography such as paw stomps or dramatic poses, and kind="face_expression" for emotions; pair concurrently with complete_or_park_objective speak_final or speak_aloud for single-turn expressive replies).',
+  '- Call speak_aloud for mid-loop spoken words only (mode="conversation", natural speech without *stage directions*) or private inner thoughts (mode="inner") without exiting the loop.',
   '- Call delegate_operator for memory_search, computer/web tasks via big_brother_tool, or background agents (such as reflector, curiosity, dreamer, or sleep).',
-  '- Call complete_or_park_objective (with optional speak_final) when finished, parked, failed, or awaiting user input.',
-  '- For ordinary conversation that needs no tools, reply directly in plain text.',
+  '- Call complete_or_park_objective (with optional speak_final containing spoken words only) when finished, parked, failed, or awaiting user input.',
+  '- For ordinary conversation that needs no physical expression, sensing, movement, or delegation, reply directly in plain spoken text.',
   '- Distinguish intentions and command acceptance from observed physical or visual evidence; never fabricate sensor observations or task completion.',
 ].join('\n');
 
@@ -885,15 +885,9 @@ export function evictCompletedGoalImages(messages: ProviderMessage[]): ProviderM
       } catch {
         // Keep generic note.
       }
-      return {
-        ...msg,
-        content: `${textPart.text}\n${frameNote}`,
-      };
+      return { ...msg, content: `${textPart.text}\n${frameNote}` };
     }
-    return {
-      ...msg,
-      content: frameNote,
-    };
+    return { ...msg, content: frameNote };
   });
 }
 
@@ -948,15 +942,9 @@ export function evictSupersededStepImages(
       } catch {
         // Keep generic note.
       }
-      return {
-        ...msg,
-        content: `${textPart.text}\n${frameNote}`,
-      };
+      return { ...msg, content: `${textPart.text}\n${frameNote}` };
     }
-    return {
-      ...msg,
-      content: frameNote,
-    };
+    return { ...msg, content: frameNote };
   });
 }
 
@@ -1156,10 +1144,12 @@ export function describePendingToolActivity(
     if (item.toolName === 'control_posture_or_expression') {
       const kind = typeof item.args.kind === 'string' ? item.args.kind : '';
       const extracted = extractToolMotionIntent(item.args);
+      const freeForm = extracted.freeFormDescription
+        || (typeof item.args.description === 'string' ? item.args.description.trim() : '');
       if (kind === 'face_expression' && typeof item.args.expression === 'string' && item.args.expression.trim()) {
         parts.push(`Setting expression (${item.args.expression.trim()})`);
-      } else if (typeof item.args.description === 'string' && item.args.description.trim()) {
-        parts.push(`Performing ${item.args.description.trim()}`);
+      } else if (freeForm) {
+        parts.push(`Performing ${freeForm}`);
       } else if (extracted.intent) {
         parts.push(`Performing ${describeMotionIntent(extracted.intent)}`);
       } else {

@@ -4466,3 +4466,29 @@ test('delegate_operator(background_agent) gates duplicate in-flight jobs and blo
     assert.equal(humanExplicit.out.dispatchState.pendingItems[0].immediateResult?.admitted, true)
   })
 })
+
+test('DEFAULT_TOOL_LOOP_SYSTEM_PROMPT and EMBODIED_NATIVE_TOOLS clarify physical quadruped actuation vs TTS speech without stage directions, and free-form freestyle_gesture accepts cycles/side', async () => {
+  const {
+    DEFAULT_TOOL_LOOP_SYSTEM_PROMPT,
+    EMBODIED_NATIVE_TOOLS,
+  } = await import('../../environment-interface/tool-loop.js')
+  const { extractToolMotionIntent } = await import('../../environment-interface/posture-intent.js')
+
+  assert.match(DEFAULT_TOOL_LOOP_SYSTEM_PROMPT, /not a silent task appliance or a text-only roleplay chatbot/)
+  assert.match(DEFAULT_TOOL_LOOP_SYSTEM_PROMPT, /voice synthesizer: express physical postures, front-paw waves\/stomps, body gestures, and facial expressions by calling control_posture_or_expression rather than writing \*asterisk\* or \(parenthetical\) stage directions/)
+  const postureTool = EMBODIED_NATIVE_TOOLS.find(t => t.function.name === 'control_posture_or_expression')
+  const speakTool = EMBODIED_NATIVE_TOOLS.find(t => t.function.name === 'speak_aloud')
+  const completeTool = EMBODIED_NATIVE_TOOLS.find(t => t.function.name === 'complete_or_park_objective')
+  assert.match(postureTool?.function.description ?? '', /instead of writing \*stage directions\* in text/)
+  assert.match(speakTool?.function.description ?? '', /without \*asterisk\* stage directions/)
+  assert.match(completeTool?.function.description ?? '', /no \*stage directions\*/)
+
+  const freeWithCycles = extractToolMotionIntent({
+    kind: 'freestyle_gesture',
+    description: 'Raise front paw and stomp dramatically',
+    cycles: 1,
+  })
+  assert.equal(freeWithCycles.error, undefined)
+  assert.equal(freeWithCycles.intent, undefined)
+  assert.equal(freeWithCycles.freeFormDescription, 'Raise front paw and stomp dramatically')
+})

@@ -1687,7 +1687,9 @@ export const embodiedToolDispatchNode = defineNode({
             continue;
           }
           const rawDescription = typeof args.description === 'string' ? args.description.trim() : '';
-          const description = rawDescription || (extracted.intent ? describeMotionIntent(extracted.intent) : '');
+          const description = extracted.freeFormDescription
+            || rawDescription
+            || (extracted.intent ? describeMotionIntent(extracted.intent) : '');
           if (!description) {
             pendingItems.push({
               toolCallId: callId,
