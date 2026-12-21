@@ -5,7 +5,7 @@ import { getStorageStatus, resolveProfileRoot } from './storage-client.js'
 import { loadPersonaCore } from './identity.js'
 import { buildPersonaSummary } from './persona-summary.js'
 import { episodicSourceHash, matchesEpisodicSourceHash, scanEpisodicMemoryRecords, type EpisodicEvent } from './memory.js'
-import { CURATOR_POLICY_VERSION, isTrainingCuratedMemory, type CuratedMemory } from './nodes/curator/contracts.js'
+import { CURATOR_POLICY_VERSION, isTrainingCuratedMemory, isUnpromptedAutonomousConversation, type CuratedMemory } from './nodes/curator/contracts.js'
 import { scanCuratedMemories, sourceCurationStatus } from './nodes/curator/curated-store.js'
 import { assembleCuratorSources } from './nodes/curator/source-assembler.js'
 import { parseTrainingDataSettings, validatePersonalizationSample, type PersonalizationSample, type TrainingDataSettings, type CognitiveMode, type TrainingObjective } from './training-schema.js'
@@ -65,7 +65,10 @@ export function isContaminatedPersonalizationRecord(
         ) {
           return true
         }
-        if (record.memoryType === 'conversation' && isOperationalStatusInnerEntry(meta as Record<string, unknown>, source.content)) {
+        if (record.memoryType === 'conversation' && (
+          isOperationalStatusInnerEntry(meta as Record<string, unknown>, source.content)
+          || (record.provenance?.kind === 'synthetic-exchange' && isUnpromptedAutonomousConversation(source))
+        )) {
           return true
         }
       }

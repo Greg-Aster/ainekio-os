@@ -933,6 +933,33 @@ test('assembleCuratorSources subsumes mid-loop progressUpdate blurbs, preserves 
   assert.deepEqual(autoUnit.sourceMemoryIds, ['auto-step-2', 'auto-step-1'])
 })
 
+test('CuratorLLMNode durably rejects unprompted autonomous and body_event conversation utterances without fabricating synthetic human prompts', async () => {
+  const autoMemory: EpisodicMemory & { path: string } = {
+    id: 'auto-body-event-1',
+    timestamp: '2026-12-20T00:50:54.596Z',
+    type: 'conversation',
+    content: 'Greg! That was quite a tumble — my IMU just detected a 165 degree tilt.',
+    path: '/tmp/auto-body-event-1.json',
+    metadata: {
+      role: 'assistant',
+      origin: 'body_event',
+      source: 'autonomy',
+      cognitiveMode: 'environment',
+    },
+  }
+  const reviewed = await CuratorLLMNode.execute(
+    { memories: [autoMemory], personaSummary: 'Synthetic persona' },
+    { username: 'curator-user', userId: 'curator-user' },
+    {},
+  )
+  assert.equal(reviewed.success, true)
+  assert.equal(reviewed.acceptedCount, 0)
+  assert.equal(reviewed.rejectedCount, 1)
+  assert.equal(reviewed.failedCount, 0)
+  assert.equal(reviewed.curatedMemories[0].disposition, 'rejected')
+  assert.deepEqual(reviewed.curatedMemories[0].curated.flags, ['unprompted-autonomous-utterance'])
+})
+
 test('UncuratedMemoryLoaderNode drains 0%-policy memory types without consuming LLM limit slots', async t => {
   const { root, username, episodic } = profile(t)
   const etcDir = path.join(root, 'etc')

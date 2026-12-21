@@ -14,6 +14,7 @@ import {
   CURATOR_POLICY_VERSION,
   formatCuratorPromptSections,
   isMemoryTypeExcludedByPolicy,
+  isUnpromptedAutonomousConversation,
   loadProfileMemoryTypePolicy,
   type CuratedMemory,
   type CuratorItemResult,
@@ -349,6 +350,35 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       continue;
     }
     const memoryType = memory.type || 'conversation';
+
+    if (isUnpromptedAutonomousConversation(memory)) {
+      const originalMemoryPaths = memoryPaths(memory);
+      try {
+        const curated = parseCuratorResponse(JSON.stringify({
+          suitableForTraining: false,
+          conversationalEssence: 'Unprompted autonomous or body-event utterance excluded from [user, assistant] Persona SFT',
+          rejectionReason: 'Unprompted autonomous or body-event speech has no human user turn and belongs to embodied trajectory curation rather than synthetic [user, assistant] Persona SFT.',
+          flags: ['unprompted-autonomous-utterance'],
+        }), memory);
+        curatedResults.push({
+          success: true,
+          disposition: 'rejected',
+          curated,
+          originalMemoryPath: originalMemoryPaths[0] || memory.path,
+          originalMemoryPaths,
+          memoryId: memory.id,
+        });
+      } catch (error) {
+        curatedResults.push({
+          success: false,
+          originalMemoryPath: originalMemoryPaths[0] || memory.path,
+          originalMemoryPaths,
+          memoryId: memory.id,
+          error: (error as Error).message,
+        });
+      }
+      continue;
+    }
 
     if (isMemoryTypeExcludedByPolicy(memoryTypePolicy, memoryType)) {
       const originalMemoryPaths = memoryPaths(memory);

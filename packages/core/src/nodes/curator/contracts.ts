@@ -243,11 +243,25 @@ export function isMemoryTypeExcludedByPolicy(policy: ProfileMemoryTypePolicy | n
   return typeof weight === 'number' && weight <= 0;
 }
 
+export function isUnpromptedAutonomousConversation(
+  memory: Pick<EpisodicMemory, 'type' | 'response' | 'metadata'>,
+): boolean {
+  if ((memory.type || 'conversation') !== 'conversation' || Boolean(memory.response?.trim())) {
+    return false;
+  }
+  const meta = isPlainObject(memory.metadata) ? memory.metadata : null;
+  if (!meta || meta.role !== 'assistant') return false;
+  return meta.origin === 'body_event' || meta.origin === 'autonomy' || meta.source === 'autonomy';
+}
+
 export function isFastRejectedCuratorMemory(
   policy: ProfileMemoryTypePolicy | null,
-  memory: Pick<EpisodicMemory, 'type' | 'tags' | 'metadata'>,
+  memory: Pick<EpisodicMemory, 'type' | 'response' | 'tags' | 'metadata'>,
 ): boolean {
   if (memory.metadata?.reinforcementSignal === -1 || memory.tags?.includes('feedback')) {
+    return true;
+  }
+  if (isUnpromptedAutonomousConversation(memory)) {
     return true;
   }
   return isMemoryTypeExcludedByPolicy(policy, memory.type || 'conversation');

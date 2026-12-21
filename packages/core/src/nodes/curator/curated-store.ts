@@ -4,7 +4,13 @@ import path from 'node:path'
 
 import * as storage from '../../storage-client.js'
 import { matchesEpisodicSourceHash } from '../../memory.js'
-import { CURATOR_POLICY_VERSION, parseStoredCuratedMemory, type CuratedMemory, type EpisodicMemory } from './contracts.js'
+import {
+  CURATOR_POLICY_VERSION,
+  isUnpromptedAutonomousConversation,
+  parseStoredCuratedMemory,
+  type CuratedMemory,
+  type EpisodicMemory,
+} from './contracts.js'
 
 const SUBCATEGORY = 'curated/conversations'
 class InvalidCuratedRecordError extends Error {}
@@ -200,6 +206,7 @@ function reviewCurationStatus(username: string, memory: EpisodicMemory, recordId
       || !Object.hasOwn(record.provenance.sourceHashes, memory.id)
       || !matchesEpisodicSourceHash(memory, record.provenance.sourceHashes[memory.id]!)
       || review.status !== (record.suitableForTraining ? 'accepted' : 'rejected')
+      || (record.suitableForTraining && isUnpromptedAutonomousConversation(memory))
       || (record.provenance.kind === 'synthetic-exchange'
           && record.suitableForTraining
           && !memory.response?.trim()
