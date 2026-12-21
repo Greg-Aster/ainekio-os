@@ -122,6 +122,7 @@ test('Organizer memory input rejects direct graph execution without agent contex
 test('Organizer LLM enricher forwards abort signal to callLLM', async () => {
   const controller = new AbortController()
   let receivedSignal: AbortSignal | undefined
+  let receivedSchema: Record<string, unknown> | undefined
   await enrichOrganizerMemory({
     id: 'evt-signal',
     content: 'Testing abort signal propagation',
@@ -131,6 +132,7 @@ test('Organizer LLM enricher forwards abort signal to callLLM', async () => {
     abortSignal: controller.signal,
   }, {}, (async (input: RouterCallOptions): Promise<RouterResponse> => {
     receivedSignal = input.signal
+    receivedSchema = input.options?.jsonSchema
     return {
       content: '{"tags":["signal"],"entities":[]}',
       model: 'test-model',
@@ -141,6 +143,7 @@ test('Organizer LLM enricher forwards abort signal to callLLM', async () => {
   }) as Parameters<typeof enrichOrganizerMemory>[3])
 
   assert.equal(receivedSignal, controller.signal)
+  assert.deepEqual(receivedSchema?.required, ['tags', 'entities'])
 })
 
 test('retired audio-organizer mode and transcript payloads without organizerMemory are rejected', async () => {

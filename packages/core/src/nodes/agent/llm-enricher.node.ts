@@ -28,6 +28,16 @@ export interface OrganizerAnalysis {
   entities: string[];
 }
 
+export const ORGANIZER_RESPONSE_JSON_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['tags', 'entities'],
+  properties: {
+    tags: { type: 'array', items: { type: 'string' } },
+    entities: { type: 'array', items: { type: 'string' } },
+  },
+};
+
 const GENERIC_TAGS = new Set(['ingested', 'inbox', 'ai', 'curated']);
 const MAX_VALUES = 50;
 const MAX_VALUE_LENGTH = 100;
@@ -136,7 +146,14 @@ export async function enrichOrganizerMemory(
     userId: username,
     cognitiveMode: context.cognitiveMode,
     signal,
-    options: { enableThinking: properties?.enableThinking === true, maxTokens, repeatPenalty, temperature, format: 'json' },
+    options: {
+      enableThinking: properties?.enableThinking === true,
+      maxTokens,
+      repeatPenalty,
+      temperature,
+      format: 'json',
+      jsonSchema: ORGANIZER_RESPONSE_JSON_SCHEMA,
+    },
     keepAlive: 0,
   });
   throwIfAborted(signal);
