@@ -8,6 +8,66 @@ import { episodicSourceHash, scanEpisodicMemoryRecords, type EpisodicEvent } fro
 import { CURATOR_POLICY_VERSION, isTrainingCuratedMemory, type CuratedMemory } from './nodes/curator/contracts.js'
 import { scanCuratedMemories, sourceCurationStatus } from './nodes/curator/curated-store.js'
 import { parseTrainingDataSettings, validatePersonalizationSample, type PersonalizationSample, type TrainingDataSettings, type CognitiveMode, type TrainingObjective } from './training-schema.js'
+import { isOperationalStatusInnerEntry } from './subconscious-governor/foreground-mind.js'
+
+const HARNESS_IDENTITY_PATTERN = /\bRobot Function Tester\b/i
+const LEAKED_CURATOR_META_RESPONSE_PATTERN = /^(?:None provided\s*\(standalone\b|This is a standalone (?:creative writing|memory|reflection)\b)|(?:\bdoes not contain a conversational exchange between user and assistant\b)/i
+const RAW_TELEMETRY_ECHO_LOOP_PATTERN = /"confidence"\s*:\s*0(?:\.0+)?\b[\s\S]*\bcamera_ready\s*:\s*false\b|\bcamera_ready\s*:\s*false\b[\s\S]*"confidence"\s*:\s*0(?:\.0+)?\b/i
+const HARNESS_TAGS = new Set(['test-harness', 'smoke-test', 'qualification-fixture'])
+
+/**
+ * Structural validator rejecting test-harness fixtures, operational controller
+ * status logs, leaked Curator meta-records, and raw telemetry echo loops from
+ * entering Persona SFT exports.
+ */
+export function isContaminatedPersonalizationRecord(
+  record: CuratedMemory,
+  sourcesById?: ReadonlyMap<string, EpisodicEvent>,
+): boolean {
+  if (record.flags.some(flag => HARNESS_TAGS.has(flag.trim().toLowerCase()))) {
+    return true
+  }
+  const userText = typeof record.userMessage === 'string' ? record.userMessage.trim() : ''
+  const assistantText = typeof record.assistantResponse === 'string' ? record.assistantResponse.trim() : ''
+  if (
+    HARNESS_IDENTITY_PATTERN.test(userText)
+    || HARNESS_IDENTITY_PATTERN.test(assistantText)
+    || HARNESS_IDENTITY_PATTERN.test(record.context)
+    || HARNESS_IDENTITY_PATTERN.test(record.conversationalEssence)
+  ) {
+    return true
+  }
+  if (
+    LEAKED_CURATOR_META_RESPONSE_PATTERN.test(assistantText)
+    || RAW_TELEMETRY_ECHO_LOOP_PATTERN.test(assistantText)
+  ) {
+    return true
+  }
+  if (sourcesById) {
+    for (const sourceId of record.sourceMemoryIds) {
+      const source = sourcesById.get(sourceId)
+      if (!source) continue
+      if (Array.isArray(source.tags) && source.tags.some(tag => typeof tag === 'string' && HARNESS_TAGS.has(tag.trim().toLowerCase()))) {
+        return true
+      }
+      const meta = source.metadata
+      if (meta && typeof meta === 'object') {
+        if (
+          meta.testHarness === true
+          || meta.syntheticTest === true
+          || HARNESS_IDENTITY_PATTERN.test(String(meta.senderName ?? ''))
+          || HARNESS_IDENTITY_PATTERN.test(String(meta.actor ?? ''))
+        ) {
+          return true
+        }
+        if (record.memoryType === 'conversation' && isOperationalStatusInnerEntry(meta as Record<string, unknown>, source.content)) {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
 
 export interface TrainingDatasetStats {
   totalMemories: number
@@ -110,7 +170,7 @@ export function inspectTrainingDataset(username: string, now = Date.now()): Trai
       continue
     }
     records.push(record)
-    if (isTrainingCuratedMemory(record)) {
+    if (isTrainingCuratedMemory(record) && !isContaminatedPersonalizationRecord(record, currentSources)) {
       stats.trainableSamples++
       trainableCuratedAt.push(record.curatedAt)
     } else stats.rejectedCuratedRecords++
@@ -357,9 +417,11 @@ export function selectPersonalizationDataset(
   if (settings.includePersona && !options.personaContext?.trim() && !Object.values(options.personaContexts ?? {}).some(value => value?.trim())) throw new Error('Persona context is enabled but unavailable')
   const excluded: Record<string, number> = {}
   const exclude = (reason: string, count = 1) => { excluded[reason] = (excluded[reason] ?? 0) + count }
+  const sourcesById = new Map(inspection.sources.map(source => [source.id, source] as const))
   const eligible = inspection.records.filter(record => {
     if (record.provenance?.policyVersion !== CURATOR_POLICY_VERSION) { exclude('obsolete-review'); return false }
     if (!isTrainingCuratedMemory(record)) { exclude('rejected'); return false }
+    if (isContaminatedPersonalizationRecord(record, sourcesById)) { exclude('contaminated-harness-or-meta'); return false }
     if (record.cognitiveModeSource !== 'metadata') { exclude('unknown-mode'); return false }
     if (options.modeFilter && record.cognitiveMode !== options.modeFilter) { exclude('mode-filter'); return false }
     return true

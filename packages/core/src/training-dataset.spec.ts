@@ -159,3 +159,53 @@ test('saved exposure keeps whole sessions in their original split when controls 
   assert.ok(conflict.excluded['historical-split-conflict'] >= 2)
   assert.ok([...conflict.train, ...conflict.evaluation].every(item => item.metadata.group !== group))
 })
+
+test('structural validator excludes test-harness fixtures, leaked curator meta-records, and raw telemetry echo loops from SFT exports', () => {
+  const input = fixture(12)
+  const settings = parseTrainingDataSettings({
+    includePersona: false,
+    objective: 'assistant-continuation',
+    objectivesByMode: { dual: 'assistant-continuation', environment: 'assistant-continuation' },
+  })
+  const baseRecord = input.records[0]!
+  const harnessByContent = {
+    ...baseRecord,
+    id: 'harness-content-1',
+    userMessage: 'Ainekio, this is Greg’s Robot Function Tester. Take a fresh picture.',
+    assistantResponse: 'Yes, Greg is at his desk.',
+  }
+  const harnessBySourceMeta = {
+    ...input.records[1]!,
+    id: 'harness-meta-1',
+  }
+  const metaSource = input.sources.find(s => s.id === harnessBySourceMeta.sourceMemoryIds[0])!
+  metaSource.metadata = { ...metaSource.metadata, testHarness: true }
+
+  const leakedCuratorMeta = {
+    ...input.records[2]!,
+    id: 'leaked-meta-1',
+    assistantResponse: "This is a standalone creative writing piece in 'dream' cognitive mode. It does not contain a conversational exchange between user and assistant.",
+  }
+  const telemetryLoop = {
+    ...input.records[3]!,
+    id: 'telemetry-loop-1',
+    assistantResponse: 'My audio capture system shows zero confidence on that last input (the frame came back with "confidence":0.0 and camera_ready:false).',
+  }
+
+  const mutatedRecords = [
+    harnessByContent,
+    harnessBySourceMeta,
+    leakedCuratorMeta,
+    telemetryLoop,
+    ...input.records.slice(4),
+  ]
+  const selected = selectPersonalizationDataset({ ...input, records: mutatedRecords }, settings)
+  const exportedCuratedIds = new Set(
+    [...selected.train, ...selected.evaluation].flatMap(row => row.metadata.curatedRecordIds),
+  )
+  assert.equal(exportedCuratedIds.has('harness-content-1'), false)
+  assert.equal(exportedCuratedIds.has('harness-meta-1'), false)
+  assert.equal(exportedCuratedIds.has('leaked-meta-1'), false)
+  assert.equal(exportedCuratedIds.has('telemetry-loop-1'), false)
+  assert.equal(selected.excluded['contaminated-harness-or-meta'], 4)
+})
