@@ -175,9 +175,9 @@ const OPERATIONAL_STATUS_TEXT_PATTERNS: readonly RegExp[] = [
   /^Desire Agent reviewed\s+\d+\s+new evidence items:/i,
   /Pending work is tracked by Agency;\s*only an approved plan may execute\.?$/i,
   /^Intention:\s+[\s\S]*\bReason:\s*SubconsciousCore\b/i,
-  /^Intention:\s+(?:Pursue cue-recalled desire|Nurture and evaluate desire|Full Auto curiosity wakeup:)/i,
+  /^Intention:\s+(?:Pursue cue-recalled desire|Nurture and evaluate desire|Full Auto (?:curiosity wakeup|social check-in|wakeup):)/i,
   /^Nurture and evaluate desire\s+"[^"]+"\s+against current context\.?$/i,
-  /^Full Auto curiosity wakeup:\s+/i,
+  /^Full Auto (?:curiosity wakeup|social check-in|wakeup):\s+/i,
   /^(?:📚\s*)?Curated\s+\d+\s+memories\b/i,
   /^(?:🗂️?\s*)?Organized\s+\d+\s+memories\b/i,
 ];

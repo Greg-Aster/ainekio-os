@@ -1983,12 +1983,6 @@
       "message": "file exceeds 800 lines"
     },
     {
-      "id": "max-file-lines:packages/core/src/nodes/robot-operator/salience-governor.node.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/nodes/robot-operator/salience-governor.node.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
       "id": "max-file-lines:packages/core/src/nodes/types.ts:file exceeds 600 lines",
       "rule": "max-file-lines",
       "file": "packages/core/src/nodes/types.ts",

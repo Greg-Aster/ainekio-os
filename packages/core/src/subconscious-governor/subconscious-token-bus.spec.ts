@@ -1392,6 +1392,18 @@ test('foreground-mind: normalizeLoadedState scrubs persisted operational Agency/
   );
   assert.equal(isOperationalStatusSummaryText('Organized 12 memories.'), true);
   assert.equal(isOperationalStatusSummaryText('I enjoyed organizing my thoughts with Greg tonight.'), false);
+  assert.equal(
+    isOperationalStatusSummaryText('Full Auto social check-in: recent human turn was "come back to base!". Decide whether any follow-up, observation, or quiet availability is appropriate.'),
+    true,
+  );
+  assert.equal(
+    isOperationalStatusSummaryText('Intention: Full Auto social check-in: Greg is in view.'),
+    true,
+  );
+  assert.equal(
+    isOperationalStatusSummaryText('Full Auto wakeup: all nearby sectors have been inspected recently; pick a meaningful mental or agent activity.'),
+    true,
+  );
 
   assert.equal(isOperationalStatusInnerEntry({ source: 'curator' }), true);
   assert.equal(isOperationalStatusInnerEntry({ dialogueSource: 'curator' }), true);

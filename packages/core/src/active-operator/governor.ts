@@ -709,7 +709,7 @@ export interface DesirePursuitBoundaryDecision {
   hasEligibleUnapprovedLifecycleDesire: boolean
 }
 
-function resolveDominantDrive(params: {
+export function resolveDominantDrive(params: {
   dominantDrive?: DriveChannelId | string | null
   driveScores?: Partial<Record<DriveChannelId, number>> | null
   reason?: string | null

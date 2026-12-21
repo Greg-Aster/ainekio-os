@@ -991,6 +991,77 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
     'Full Auto wakeup: all nearby sectors have been inspected recently; pick a meaningful mental or agent activity.',
   )
 
+  const baseSocialEvidence = {
+    matchedPersonNames: [] as string[],
+    visibleObjectLabels: [],
+    topAffordance: null,
+    unexploredSectors: [1, 2],
+    lastUserMessage: null as string | null,
+    activeFacet: null,
+    topDesire: null,
+    openUserRequest: false,
+    secondsStationary: 8,
+    secondsSinceHumanTurn: 45,
+    recentFailureCount: 0,
+  }
+  const socialPersonAndTurnBrief = buildGroundedSalienceBrief({
+    operationId: 'robot-autonomy-executor',
+    salienceReason: 'SubconsciousCore escalate (drive=social_engagement)',
+    evidence: { ...baseSocialEvidence, matchedPersonNames: ['Greg'], lastUserMessage: 'come back to base!' },
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+    dominantDrive: 'social_engagement',
+  })
+  assert.equal(
+    socialPersonAndTurnBrief.instruction,
+    'Full Auto social check-in: Greg is in view and recently said "come back to base!". Decide whether any follow-up, observation, or quiet availability is appropriate.',
+  )
+
+  const socialPersonOnlyBrief = buildGroundedSalienceBrief({
+    operationId: 'robot-autonomy-executor',
+    salienceReason: 'SubconsciousCore escalate (drive=social_engagement)',
+    evidence: { ...baseSocialEvidence, matchedPersonNames: ['Greg'] },
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+  })
+  assert.equal(
+    socialPersonOnlyBrief.instruction,
+    'Full Auto social check-in: Greg is in view. Decide whether any follow-up, observation, or quiet availability is appropriate.',
+  )
+
+  const socialRecentTurnBrief = buildGroundedSalienceBrief({
+    operationId: 'robot-autonomy-executor',
+    salienceReason: 'SubconsciousCore escalate (drive=social_engagement)',
+    evidence: { ...baseSocialEvidence, lastUserMessage: 'come back to base!' },
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+  })
+  assert.equal(
+    socialRecentTurnBrief.instruction,
+    'Full Auto social check-in: recent human turn was "come back to base!". Decide whether any follow-up, observation, or quiet availability is appropriate.',
+  )
+
+  const socialDriveOnlyBrief = buildGroundedSalienceBrief({
+    operationId: 'robot-autonomy-executor',
+    salienceReason: 'SubconsciousCore escalate',
+    evidence: baseSocialEvidence,
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+    dominantDrive: 'social_engagement',
+  })
+  assert.equal(
+    socialDriveOnlyBrief.instruction,
+    'Full Auto social check-in: social engagement drive escalated. Decide whether any follow-up, observation, or quiet availability is appropriate.',
+  )
+
   // 2. extractObservationSalienceEvidence ignores explore_sector affordances for recently seen sectors (lastSeenSecAgo <= 180)
   const recentlyScannedObs: import('../environment-interface/types.js').EnvironmentObservation = {
     environmentId: 'ainekio',
