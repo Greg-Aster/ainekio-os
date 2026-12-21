@@ -8,6 +8,7 @@ import { setAuditEnabled } from './audit.js'
 import { encrypt, initializeEncryption, lockProfile } from './encryption.js'
 import {
   episodicSourceHash,
+  matchesEpisodicSourceHash,
   scanEpisodicMemoryRecords,
   updateEpisodicMemoryMetadata,
   type EpisodicEvent,
@@ -283,4 +284,51 @@ test('scanEpisodicMemoryRecords fails fast when an AES-256 encrypted profile is 
     /locked/i,
     'Locked encrypted profile must fail fast rather than reading plaintext or per-file errors',
   )
+})
+
+test('Organizer tag, entity, and model enrichment preserves Curator episodicSourceHash', t => {
+  const { username, episodic } = profile(t)
+  const raw: EpisodicEvent = {
+    id: 'evt-curated-before-organizer',
+    timestamp: '2026-12-16T12:00:00.000Z',
+    content: 'Look around the proving lab.',
+    type: 'conversation',
+    tags: [],
+    entities: [],
+    metadata: { cognitiveMode: 'environment', role: 'user', sessionId: 'ainekio-01' },
+  }
+  const file = path.join(episodic, 'conv.json')
+  fs.writeFileSync(file, JSON.stringify(raw))
+  const hashBeforeOrganizer = episodicSourceHash(raw)
+
+  const afterCuration = updateEpisodicMemoryMetadata({
+    username,
+    relativePath: 'conv.json',
+    expectedId: raw.id,
+    metadata: {
+      curated: true,
+      curatedAt: '2026-12-16T12:05:00.000Z',
+      curatorRecordId: raw.id,
+      curatorRecordFile: '2026-12-16-evt-curated-before-organizer.json',
+      curatorSourceHash: hashBeforeOrganizer,
+      curatorPolicyVersion: 2,
+      curationStatus: 'accepted',
+    },
+  })
+
+  const afterOrganizer = updateEpisodicMemoryMetadata({
+    username,
+    relativePath: 'conv.json',
+    expectedId: raw.id,
+    tags: ['lab', 'vision'],
+    entities: ['Ainekio Proving Lab'],
+    metadata: {
+      ...organizerMetadata,
+      model: 'local-organizer-model',
+    },
+  })
+
+  assert.equal(episodicSourceHash(afterCuration.event), hashBeforeOrganizer)
+  assert.equal(episodicSourceHash(afterOrganizer.event), hashBeforeOrganizer)
+  assert.equal(matchesEpisodicSourceHash(afterOrganizer.event, hashBeforeOrganizer), true)
 })

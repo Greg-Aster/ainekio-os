@@ -7,7 +7,7 @@ import path from 'node:path';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { scanEpisodicMemoryRecords } from '../../memory.js';
 import { resolvePath, getStorageStatus } from '../../storage-client.js';
-import type { EpisodicMemory } from './contracts.js';
+import { isFastRejectedCuratorMemory, loadProfileMemoryTypePolicy, type EpisodicMemory } from './contracts.js';
 import { curatedRecordFilename, sourceCurationStatus } from './curated-store.js';
 import { assembleCuratorSources } from './source-assembler.js';
 
@@ -58,7 +58,25 @@ const execute: NodeExecutor = async (_inputs, context, properties) => {
         recordFile: curatedRecordFilename({ id: memory.id, originalTimestamp: memory.timestamp }),
       }).current;
     }));
-  const memories = pending.slice(0, limit);
+  const policy = loadProfileMemoryTypePolicy(username);
+  const FAST_REJECT_BATCH_CAP = 500;
+  const memories: (EpisodicMemory & { path: string })[] = [];
+  let llmSelected = 0;
+  let fastRejectSelected = 0;
+  for (const memory of pending) {
+    if (isFastRejectedCuratorMemory(policy, memory)) {
+      if (fastRejectSelected < FAST_REJECT_BATCH_CAP) {
+        memories.push(memory);
+        fastRejectSelected++;
+      }
+    } else if (llmSelected < limit) {
+      memories.push(memory);
+      llmSelected++;
+    }
+    if (llmSelected >= limit && fastRejectSelected >= FAST_REJECT_BATCH_CAP) {
+      break;
+    }
+  }
   return {
     memories,
     count: memories.length,
@@ -69,7 +87,7 @@ const execute: NodeExecutor = async (_inputs, context, properties) => {
     deferredCount: assembled.deferredPaths.length,
     excludedCount: errors.length,
     errors,
-    hasMore: pending.length > limit,
+    hasMore: memories.length < pending.length,
   };
 };
 

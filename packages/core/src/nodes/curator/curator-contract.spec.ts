@@ -745,3 +745,225 @@ test('C3-5B: CuratorLLMNode forwards strict two-branch CURATOR_RESPONSE_JSON_SCH
   assert.ok(rejectedBranch.required.includes('rejectionReason'))
   assert.equal(rejectedBranch.properties.rejectionReason.minLength, 1)
 })
+
+test('standalone companion memories lock assistantResponse verbatim, reject placeholder prompts, and invalidate corrupted stored synthetic records', t => {
+  const { username, episodic, curatedDir } = profile(t)
+  const dreamSource: EpisodicMemory = {
+    id: 'evt-dream-verbatim',
+    timestamp: '2026-10-15T03:00:00.000Z',
+    type: 'dream',
+    content: 'The picture developed in my hands while I fell through blue static.',
+    metadata: { cognitiveMode: 'environment' },
+  }
+  const locked = parseCuratorResponse(JSON.stringify({
+    conversationalEssence: 'A vivid dream about a developing photograph',
+    userMessage: 'Did you remember any dreams from last night?',
+    assistantResponse: 'This is a standalone creative writing piece in dream mode.',
+    context: 'Dream record',
+    flags: [],
+    suitableForTraining: true,
+  }), dreamSource, CURATED_AT)
+  assert.equal(locked.provenance?.kind, 'synthetic-exchange')
+  assert.equal(locked.userMessage, 'Did you remember any dreams from last night?')
+  assert.equal(locked.assistantResponse, dreamSource.content)
+
+  assert.throws(
+    () => parseCuratorResponse(JSON.stringify({
+      conversationalEssence: 'Placeholder prompt attempt',
+      userMessage: 'None (standalone dream memory)',
+      assistantResponse: dreamSource.content,
+      suitableForTraining: true,
+    }), dreamSource, CURATED_AT),
+    /placeholder/i,
+  )
+  assert.throws(
+    () => parseCuratorResponse(JSON.stringify({
+      conversationalEssence: 'Verbatim prompt copy attempt',
+      userMessage: dreamSource.content,
+      assistantResponse: dreamSource.content,
+      suitableForTraining: true,
+    }), dreamSource, CURATED_AT),
+    /copying source content verbatim/i,
+  )
+
+  const sourcePath = path.join(episodic, 'dream.json')
+  fs.writeFileSync(sourcePath, JSON.stringify(dreamSource))
+  const item: CuratorItemResult = {
+    success: true,
+    disposition: 'accepted',
+    curated: locked,
+    originalMemoryPath: sourcePath,
+    memoryId: dreamSource.id,
+  }
+  saveCuratedResults([item], username)
+  markCuratedResults([item], username)
+  assert.equal(sourceCurationStatus(username, readCapturedEpisodicEvent(username, sourcePath)).current, true)
+
+  // Simulate historical judge-text corruption in stored curated record
+  const storedFile = path.join(curatedDir, curatedRecordFilename(locked))
+  const corrupted = { ...JSON.parse(fs.readFileSync(storedFile, 'utf8')), assistantResponse: 'A vivid third-person summary.' }
+  fs.writeFileSync(storedFile, JSON.stringify(corrupted, null, 2))
+  const status = sourceCurationStatus(username, readCapturedEpisodicEvent(username, sourcePath))
+  assert.equal(status.current, false)
+  assert.equal(status.reason, 'decision-mismatch')
+})
+
+test('assembleCuratorSources subsumes mid-loop progressUpdate blurbs, preserves turn attribution, and groups userless autonomous utterances', () => {
+  const embodiedTurn = {
+    origin: 'conversation',
+    stepCount: 2,
+    objectiveStatus: 'completed',
+    toolsExecuted: [
+      { step: 1, tool: 'sense_environment', ok: true, frameId: 'frame-9' },
+      { step: 2, tool: 'complete_or_park_objective', ok: true },
+    ],
+    hadPhysicalActionReceipt: false,
+    hadVisualFrameReceipt: true,
+  }
+  const assembly = assembleCuratorSources([
+    {
+      id: 'u-mixed',
+      timestamp: '2026-12-16T10:00:00.000Z',
+      type: 'conversation',
+      content: 'Look around and describe the room.',
+      path: '/tmp/u-mixed.json',
+      metadata: { role: 'user', idempotencyKey: 'turn-mixed:user', sessionId: 'ainekio-01', cognitiveMode: 'environment' },
+    },
+    {
+      id: 'a-mixed-progress',
+      timestamp: '2026-12-16T10:00:01.000Z',
+      type: 'conversation',
+      content: 'Let me take a quick look around first.',
+      path: '/tmp/a-mixed-progress.json',
+      metadata: { role: 'assistant', inReplyTo: 'turn-mixed:user', progressUpdate: true, sessionId: 'ainekio-01', cognitiveMode: 'environment' },
+    },
+    {
+      id: 'a-mixed-final',
+      timestamp: '2026-12-16T10:00:03.000Z',
+      type: 'conversation',
+      content: 'I see your workbench and soldering lamp.',
+      path: '/tmp/a-mixed-final.json',
+      metadata: {
+        role: 'assistant',
+        inReplyTo: 'turn-mixed:user',
+        terminalReply: true,
+        origin: 'conversation',
+        objectiveStatus: 'completed',
+        embodiedTurn,
+        sessionId: 'ainekio-01',
+        cognitiveMode: 'environment',
+      },
+    },
+    {
+      id: 'u-progress-only',
+      timestamp: '2026-12-16T10:01:00.000Z',
+      type: 'conversation',
+      content: 'Walk forward half a meter.',
+      path: '/tmp/u-prog.json',
+      metadata: { role: 'user', idempotencyKey: 'turn-prog:user', sessionId: 'ainekio-01', cognitiveMode: 'environment' },
+    },
+    {
+      id: 'a-prog-1',
+      timestamp: '2026-12-16T10:01:01.000Z',
+      type: 'conversation',
+      content: 'Stepping forward now.',
+      path: '/tmp/a-prog-1.json',
+      metadata: { role: 'assistant', inReplyTo: 'turn-prog:user', progressUpdate: true, sessionId: 'ainekio-01', cognitiveMode: 'environment' },
+    },
+    {
+      id: 'a-prog-2',
+      timestamp: '2026-12-16T10:01:04.000Z',
+      type: 'conversation',
+      content: 'I walked forward half a meter and stopped cleanly.',
+      path: '/tmp/a-prog-2.json',
+      metadata: { role: 'assistant', inReplyTo: 'turn-prog:user', progressUpdate: true, sessionId: 'ainekio-01', cognitiveMode: 'environment' },
+    },
+    {
+      id: 'auto-step-1',
+      timestamp: '2026-12-16T10:02:00.000Z',
+      type: 'conversation',
+      content: 'Whoa, that was a jolt!',
+      path: '/tmp/auto-1.json',
+      metadata: {
+        role: 'assistant',
+        origin: 'body_event',
+        source: 'autonomy',
+        executionId: 'exec-bump-1',
+        progressUpdate: true,
+        idempotencyKey: 'exec-bump-1:step:1:assistant',
+        cognitiveMode: 'environment',
+      },
+    },
+    {
+      id: 'auto-step-2',
+      timestamp: '2026-12-16T10:02:03.000Z',
+      type: 'conversation',
+      content: 'All clear after that bump — I am steady on all four legs.',
+      path: '/tmp/auto-2.json',
+      metadata: {
+        role: 'assistant',
+        origin: 'body_event',
+        source: 'autonomy',
+        executionId: 'exec-bump-1',
+        idempotencyKey: 'exec-bump-1:step:2:assistant',
+        cognitiveMode: 'environment',
+      },
+    },
+  ])
+
+  assert.equal(assembly.deferredPaths.length, 0)
+  assert.equal(assembly.memories.length, 3)
+
+  const mixed = assembly.memories[0]!
+  assert.equal(mixed.response, 'I see your workbench and soldering lamp.')
+  assert.deepEqual(mixed.sourceMemoryIds, ['u-mixed', 'a-mixed-final', 'a-mixed-progress'])
+  assert.deepEqual(mixed.metadata?.embodiedTurn, embodiedTurn)
+  assert.equal(mixed.metadata?.terminalReply, true)
+
+  const progOnly = assembly.memories[1]!
+  assert.equal(progOnly.response, 'I walked forward half a meter and stopped cleanly.')
+  assert.deepEqual(progOnly.sourceMemoryIds, ['u-progress-only', 'a-prog-2', 'a-prog-1'])
+
+  const autoUnit = assembly.memories[2]!
+  assert.equal(autoUnit.id, 'auto-step-2')
+  assert.equal(autoUnit.content, 'All clear after that bump — I am steady on all four legs.')
+  assert.equal(autoUnit.response, undefined)
+  assert.deepEqual(autoUnit.sourceMemoryIds, ['auto-step-2', 'auto-step-1'])
+})
+
+test('UncuratedMemoryLoaderNode drains 0%-policy memory types without consuming LLM limit slots', async t => {
+  const { root, username, episodic } = profile(t)
+  const etcDir = path.join(root, 'etc')
+  fs.mkdirSync(etcDir, { recursive: true })
+  fs.writeFileSync(path.join(etcDir, 'training.json'), JSON.stringify({
+    data: {
+      memoryTypes: {
+        percentages: {
+          conversation: 80,
+          inner_dialogue: 0,
+        },
+      },
+    },
+  }))
+
+  for (let i = 0; i < 5; i++) {
+    fs.writeFileSync(path.join(episodic, `inner-${i}.json`), JSON.stringify({
+      id: `inner-${i}`,
+      timestamp: `2026-12-15T10:00:0${i}.000Z`,
+      type: 'inner_dialogue',
+      content: `Internal monologue ${i}`,
+      metadata: { cognitiveMode: 'environment' },
+    }))
+  }
+  for (let i = 0; i < 3; i++) {
+    fs.writeFileSync(path.join(episodic, `conv-${i}.json`), JSON.stringify({
+      ...memory(`conv-${i}`),
+      timestamp: `2026-12-15T10:01:0${i}.000Z`,
+    }))
+  }
+
+  const loaded = await UncuratedMemoryLoaderNode.execute({}, { userId: username, curatorLimit: 2 }, {})
+  assert.equal(loaded.memories.filter((m: EpisodicMemory) => m.type === 'inner_dialogue').length, 5)
+  assert.equal(loaded.memories.filter((m: EpisodicMemory) => m.type !== 'inner_dialogue').length, 2)
+  assert.equal(loaded.hasMore, true)
+})

@@ -69,18 +69,66 @@ function pairMode(
       : undefined
 }
 
+function isStandaloneAutonomousAssistant(memory: EpisodicMemory): boolean {
+  const replyTo = typeof memory.metadata?.inReplyTo === 'string' ? memory.metadata.inReplyTo.trim() : ''
+  if (memory.type !== 'conversation' || memory.metadata?.role !== 'assistant' || replyTo) return false
+  const origin = memory.metadata?.origin
+  const source = memory.metadata?.source
+  return origin === 'body_event' || origin === 'autonomy' || source === 'autonomy'
+}
+
+function assembleStandaloneExecutionGroup(
+  group: Array<EpisodicMemory & { path: string }>,
+): EpisodicMemory & { path: string } {
+  const nonProgress = group.filter(item => item.metadata?.progressUpdate !== true)
+  const terminal = nonProgress.at(-1) ?? group.at(-1)!
+  const subsumed = group.filter(item => item !== terminal)
+  const mergedPaths = [...new Set([...sourcePaths(terminal), ...subsumed.flatMap(sourcePaths)])]
+  const mergedIds = [...new Set([...sourceIds(terminal), ...subsumed.flatMap(sourceIds)])]
+  const allHashes: Record<string, string> = Object.assign(
+    {},
+    ...subsumed.map(item => item.sourceHashes),
+    terminal.sourceHashes,
+  )
+  const sourceHashes = Object.fromEntries(mergedIds.map(id => [id, allHashes[id]!]))
+  return {
+    ...terminal,
+    content: terminal.metadata?.idempotencyKey ? terminal.content : cleanRolePrefix(terminal.content, 'assistant'),
+    response: undefined,
+    sourcePaths: mergedPaths,
+    sourceMemoryIds: mergedIds,
+    sourceHashes,
+    tags: [...new Set([terminal, ...subsumed].flatMap(item => item.tags ?? []))],
+  }
+}
+
 function pairConversation(
   user: EpisodicMemory & { path: string },
   assistant: EpisodicMemory & { path: string },
+  subsumedAssistants: Array<EpisodicMemory & { path: string }> = [],
 ): EpisodicMemory & { path: string } {
   const userIds = sourceIds(user)
   const assistantIds = sourceIds(assistant)
+  const subsumedIds = subsumedAssistants.flatMap(sourceIds)
+  const mergedIds = [...new Set([...userIds, ...assistantIds, ...subsumedIds])]
   const pairId = `conversation-pair-${createHash('sha256')
     .update(`${userIds.join('\u0000')}\u0001${assistantIds.join('\u0000')}`)
     .digest('hex')
     .slice(0, 24)}`
   const cognitiveMode = pairMode(user, assistant)
+  for (const subsumed of subsumedAssistants) {
+    pairMode(user, subsumed)
+  }
   const sessionId = user.metadata?.sessionId ?? assistant.metadata?.sessionId
+  const allHashes: Record<string, string> = Object.assign(
+    {},
+    ...subsumedAssistants.map(item => item.sourceHashes),
+    user.sourceHashes,
+    assistant.sourceHashes,
+  )
+  const sourceHashes = Object.fromEntries(mergedIds.map(id => [id, allHashes[id]!]))
+  const origin = assistant.metadata?.origin ?? user.metadata?.origin
+  const body = assistant.metadata?.body ?? user.metadata?.body
 
   return {
     id: pairId,
@@ -89,14 +137,20 @@ function pairConversation(
     response: assistant.metadata?.idempotencyKey ? assistant.content : cleanRolePrefix(assistant.content, 'assistant'),
     type: 'conversation',
     path: user.path,
-    sourcePaths: [...sourcePaths(user), ...sourcePaths(assistant)],
-    sourceMemoryIds: [...userIds, ...assistantIds],
-    sourceHashes: { ...user.sourceHashes, ...assistant.sourceHashes },
-    tags: [...new Set([...(user.tags ?? []), ...(assistant.tags ?? [])])],
+    sourcePaths: [...new Set([...sourcePaths(user), ...sourcePaths(assistant), ...subsumedAssistants.flatMap(sourcePaths)])],
+    sourceMemoryIds: mergedIds,
+    sourceHashes,
+    tags: [...new Set([...(user.tags ?? []), ...(assistant.tags ?? []), ...subsumedAssistants.flatMap(item => item.tags ?? [])])],
     metadata: {
       ...(user.metadata ?? {}),
       ...(cognitiveMode ? { cognitiveMode } : {}),
       ...(sessionId ? { sessionId } : {}),
+      ...(origin !== undefined ? { origin } : {}),
+      ...(body !== undefined ? { body } : {}),
+      ...(assistant.metadata?.objectiveStatus !== undefined ? { objectiveStatus: assistant.metadata.objectiveStatus } : {}),
+      ...(assistant.metadata?.embodiedTurn !== undefined ? { embodiedTurn: assistant.metadata.embodiedTurn } : {}),
+      ...(assistant.metadata?.terminalReply !== undefined ? { terminalReply: assistant.metadata.terminalReply } : {}),
+      ...(assistant.metadata?.progressUpdate !== undefined ? { progressUpdate: assistant.metadata.progressUpdate } : {}),
       pairedRoles: ['user', 'assistant'],
       ...(assistant.metadata?.reinforcementSignal !== undefined
         ? { reinforcementSignal: assistant.metadata.reinforcementSignal } : {}),
@@ -119,12 +173,13 @@ export function assembleCuratorSources(
   const tryPairConversation = (
     user: EpisodicMemory & { path: string },
     assistant: EpisodicMemory & { path: string },
+    subsumedAssistants: Array<EpisodicMemory & { path: string }> = [],
   ) => {
     try {
-      memories.push(pairConversation(user, assistant))
+      memories.push(pairConversation(user, assistant, subsumedAssistants))
     } catch (error) {
       errors.push((error as Error).message)
-      deferredPaths.push(...sourcePaths(user), ...sourcePaths(assistant))
+      deferredPaths.push(...sourcePaths(user), ...sourcePaths(assistant), ...subsumedAssistants.flatMap(sourcePaths))
     }
   }
   const explicitReplies = new Set(sources.flatMap(source =>
@@ -132,6 +187,7 @@ export function assembleCuratorSources(
       && typeof source.metadata.inReplyTo === 'string' && source.metadata.inReplyTo.trim()
       ? [source.metadata.inReplyTo.trim()] : []))
   const conversations = new Map<string, Array<EpisodicMemory & { path: string }>>()
+  const autonomousGroups = new Map<string, Array<EpisodicMemory & { path: string }>>()
   const ordered = [...sources].sort((left, right) => {
     const time = Date.parse(left.timestamp) - Date.parse(right.timestamp)
     return time || left.path.localeCompare(right.path)
@@ -142,6 +198,15 @@ export function assembleCuratorSources(
     const role = source.metadata?.role
     if (source.type !== 'conversation' || (role !== 'user' && role !== 'assistant')) {
       memories.push(normalizeLegacyConversation(source))
+      continue
+    }
+    if (isStandaloneAutonomousAssistant(source)) {
+      const execId = typeof source.metadata?.executionId === 'string' && source.metadata.executionId.trim()
+        ? `exec:${source.metadata.executionId.trim()}`
+        : `single:${source.id}`
+      const group = autonomousGroups.get(execId) ?? []
+      group.push(source)
+      autonomousGroups.set(execId, group)
       continue
     }
 
@@ -155,6 +220,10 @@ export function assembleCuratorSources(
     conversations.set(key, group)
   }
 
+  for (const group of autonomousGroups.values()) {
+    memories.push(assembleStandaloneExecutionGroup(group))
+  }
+
   for (const [key, group] of conversations) {
     if (key.startsWith('reply:')) {
       const users = group.filter(source => source.metadata?.role === 'user')
@@ -163,10 +232,26 @@ export function assembleCuratorSources(
         deferredPaths.push(...group.flatMap(sourcePaths))
         continue
       }
+      const user = users[0]!
+      const validAssistants: Array<EpisodicMemory & { path: string }> = []
       for (const assistant of assistants) {
-        if (Date.parse(users[0]!.timestamp) <= Date.parse(assistant.timestamp)) {
-          tryPairConversation(users[0]!, assistant)
-        } else deferredPaths.push(...sourcePaths(assistant))
+        if (Date.parse(user.timestamp) <= Date.parse(assistant.timestamp)) {
+          validAssistants.push(assistant)
+        } else {
+          deferredPaths.push(...sourcePaths(assistant))
+        }
+      }
+      const nonProgress = validAssistants.filter(assistant => assistant.metadata?.progressUpdate !== true)
+      const progress = validAssistants.filter(assistant => assistant.metadata?.progressUpdate === true)
+      if (nonProgress.length > 0) {
+        for (let idx = 0; idx < nonProgress.length; idx++) {
+          const subsumed = idx === nonProgress.length - 1 ? progress : []
+          tryPairConversation(user, nonProgress[idx]!, subsumed)
+        }
+      } else if (progress.length > 0) {
+        tryPairConversation(user, progress.at(-1)!, progress.slice(0, -1))
+      } else {
+        deferredPaths.push(...sourcePaths(user))
       }
       continue
     }

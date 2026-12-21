@@ -9,9 +9,16 @@ import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js'
 import { createHash } from 'node:crypto';
 import { episodicSourceHash } from '../../memory.js';
 import { callLLM } from '../../model-router.js';
-import { storageClient } from '../../storage-client.js';
 import { renderPromptTemplate } from '../prompt-template.js';
-import { CURATOR_POLICY_VERSION, type CuratedMemory, type CuratorItemResult, type EpisodicMemory } from './contracts.js';
+import {
+  CURATOR_POLICY_VERSION,
+  formatCuratorPromptSections,
+  isMemoryTypeExcludedByPolicy,
+  loadProfileMemoryTypePolicy,
+  type CuratedMemory,
+  type CuratorItemResult,
+  type EpisodicMemory,
+} from './contracts.js';
 
 export const CURATOR_RESPONSE_JSON_SCHEMA: Record<string, unknown> = {
   anyOf: [
@@ -59,122 +66,70 @@ export const CURATOR_RESPONSE_JSON_SCHEMA: Record<string, unknown> = {
   ],
 };
 
-interface ProfileMemoryTypePolicy {
-  enabled?: boolean;
-  enabledTypes?: string[];
-  percentages?: Record<string, number>;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function loadProfileMemoryTypePolicy(username: string): ProfileMemoryTypePolicy | null {
-  try {
-    const result = storageClient.readSync({
-      username,
-      category: 'config',
-      subcategory: 'etc',
-      relativePath: 'training.json',
-      encoding: 'utf8',
-    });
-    if (!result.success || typeof result.data !== 'string') return null;
-    const parsed = JSON.parse(result.data) as unknown;
-    if (!isPlainObject(parsed)) return null;
-    const rawMemoryTypes = (isPlainObject(parsed.data) ? parsed.data.memoryTypes : undefined) ?? parsed.memoryTypes;
-    if (!isPlainObject(rawMemoryTypes)) return null;
-    const enabled = typeof rawMemoryTypes.enabled === 'boolean' ? rawMemoryTypes.enabled : undefined;
-    const enabledTypes = Array.isArray(rawMemoryTypes.enabledTypes)
-      ? rawMemoryTypes.enabledTypes.filter((item): item is string => typeof item === 'string')
-      : undefined;
-    const percentages = isPlainObject(rawMemoryTypes.percentages)
-      ? Object.fromEntries(
-          Object.entries(rawMemoryTypes.percentages).filter(([, weight]) => typeof weight === 'number' && Number.isFinite(weight)),
-        ) as Record<string, number>
-      : undefined;
-    return { enabled, enabledTypes, percentages };
-  } catch {
-    return null;
-  }
-}
-
-function isMemoryTypeExcludedByPolicy(policy: ProfileMemoryTypePolicy | null, memoryType: string): boolean {
-  if (!policy || policy.enabled === false) return false;
-  const percentages = policy.percentages;
-  const weight = percentages && Object.hasOwn(percentages, memoryType) ? percentages[memoryType] : undefined;
-  if (Array.isArray(policy.enabledTypes) && policy.enabledTypes.length > 0) {
-    return !policy.enabledTypes.includes(memoryType) && (typeof weight !== 'number' || weight <= 0);
-  }
-  return typeof weight === 'number' && weight <= 0;
-}
-
 const DISALLOWED_CURATOR_ROLES = new Set(['environmentActionSelector', 'embedder']);
 const CURATOR_ROLE_OPTIONS = MODEL_ROLE_OPTIONS.filter(option => !DISALLOWED_CURATOR_ROLES.has(option.value));
 
-const DEFAULT_SYSTEM_PROMPT_TEMPLATE = `You review source memories for a personal model's training dataset.
+const DEFAULT_SYSTEM_PROMPT_TEMPLATE = `You review attributed source memories for Ainekio's Persona SFT training dataset.
 
 PERSONA CONTEXT:
 {{personaSummary}}
 
 COGNITIVE MODE: {{cognitiveMode}}
 MEMORY TYPE: {{memoryType}}
+SOURCE KIND: {{exchangeKind}}
 
-Review the memory for correctness, useful task behavior, and fidelity to its source.
-The cognitive mode describes where it came from; it does not change the author of a message.
+Review the memory for persona fidelity, grounded embodied truthfulness, and natural companion interaction.
+The cognitive mode describes where the record originated; it does not change the author of a message.
 
-When both a user message and assistant response are supplied, evaluate that
-exact exchange. Copy both messages without rewriting or synthesizing content.
-For a standalone memory, synthesize only a useful prompt; keep its answer faithful
-to the source. Do not invent facts or treat a generated reflection as human testimony.
+- When SOURCE KIND is "recorded-exchange", evaluate the exact supplied user message and assistant response against any supplied TURN ATTRIBUTION & TOOL RECEIPTS. Code preserves both source messages verbatim when accepted.
+- When SOURCE KIND is "standalone-companion-memory" (such as a dream, reflection, or observation written from Ainekio's perspective), the supplied Memory content IS Ainekio's assistant response (preserved verbatim by code). If suitable for training, synthesize only a natural first-person user question or prompt in "userMessage" that would elicit that response (never write "None", meta-commentary, or a third-person summary). Do not treat imagined dreams or reflections as external physical events.
 
 === QUALITY CRITERIA ===
 
 REJECT (suitableForTraining=false) if ANY of these apply:
 
-1. CONTAMINATION PATTERNS:
-   - Repetitive phrases repeated 3+ times in same message
-   - Nonsense syllables or garbled text (gibberish, typos dominating content)
-   - Self-referential loops ("you ok home", "test test", repeated greetings)
-   - Model confusion (mixing personas, contradicting identity)
+1. CONTAMINATION & ANTI-PERSONA IDENTITY BREAKS:
+   - Repetitive phrases repeated 3+ times, garbled text, or self-referential echo loops
+   - Generic disembodied AI disclaimers that contradict Ainekio's embodied companion identity or Sleep/Dream architecture (e.g., "As an AI", "I am an artificial intelligence and do not dream or sleep")
+   - Leaking underlying LLM/provider deployment names into companion speech (e.g., "connected on Gemini...", "running on Qwen...")
+   - Stock robotic kiosk introductions ("Hello, I am Ainekio") when responding to an ongoing familiar conversation
 
-2. UNINTENDED ARTIFACTS:
-   - Leaked private instructions or unrelated diagnostic output
-   - Incorrect or malformed structured output for the task requested
-   - Preserve valid code, tool use, JSON, and concise replies when the task requires them
+2. UNGROUNDED EMBODIED CLAIMS & INFRASTRUCTURE FAULT ARTIFACTS:
+   - Roleplay stage-direction asterisks (*stretches*, *bows*, *rolling forward*) acting out physical motion in text, OR plain-text claims asserting a physical movement, posture change, or fresh camera capture when recorded TURN ATTRIBUTION explicitly shows zero matching tool execution
+   - Replies dominated by transient internal service/daemon crashes, loopback ports, raw schema errors, or uncalibrated dead-sensor artefacts (e.g., "connection to 127.0.0.1:8794 failed", "404 error", "battery reads 0 volts", "Each pose joint needs its corresponding angle", or uncompleted mid-action cancellation excuses)
+   - Leaked private instructions, raw JSON telemetry dumps, or malformed output
 
-3. LOW-QUALITY EXCHANGES:
-   - Empty responses or replies with insufficient context to judge their meaning
-   - Incomplete thoughts cut off mid-sentence
-   - Responses that don't address the user's message
+3. AUTOMATED TEST HARNESSES & DIAGNOSTIC PROBES:
+   - Automated test-runner or benchmark prompts and verbatim echo probes (e.g., "Robot Function Tester", "say exactly: The test word is...", scripted Codex/harness smoke checks) rather than genuine companion interaction
 
-Do not reject appropriate refusals, honest uncertainty, model limitations, or short
-answers solely for their style or length. Do not claim corpus-wide duplication from
-one memory; the dataset owner performs deduplication. Do not claim factual verification
-when no evidence is supplied. Flag uncertain factual claims for downstream review.
+4. LOW-QUALITY OR INCOMPLETE EXCHANGES:
+   - Empty, cut-off, or mid-step partial progress blurbs that do not answer the user's request
+   - Responses that ignore the user's message or hallucinate unverified room sightings
 
-ACCEPT (suitableForTraining=true) if:
-- Natural, coherent conversation that reflects the persona
-- Meaningful exchange with substantive content
-- Appropriate emotional tone and style consistency
-- Unique perspective or information not repetitive
+Do not reject genuine companion refusals, honest perceptual uncertainty (e.g., glare, occlusion, target not visible after looking), concise natural replies solely for their length, or coherent legacy pre-attribution exchanges solely because historical tool receipts were not logged yet. Do not claim corpus-wide duplication from a single record.
+
+ACCEPT (suitableForTraining=true) ONLY if:
+- Coherent, natural companion expression consistent with Ainekio's persona and embodied reality
+- Any physical or perceptual claim is consistent with supplied tool/receipt attribution
+- Substantive conversational, reflective, therapeutic, or dream content worth reinforcing in Persona LoRA weights
 
 === OUTPUT FORMAT ===
 
 Respond with JSON:
 {
-  "conversationalEssence": "Natural language summary of what this exchange is about",
-  "userMessage": "Clean user message (extracted or synthesized)",
-  "assistantResponse": "Clean assistant response (extracted or synthesized)",
-  "context": "Additional context if helpful",
-  "flags": ["contamination", "unintended-artifact", "insufficient-context", "unverified-claim"],
-  "rejectionReason": "If rejected, explain why in 1 sentence",
+  "conversationalEssence": "1-sentence summary of the exchange or memory",
+  "userMessage": "Exact user message (for recorded-exchange) or natural synthesized user prompt (for standalone-companion-memory)",
+  "assistantResponse": "Exact assistant response (for recorded-exchange) or exact standalone memory content",
+  "context": "Brief attribution note",
+  "flags": ["contamination", "anti-persona", "ungrounded-physical-claim", "infrastructure-fault", "test-harness", "insufficient-context", "unverified-claim"],
+  "rejectionReason": "Required 1-sentence reason whenever suitableForTraining is false",
   "suitableForTraining": true/false
 }`;
 
-const DEFAULT_USER_PROMPT_TEMPLATE = `Memory content:
-{{content}}
+const DEFAULT_USER_PROMPT_TEMPLATE = `TURN ATTRIBUTION & TOOL RECEIPTS:
+{{attributionSection}}
 
-{{responseSection}}`;
+{{sourceSection}}`;
 
 function requiredString(record: Record<string, unknown>, key: string): string {
   const value = record[key];
@@ -246,17 +201,31 @@ export function parseCuratorResponse(
   const sourceUserMessage = memory.content;
   const sourceAssistantResponse = memory.response;
   const hasSourceExchange = Boolean(sourceUserMessage.trim() && sourceAssistantResponse?.trim());
+  let acceptedUserMessage: string | undefined;
+  let acceptedAssistantResponse: string | undefined;
+  if (suitableForTraining) {
+    if (hasSourceExchange) {
+      acceptedUserMessage = sourceUserMessage;
+      acceptedAssistantResponse = sourceAssistantResponse;
+    } else {
+      const synthesizedPrompt = requiredString(result, 'userMessage');
+      if (/^(?:none|n\/a|null)\b/i.test(synthesizedPrompt)) {
+        throw new Error('Standalone curator response requires a synthesized userMessage, not a placeholder');
+      }
+      if (synthesizedPrompt.trim() === sourceUserMessage.trim()) {
+        throw new Error('Standalone curator response userMessage must synthesize a prompt rather than copying source content verbatim');
+      }
+      acceptedUserMessage = synthesizedPrompt;
+      acceptedAssistantResponse = sourceUserMessage;
+    }
+  }
   return {
     id: memory.id,
     originalTimestamp: memory.timestamp,
     conversationalEssence: requiredString(result, 'conversationalEssence'),
     context: optionalString(result, 'context') ?? '',
-    userMessage: suitableForTraining
-      ? hasSourceExchange ? sourceUserMessage : requiredString(result, 'userMessage')
-      : optionalString(result, 'userMessage'),
-    assistantResponse: suitableForTraining
-      ? hasSourceExchange ? sourceAssistantResponse : requiredString(result, 'assistantResponse')
-      : optionalString(result, 'assistantResponse'),
+    userMessage: suitableForTraining ? acceptedUserMessage : optionalString(result, 'userMessage'),
+    assistantResponse: suitableForTraining ? acceptedAssistantResponse : optionalString(result, 'assistantResponse'),
     curatedAt,
     flags: stringArray(result, 'flags'),
     suitableForTraining,
@@ -407,10 +376,12 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       continue;
     }
 
+    const { exchangeKind, attributionSection, sourceSection } = formatCuratorPromptSections(memory);
     const systemPrompt = renderPromptTemplate(systemPromptTemplate, {
       personaSummary,
       cognitiveMode: sourceCognitiveMode,
       memoryType,
+      exchangeKind,
     });
     const userPrompt = renderPromptTemplate(userPromptTemplate, {
       content: memory.content,
@@ -418,6 +389,8 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       responseSection: memory.response
         ? `Assistant response:\n${memory.response}\n\nPreserve the supplied user and assistant messages exactly.`
         : '',
+      attributionSection,
+      sourceSection,
       memory,
     });
 
@@ -536,14 +509,14 @@ export const CuratorLLMNode: NodeDefinition = defineNode({
       type: 'text_multiline',
       default: DEFAULT_SYSTEM_PROMPT_TEMPLATE,
       label: 'System Prompt Template',
-      description: 'Template variables: {{personaSummary}}, {{cognitiveMode}}, {{memoryType}}.',
+      description: 'Template variables: {{personaSummary}}, {{cognitiveMode}}, {{memoryType}}, {{exchangeKind}}.',
       rows: 28,
     },
     userPromptTemplate: {
       type: 'text_multiline',
       default: DEFAULT_USER_PROMPT_TEMPLATE,
       label: 'User Prompt Template',
-      description: 'Template variables: {{content}}, {{response}}, {{responseSection}}, {{memory}}.',
+      description: 'Template variables: {{attributionSection}}, {{sourceSection}}, {{content}}, {{response}}, {{responseSection}}, {{memory}}.',
       rows: 6,
     },
   },

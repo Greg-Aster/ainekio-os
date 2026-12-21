@@ -4,9 +4,10 @@ import path from 'node:path'
 import { getStorageStatus, resolveProfileRoot } from './storage-client.js'
 import { loadPersonaCore } from './identity.js'
 import { buildPersonaSummary } from './persona-summary.js'
-import { episodicSourceHash, scanEpisodicMemoryRecords, type EpisodicEvent } from './memory.js'
+import { episodicSourceHash, matchesEpisodicSourceHash, scanEpisodicMemoryRecords, type EpisodicEvent } from './memory.js'
 import { CURATOR_POLICY_VERSION, isTrainingCuratedMemory, type CuratedMemory } from './nodes/curator/contracts.js'
 import { scanCuratedMemories, sourceCurationStatus } from './nodes/curator/curated-store.js'
+import { assembleCuratorSources } from './nodes/curator/source-assembler.js'
 import { parseTrainingDataSettings, validatePersonalizationSample, type PersonalizationSample, type TrainingDataSettings, type CognitiveMode, type TrainingObjective } from './training-schema.js'
 import { isOperationalStatusInnerEntry } from './subconscious-governor/foreground-mind.js'
 
@@ -42,6 +43,7 @@ export function isContaminatedPersonalizationRecord(
     LEAKED_CURATOR_META_RESPONSE_PATTERN.test(assistantText)
     || RAW_TELEMETRY_ECHO_LOOP_PATTERN.test(assistantText)
     || RAW_DELEGATION_JSON_PATTERN.test(assistantText)
+    || (record.provenance?.kind === 'synthetic-exchange' && /^(?:none|n\/a|null)\b/i.test(userText))
   ) {
     return true
   }
@@ -122,6 +124,7 @@ export function inspectTrainingDataset(username: string, now = Date.now()): Trai
   }
   const errors: string[] = []
   const sources: EpisodicEvent[] = []
+  const assembleCandidates: Array<EpisodicEvent & { path: string }> = []
   const currentSources = new Map<string, EpisodicEvent>()
   for (const outcome of scanEpisodicMemoryRecords(username)) {
     if (outcome.status === 'failed') {
@@ -133,6 +136,7 @@ export function inspectTrainingDataset(username: string, now = Date.now()): Trai
     const timestamp = Date.parse(source.timestamp)
     if (timestamp > now) continue
     sources.push(source)
+    assembleCandidates.push({ ...source, path: outcome.record.relativePath })
     stats.episodicMemories++
     if (source.type === 'therapy_session') stats.therapySessions++
     if (source.type === 'conversation' && source.metadata?.role !== 'assistant') stats.chatConversations++
@@ -151,7 +155,9 @@ export function inspectTrainingDataset(username: string, now = Date.now()): Trai
   stats.totalMemories = stats.episodicMemories
   stats.pendingOrganization = stats.episodicMemories - stats.organizedMemories
   stats.pendingCuration = stats.episodicMemories - stats.curatedMemories
-  const sourceHashes = new Map(sources.map(source => [source.id, episodicSourceHash(source)]))
+  const assembledUnits = new Map(
+    assembleCuratorSources(assembleCandidates).memories.map(unit => [unit.id, unit.sourceMemoryIds ?? [unit.id]] as const),
+  )
   const records: CuratedMemory[] = []
   const trainableCuratedAt: string[] = []
   for (const outcome of scanCuratedMemories(username)) {
@@ -164,11 +170,15 @@ export function inspectTrainingDataset(username: string, now = Date.now()): Trai
     stats.validCuratedRecords++
     const record = outcome.memory
     if (!stats.latestCuratedAt || Date.parse(record.curatedAt) > Date.parse(stats.latestCuratedAt)) stats.latestCuratedAt = record.curatedAt
+    const expectedSources = assembledUnits.get(record.id)
     if (record.provenance?.policyVersion !== CURATOR_POLICY_VERSION
+        || !expectedSources
+        || expectedSources.length !== record.sourceMemoryIds.length
+        || expectedSources.some((id, idx) => record.sourceMemoryIds[idx] !== id)
         || record.sourceMemoryIds.some(id => !currentSources.has(id)
           || !sourceCurationStatus(username, currentSources.get(id)!, { recordId: record.id, recordFile: outcome.filename }).current
           || !Object.hasOwn(record.provenance!.sourceHashes, id)
-          || sourceHashes.get(id) !== record.provenance!.sourceHashes[id])) {
+          || !matchesEpisodicSourceHash(currentSources.get(id)!, record.provenance!.sourceHashes[id]!))) {
       stats.obsoleteCuratedRecords++
       continue
     }

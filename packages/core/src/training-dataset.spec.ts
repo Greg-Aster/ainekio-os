@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
-import { selectPersonalizationDataset, trainingSampleContentHash, type TrainingDatasetHistory } from './training-dataset.js'
+import { inspectTrainingDataset, selectPersonalizationDataset, trainingSampleContentHash, type TrainingDatasetHistory } from './training-dataset.js'
 import { parseTrainingDataSettings, validatePersonalizationSample } from './training-schema.js'
 import { assembleCuratorSources } from './nodes/curator/source-assembler.js'
 import { parseCuratorResponse } from './nodes/curator/curator-llm.node.js'
+import { saveCuratedResults } from './nodes/curator/curated-memory-saver.node.js'
+import { markCuratedResults } from './nodes/curator/memory-marker.node.js'
+import { registerProfileStorageConfigGetter } from './path-builder.js'
 import type { EpisodicEvent } from './memory.js'
 
 function fixture(count = 40) {
@@ -303,4 +309,93 @@ test('multi-day hardware bridge sessionIds scope split groups by UTC day without
   // (c) Historical split conflict on 2026-12-09 excludes ONLY 2026-12-09 (3 turns), never days 2026-12-10..20
   assert.equal(selected.excluded['historical-split-conflict'], 3)
   assert.equal(allSelected.some(r => r.metadata.group === 'session:ainekio-01:2026-12-09'), false)
+})
+
+test('inspectTrainingDataset excludes superseded mid-loop progressUpdate pairs once a terminal reply exists', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'training-dataset-progress-'))
+  const username = `training-dataset-progress-${process.pid}-${Date.now()}`
+  const episodicDir = path.join(root, 'memory', 'episodic')
+  fs.mkdirSync(episodicDir, { recursive: true })
+  registerProfileStorageConfigGetter(candidate => candidate === username ? { path: root, type: 'internal' } : undefined)
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  const userSource: EpisodicEvent = {
+    id: 'u-step',
+    type: 'conversation',
+    timestamp: '2026-12-16T12:00:00.000Z',
+    content: 'Check the room.',
+    metadata: { role: 'user', idempotencyKey: 'step-turn:user', sessionId: 'ainekio-01', cognitiveMode: 'environment' },
+  }
+  const progressSource: EpisodicEvent = {
+    id: 'a-step-progress',
+    type: 'conversation',
+    timestamp: '2026-12-16T12:00:01.000Z',
+    content: 'Let me look around first.',
+    metadata: { role: 'assistant', inReplyTo: 'step-turn:user', progressUpdate: true, sessionId: 'ainekio-01', cognitiveMode: 'environment' },
+  }
+  const finalSource: EpisodicEvent = {
+    id: 'a-step-final',
+    type: 'conversation',
+    timestamp: '2026-12-16T12:00:03.000Z',
+    content: 'The proving lab desk is clear.',
+    metadata: { role: 'assistant', inReplyTo: 'step-turn:user', terminalReply: true, sessionId: 'ainekio-01', cognitiveMode: 'environment' },
+  }
+
+  // First simulate an early/legacy curation when only [user, progress] existed
+  for (const s of [userSource, progressSource]) {
+    fs.writeFileSync(path.join(episodicDir, `${s.id}.json`), JSON.stringify(s))
+  }
+  const earlyAssembly = assembleCuratorSources([userSource, progressSource].map(s => ({
+    ...s,
+    path: path.join(episodicDir, `${s.id}.json`),
+  })))
+  assert.equal(earlyAssembly.memories.length, 1)
+  const earlyCurated = parseCuratorResponse(JSON.stringify({
+    conversationalEssence: 'Intermediate step blurb',
+    suitableForTraining: true,
+  }), earlyAssembly.memories[0]!, '2026-12-16T12:00:02.000Z')
+  const earlyItem = {
+    success: true as const,
+    disposition: 'accepted' as const,
+    curated: earlyCurated,
+    originalMemoryPath: earlyAssembly.memories[0]!.path,
+    originalMemoryPaths: earlyAssembly.memories[0]!.sourcePaths,
+    memoryId: earlyCurated.id,
+  }
+  saveCuratedResults([earlyItem], username)
+  markCuratedResults([earlyItem], username)
+  assert.equal(inspectTrainingDataset(username).stats.trainableSamples, 1)
+
+  // Once finalSource arrives, the orphaned progress pair is immediately marked obsolete
+  fs.writeFileSync(path.join(episodicDir, `${finalSource.id}.json`), JSON.stringify(finalSource))
+  const beforeRecurate = inspectTrainingDataset(username)
+  assert.equal(beforeRecurate.stats.trainableSamples, 0)
+  assert.equal(beforeRecurate.stats.obsoleteCuratedRecords, 1)
+
+  // Re-curating the terminal subsumed assembly restores 1 clean trainable sample and leaves the orphan excluded
+  const fullAssembly = assembleCuratorSources([userSource, progressSource, finalSource].map(s => ({
+    ...s,
+    path: path.join(episodicDir, `${s.id}.json`),
+  })))
+  assert.equal(fullAssembly.memories.length, 1)
+  const finalCurated = parseCuratorResponse(JSON.stringify({
+    conversationalEssence: 'Completed room inspection',
+    suitableForTraining: true,
+  }), fullAssembly.memories[0]!, '2026-12-16T12:00:05.000Z')
+  const finalItem = {
+    success: true as const,
+    disposition: 'accepted' as const,
+    curated: finalCurated,
+    originalMemoryPath: fullAssembly.memories[0]!.path,
+    originalMemoryPaths: fullAssembly.memories[0]!.sourcePaths,
+    memoryId: finalCurated.id,
+  }
+  saveCuratedResults([finalItem], username)
+  markCuratedResults([finalItem], username)
+
+  const afterRecurate = inspectTrainingDataset(username)
+  assert.equal(afterRecurate.stats.trainableSamples, 1)
+  assert.equal(afterRecurate.stats.obsoleteCuratedRecords, 1)
+  assert.equal(afterRecurate.records.length, 1)
+  assert.equal(afterRecurate.records[0]!.assistantResponse, 'The proving lab desk is clear.')
 })

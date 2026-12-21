@@ -809,11 +809,17 @@ export interface EpisodicMemoryUpdateResult {
   event: EpisodicEvent;
 }
 
-/** Identity of the source reviewed by Curator, excluding its own review markers. */
-export function episodicSourceHash(event: {
-  id: string; timestamp: string; type?: string; content: string; response?: string;
-  tags?: string[]; metadata?: Record<string, unknown>;
-}): string {
+export interface EpisodicSourceHashInput {
+  id: string;
+  timestamp: string;
+  type?: string;
+  content: string;
+  response?: string;
+  tags?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+function legacyEpisodicSourceHash(event: EpisodicSourceHashInput): string {
   const reviewFields = new Set(['curated', 'curatedAt', 'curationStatus', 'processed', 'processedAt', 'organizerStatus']);
   const metadata = Object.entries(event.metadata ?? {})
     .filter(([key]) => !reviewFields.has(key) && !key.startsWith('curator'))
@@ -822,6 +828,28 @@ export function episodicSourceHash(event: {
     event.id, event.timestamp, event.type, event.content, event.response,
     [...(event.tags ?? [])].sort(), metadata,
   ])).digest('hex');
+}
+
+/**
+ * Identity of the source reviewed by Curator, excluding Curator review markers
+ * and Organizer enrichment fields (tags, entities, processed*, organizerStatus, model).
+ */
+export function episodicSourceHash(event: EpisodicSourceHashInput): string {
+  const reviewFields = new Set(['curated', 'curatedAt', 'curationStatus', 'processed', 'processedAt', 'organizerStatus', 'model']);
+  const metadata = Object.entries(event.metadata ?? {})
+    .filter(([key]) => !reviewFields.has(key) && !key.startsWith('curator'))
+    .sort(([left], [right]) => left.localeCompare(right));
+  return crypto.createHash('sha256').update(JSON.stringify([
+    event.id, event.timestamp, event.type, event.content, event.response,
+    [], metadata,
+  ])).digest('hex');
+}
+
+/** Accepts either Organizer-decoupled source hashes or pre-decoupling hashes. */
+export function matchesEpisodicSourceHash(event: EpisodicSourceHashInput, expectedHash: string): boolean {
+  return typeof expectedHash === 'string'
+    && expectedHash.length > 0
+    && (episodicSourceHash(event) === expectedHash || legacyEpisodicSourceHash(event) === expectedHash);
 }
 
 const SAFE_RECORD_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -1323,7 +1351,7 @@ export function updateEpisodicMemoryMetadata(
   if (current.id !== input.expectedId) {
     throw new Error(`Episodic memory identity changed before update: ${input.relativePath}`);
   }
-  if ('curated' in metadata && episodicSourceHash(current) !== metadata.curatorSourceHash) {
+  if ('curated' in metadata && !matchesEpisodicSourceHash(current, metadata.curatorSourceHash)) {
     throw new Error(`Episodic memory source changed after Curator review: ${input.relativePath}`);
   }
 

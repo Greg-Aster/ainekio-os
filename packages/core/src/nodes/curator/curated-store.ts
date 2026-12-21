@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import * as storage from '../../storage-client.js'
-import { episodicSourceHash } from '../../memory.js'
+import { matchesEpisodicSourceHash } from '../../memory.js'
 import { CURATOR_POLICY_VERSION, parseStoredCuratedMemory, type CuratedMemory, type EpisodicMemory } from './contracts.js'
 
 const SUBCATEGORY = 'curated/conversations'
@@ -175,8 +175,9 @@ export function sourceCurationStatus(
 
 function reviewCurationStatus(username: string, memory: EpisodicMemory, recordId: string, review: Record<string, unknown>): { current: boolean; reason?: string } {
   if (review.policyVersion !== CURATOR_POLICY_VERSION) return { current: false, reason: 'obsolete-policy' }
-  const hash = episodicSourceHash(memory)
-  if (review.sourceHash !== hash) return { current: false, reason: 'source-changed' }
+  if (typeof review.sourceHash !== 'string' || !matchesEpisodicSourceHash(memory, review.sourceHash)) {
+    return { current: false, reason: 'source-changed' }
+  }
   const filename = review.recordFile
   if (typeof filename !== 'string') return { current: false, reason: 'missing-record-reference' }
   try { checkFilename(filename) } catch { return { current: false, reason: 'invalid-record-reference' } }
@@ -197,8 +198,14 @@ function reviewCurationStatus(username: string, memory: EpisodicMemory, recordId
   }
   if (record.id !== recordId || record.provenance?.policyVersion !== CURATOR_POLICY_VERSION
       || !Object.hasOwn(record.provenance.sourceHashes, memory.id)
-      || record.provenance.sourceHashes[memory.id] !== hash
-      || review.status !== (record.suitableForTraining ? 'accepted' : 'rejected')) {
+      || !matchesEpisodicSourceHash(memory, record.provenance.sourceHashes[memory.id]!)
+      || review.status !== (record.suitableForTraining ? 'accepted' : 'rejected')
+      || (record.provenance.kind === 'synthetic-exchange'
+          && record.suitableForTraining
+          && !memory.response?.trim()
+          && (record.assistantResponse !== memory.content
+              || /^(?:none|n\/a|null)\b/i.test(record.userMessage ?? '')
+              || (record.userMessage ?? '').trim() === memory.content.trim()))) {
     return { current: false, reason: 'decision-mismatch' }
   }
   return { current: true }

@@ -5,7 +5,7 @@
 
 import path from 'node:path';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { readCapturedEpisodicEvent, episodicSourceHash, updateEpisodicMemoryMetadata } from '../../memory.js';
+import { readCapturedEpisodicEvent, matchesEpisodicSourceHash, updateEpisodicMemoryMetadata } from '../../memory.js';
 import { resolvePath } from '../../storage-client.js';
 import { CURATOR_POLICY_VERSION, parseStoredCuratedMemory, isSuccessfulCuration, sourcePathsForResult, type CuratorItemResult } from './contracts.js';
 import { curatedRecordFilename, readCuratedMemory, sourceCurationStatus } from './curated-store.js';
@@ -63,7 +63,7 @@ export function markCuratedResults(curatedResults: CuratorItemResult[], username
         const memory = readCapturedEpisodicEvent(username, originalMemoryPath);
         const curationStatus = result.disposition;
         const curatorSourceHash = result.curated.provenance!.sourceHashes[memory.id];
-        if (!curatorSourceHash || episodicSourceHash(memory) !== curatorSourceHash) {
+        if (!curatorSourceHash || !matchesEpisodicSourceHash(memory, curatorSourceHash)) {
           throw new Error('Source changed after Curator review');
         }
         const unchanged = sourceCurationStatus(username, memory, {

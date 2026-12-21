@@ -1,3 +1,5 @@
+import { storageClient } from '../../storage-client.js';
+
 export type CuratorDisposition = 'accepted' | 'rejected';
 
 // Increment when the review or source interpretation contract changes. Old
@@ -190,4 +192,115 @@ export function isSuccessfulCuration(
   return result.success === true
     && Boolean(result.curated && result.disposition)
     && result.disposition === (result.curated?.suitableForTraining ? 'accepted' : 'rejected');
+}
+
+export interface ProfileMemoryTypePolicy {
+  enabled?: boolean;
+  enabledTypes?: string[];
+  percentages?: Record<string, number>;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function loadProfileMemoryTypePolicy(username: string): ProfileMemoryTypePolicy | null {
+  try {
+    const result = storageClient.readSync({
+      username,
+      category: 'config',
+      subcategory: 'etc',
+      relativePath: 'training.json',
+      encoding: 'utf8',
+    });
+    if (!result.success || typeof result.data !== 'string') return null;
+    const parsed = JSON.parse(result.data) as unknown;
+    if (!isPlainObject(parsed)) return null;
+    const rawMemoryTypes = (isPlainObject(parsed.data) ? parsed.data.memoryTypes : undefined) ?? parsed.memoryTypes;
+    if (!isPlainObject(rawMemoryTypes)) return null;
+    const enabled = typeof rawMemoryTypes.enabled === 'boolean' ? rawMemoryTypes.enabled : undefined;
+    const enabledTypes = Array.isArray(rawMemoryTypes.enabledTypes)
+      ? rawMemoryTypes.enabledTypes.filter((item): item is string => typeof item === 'string')
+      : undefined;
+    const percentages = isPlainObject(rawMemoryTypes.percentages)
+      ? Object.fromEntries(
+          Object.entries(rawMemoryTypes.percentages).filter(([, weight]) => typeof weight === 'number' && Number.isFinite(weight)),
+        ) as Record<string, number>
+      : undefined;
+    return { enabled, enabledTypes, percentages };
+  } catch {
+    return null;
+  }
+}
+
+export function isMemoryTypeExcludedByPolicy(policy: ProfileMemoryTypePolicy | null, memoryType: string): boolean {
+  if (!policy || policy.enabled === false) return false;
+  const percentages = policy.percentages;
+  const weight = percentages && Object.hasOwn(percentages, memoryType) ? percentages[memoryType] : undefined;
+  if (Array.isArray(policy.enabledTypes) && policy.enabledTypes.length > 0) {
+    return !policy.enabledTypes.includes(memoryType) && (typeof weight !== 'number' || weight <= 0);
+  }
+  return typeof weight === 'number' && weight <= 0;
+}
+
+export function isFastRejectedCuratorMemory(
+  policy: ProfileMemoryTypePolicy | null,
+  memory: Pick<EpisodicMemory, 'type' | 'tags' | 'metadata'>,
+): boolean {
+  if (memory.metadata?.reinforcementSignal === -1 || memory.tags?.includes('feedback')) {
+    return true;
+  }
+  return isMemoryTypeExcludedByPolicy(policy, memory.type || 'conversation');
+}
+
+export interface FormattedCuratorPromptSections {
+  exchangeKind: 'recorded-exchange' | 'standalone-companion-memory';
+  attributionSection: string;
+  sourceSection: string;
+}
+
+export function formatCuratorPromptSections(memory: EpisodicMemory): FormattedCuratorPromptSections {
+  const hasSourceExchange = Boolean(memory.content.trim() && memory.response?.trim());
+  const exchangeKind = hasSourceExchange ? 'recorded-exchange' : 'standalone-companion-memory';
+  const meta = isPlainObject(memory.metadata) ? memory.metadata : {};
+  const lines: string[] = [
+    `- origin: ${typeof meta.origin === 'string' && meta.origin.trim() ? meta.origin.trim() : 'not recorded'}`,
+    `- sessionId: ${typeof meta.sessionId === 'string' && meta.sessionId.trim() ? meta.sessionId.trim() : 'none'}`,
+  ];
+  if (isPlainObject(meta.body)) {
+    lines.push(`- body: ${JSON.stringify(meta.body)}`);
+  }
+  if (typeof meta.objectiveStatus === 'string' && meta.objectiveStatus.trim()) {
+    lines.push(`- objectiveStatus: ${meta.objectiveStatus.trim()}`);
+  }
+  if (meta.progressUpdate === true && meta.terminalReply !== true) {
+    lines.push('- deliveryStage: intermediate progressUpdate=true (no separate final reply recorded)');
+  }
+  if (isPlainObject(meta.embodiedTurn)) {
+    const turn = meta.embodiedTurn;
+    const rawTools = Array.isArray(turn.toolsExecuted) ? turn.toolsExecuted : [];
+    const formattedTools = rawTools
+      .filter(isPlainObject)
+      .map(tool => {
+        const parts = [`ok=${Boolean(tool.ok)}`];
+        if (typeof tool.actionKind === 'string' && tool.actionKind) parts.push(`actionKind=${tool.actionKind}`);
+        if (typeof tool.receiptState === 'string' && tool.receiptState) parts.push(`receiptState=${tool.receiptState}`);
+        if (typeof tool.frameId === 'string' && tool.frameId) parts.push(`frameId=${tool.frameId}`);
+        if (typeof tool.speakMode === 'string' && tool.speakMode) parts.push(`mode=${tool.speakMode}`);
+        return `step ${String(tool.step ?? '?')}: ${String(tool.tool ?? 'unknown')}(${parts.join(', ')})`;
+      });
+    lines.push(`- embodiedTurn.toolsExecuted: ${formattedTools.length > 0 ? formattedTools.join('; ') : 'none (0 tools executed)'}`);
+    lines.push(`- embodiedTurn.hadPhysicalActionReceipt: ${Boolean(turn.hadPhysicalActionReceipt)}`);
+    lines.push(`- embodiedTurn.hadVisualFrameReceipt: ${Boolean(turn.hadVisualFrameReceipt)}`);
+  } else {
+    lines.push('- embodiedTurn: not recorded (legacy pre-attribution memory or non-embodied mode)');
+  }
+  const sourceSection = hasSourceExchange
+    ? `User message:\n${memory.content}\n\nAssistant response:\n${memory.response}\n\nPreserve the supplied user and assistant messages verbatim.`
+    : `Standalone companion memory (${memory.type || 'conversation'}, Ainekio's first-person output — preserved verbatim as assistantResponse if accepted):\n${memory.content}`;
+  return {
+    exchangeKind,
+    attributionSection: lines.join('\n'),
+    sourceSection,
+  };
 }
