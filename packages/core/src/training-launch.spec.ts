@@ -379,3 +379,68 @@ test('launchTrainingJob never persists host env RUNPOD_API_KEY into profile runp
   assert.equal(fs.statSync(path.join(root, 'logs', 'run')).mode & 0o777, 0o700)
   assert.equal(fs.statSync(path.join(root, 'logs', 'run', launched.logFile)).mode & 0o777, 0o600)
 })
+
+test('local gguf_packed LoRA config validates gguf_file and freezes adamw_8bit + offline unquantized loader flags', () => {
+  const ggufPath = '/media/models/llama-cpp/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
+  const packedConfig: TrainingLaunchConfig = {
+    ...config,
+    base_model: 'unsloth/Qwen4-35B-A3B',
+    quantization: 'F16',
+    load_in_4bit: true,
+    gguf_file: ggufPath,
+    gguf_packed: true,
+    offload_embedding: true,
+  }
+  assert.equal(validateTrainingLaunchConfig(packedConfig), null)
+  assert.equal(
+    validateTrainingLaunchRequest({
+      method: 'local-lora',
+      trainingTarget: 'llama-cpp',
+      trainingConfig: packedConfig,
+    }),
+    null,
+  )
+
+  const frozen = buildTrainingEngineConfig(
+    {
+      method: 'local-lora',
+      trainingTarget: 'llama-cpp',
+      trainingConfig: packedConfig,
+    },
+    {},
+  )
+  assert.equal(frozen.gguf_file, ggufPath)
+  assert.equal(frozen.gguf_packed, true)
+  assert.equal(frozen.offload_embedding, true)
+  assert.equal(frozen.local_files_only, true)
+  assert.equal(frozen.optimizer, 'adamw_8bit')
+  assert.equal(frozen.load_in_4bit, false)
+  assert.equal(frozen.load_in_16bit, false)
+  assert.deepEqual(frozen.gguf_conversion, {
+    enabled: true,
+    quantization_type: 'F16',
+    artifact: 'adapter',
+  })
+
+  assert.match(
+    validateTrainingLaunchConfig({ ...packedConfig, gguf_file: undefined }) ?? '',
+    /gguf_packed requires gguf_file/,
+  )
+  assert.match(
+    validateTrainingLaunchConfig({ ...packedConfig, gguf_file: '../escape.gguf' }) ?? '',
+    /gguf_file/,
+  )
+  assert.match(
+    validateTrainingLaunchConfig({ ...packedConfig, gguf_file: '/tmp/not-gguf.safetensors' }) ?? '',
+    /gguf_file/,
+  )
+  assert.match(
+    validateTrainingLaunchRequest({
+      method: 'fine-tune',
+      trainingTarget: 'llama-cpp',
+      runpodConfig: { apiKey: 'fixture', templateId: 'fixture', gpuType: 'fixture' },
+      trainingConfig: { ...packedConfig, load_in_4bit: false },
+    }) ?? '',
+    /unquantized/,
+  )
+})

@@ -50,6 +50,23 @@ import {
   type TrackedTrainingProcess,
 } from './training-process.js'
 import { isTrainingTarget, type CognitiveMode, type TrainingCleanupReceipt } from './training-schema.js'
+import {
+  MIN_LOCAL_TRAINING_CUDA0_FREE_MIB,
+  defaultQueryCuda0FreeVramMiB,
+  unloadLoadedLlamaCppModelsForLocalTraining,
+  waitForLlamaCppCuda0Release,
+  warmLlamaCppModelAfterLocalTraining,
+  type Cuda0FreeVramQuery,
+  type FetchLike,
+} from './providers/llama-cpp-training.js'
+export {
+  MIN_LOCAL_TRAINING_CUDA0_FREE_MIB,
+  unloadLoadedLlamaCppModelsForLocalTraining,
+  waitForLlamaCppCuda0Release,
+  warmLlamaCppModelAfterLocalTraining,
+  type Cuda0FreeVramQuery,
+  type FetchLike,
+}
 
 export interface AutomaticTrainingConfig {
   version: 1
@@ -63,6 +80,10 @@ export interface AutomaticTrainingConfig {
   baseModel: string
   baseModelRevision?: string
   loadIn4bit: boolean
+  ggufFile?: string
+  ggufPacked?: boolean
+  offloadEmbedding?: boolean
+  localFilesOnly?: boolean
   modeFilter?: CognitiveMode
   autoActivateInSleep: boolean
   epochs: number
@@ -167,6 +188,11 @@ function requireString(value: unknown, field: string, maximumLength: number): st
 function trainingConfigFromAutomatic(
   candidate: AutomaticTrainingConfig | Record<string, unknown>,
 ): TrainingLaunchConfig {
+  const raw = candidate as Record<string, unknown>
+  const ggufFile = raw.ggufFile ?? raw.gguf_file
+  const ggufPacked = raw.ggufPacked ?? raw.gguf_packed
+  const offloadEmbedding = raw.offloadEmbedding ?? raw.offload_embedding
+  const localFilesOnly = raw.localFilesOnly ?? raw.local_files_only
   const trainingConfig = {
     base_model: candidate.baseModel,
     ...(candidate.baseModelRevision !== undefined ? { base_model_revision: candidate.baseModelRevision } : {}),
@@ -185,6 +211,10 @@ function trainingConfigFromAutomatic(
     skipGguf: false,
     ...(candidate.loadIn4bit !== undefined ? { load_in_4bit: candidate.loadIn4bit } : {}),
     ...(candidate.modeFilter !== undefined ? { mode_filter: candidate.modeFilter } : {}),
+    ...(ggufFile !== undefined ? { gguf_file: ggufFile } : {}),
+    ...(ggufPacked !== undefined ? { gguf_packed: ggufPacked } : {}),
+    ...(offloadEmbedding !== undefined ? { offload_embedding: offloadEmbedding } : {}),
+    ...(localFilesOnly !== undefined ? { local_files_only: localFilesOnly } : {}),
   } as TrainingLaunchConfig
   const error = validateTrainingLaunchConfig(trainingConfig)
   if (error) throw new Error(error)
@@ -201,6 +231,10 @@ function automaticDefaultsForProfile(username: string): AutomaticTrainingConfig 
     baseModel: launchConfig.base_model,
     ...(launchConfig.base_model_revision ? { baseModelRevision: launchConfig.base_model_revision } : {}),
     loadIn4bit: launchConfig.load_in_4bit ?? DEFAULT_AUTOMATIC_TRAINING_CONFIG.loadIn4bit,
+    ...(launchConfig.gguf_file !== undefined ? { ggufFile: launchConfig.gguf_file } : {}),
+    ...(launchConfig.gguf_packed !== undefined ? { ggufPacked: launchConfig.gguf_packed } : {}),
+    ...(launchConfig.offload_embedding !== undefined ? { offloadEmbedding: launchConfig.offload_embedding } : {}),
+    ...(launchConfig.local_files_only !== undefined ? { localFilesOnly: launchConfig.local_files_only } : {}),
     ...(launchConfig.mode_filter ? { modeFilter: launchConfig.mode_filter } : {}),
     epochs: launchConfig.num_train_epochs,
     maxSamples: launchConfig.max_samples,
@@ -285,6 +319,10 @@ export function parseAutomaticTrainingConfig(
     baseModel: trainingConfig.base_model,
     ...(trainingConfig.base_model_revision !== undefined ? { baseModelRevision: trainingConfig.base_model_revision } : {}),
     loadIn4bit: candidate.loadIn4bit,
+    ...(trainingConfig.gguf_file !== undefined ? { ggufFile: trainingConfig.gguf_file } : {}),
+    ...(trainingConfig.gguf_packed !== undefined ? { ggufPacked: trainingConfig.gguf_packed } : {}),
+    ...(trainingConfig.offload_embedding !== undefined ? { offloadEmbedding: trainingConfig.offload_embedding } : {}),
+    ...(trainingConfig.local_files_only !== undefined ? { localFilesOnly: trainingConfig.local_files_only } : {}),
     ...(trainingConfig.mode_filter !== undefined ? { modeFilter: trainingConfig.mode_filter } : {}),
     autoActivateInSleep: candidate.autoActivateInSleep,
     epochs: trainingConfig.num_train_epochs,
@@ -992,97 +1030,6 @@ export async function promoteSleepPersonaLoraCandidate(
   }
 }
 
-const LLAMA_CPP_UNLOAD_TIMEOUT_MS = 5_000
-
-export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
-
-function resolveLlamaCppEndpoint(override?: string): string {
-  if (typeof override === 'string' && override.trim()) {
-    return override.trim().replace(/\/+$/, '')
-  }
-  try {
-    const endpoint = loadBackendConfig().llamaCpp.endpoint
-    if (typeof endpoint === 'string' && endpoint.trim()) {
-      return endpoint.trim().replace(/\/+$/, '')
-    }
-  } catch {
-    // Allow hermetic environments without etc/llm-backend.json to fall back to loopback default.
-  }
-  return 'http://127.0.0.1:8080'
-}
-
-function withBestEffortTimeout(parentSignal?: AbortSignal, timeoutMs = LLAMA_CPP_UNLOAD_TIMEOUT_MS): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs)
-  return parentSignal ? AbortSignal.any([parentSignal, timeout]) : timeout
-}
-
-/**
- * Best-effort pre-training GPU unload for local Unsloth LoRA jobs: queries `${endpoint}/models`
- * with a 5s timeout and sends `POST ${endpoint}/models/unload` for every model whose
- * `status.value` is `'loaded'` or `'loading'`. Non-fatal if `llama-server` is offline.
- */
-export async function unloadLoadedLlamaCppModelsForLocalTraining(options: {
-  endpoint?: string
-  signal?: AbortSignal
-  fetch?: FetchLike
-  timeoutMs?: number
-} = {}): Promise<string[]> {
-  options.signal?.throwIfAborted()
-  const endpoint = resolveLlamaCppEndpoint(options.endpoint)
-  const fetchImpl: FetchLike = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
-  const timeoutMs = options.timeoutMs ?? LLAMA_CPP_UNLOAD_TIMEOUT_MS
-
-  let payload: unknown
-  try {
-    const response = await fetchImpl(`${endpoint}/models`, {
-      method: 'GET',
-      signal: withBestEffortTimeout(options.signal, timeoutMs),
-    })
-    if (!response.ok) return []
-    payload = await response.json()
-  } catch (error) {
-    if (options.signal?.aborted) throw error
-    return []
-  }
-
-  const rawEntries = Array.isArray((payload as { data?: unknown })?.data)
-    ? (payload as { data: unknown[] }).data
-    : Array.isArray((payload as { models?: unknown })?.models)
-      ? (payload as { models: unknown[] }).models
-      : Array.isArray(payload)
-        ? payload
-        : []
-
-  const modelsToUnload = rawEntries
-    .filter((entry): entry is { id: string; status?: { value?: string } } => {
-      if (!entry || typeof entry !== 'object') return false
-      const record = entry as { id?: unknown; status?: { value?: unknown } }
-      if (typeof record.id !== 'string' || !record.id.trim()) return false
-      const state = record.status?.value
-      return state === 'loaded' || state === 'loading'
-    })
-    .map(entry => entry.id)
-
-  const unloaded: string[] = []
-  for (const modelId of modelsToUnload) {
-    options.signal?.throwIfAborted()
-    try {
-      const unloadResponse = await fetchImpl(`${endpoint}/models/unload`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: modelId }),
-        signal: withBestEffortTimeout(options.signal, timeoutMs),
-      })
-      if (unloadResponse.ok) {
-        unloaded.push(modelId)
-      }
-    } catch (error) {
-      if (options.signal?.aborted) throw error
-    }
-  }
-  return unloaded
-}
-
 /** Only the active, prerequisite-complete Sleep stage may request automatic admission. */
 export async function runAutomaticTrainingForSleep(username: string, sessionId: string, signal: AbortSignal,
   dependencies: {
@@ -1095,6 +1042,11 @@ export async function runAutomaticTrainingForSleep(username: string, sessionId: 
     systemctl?: SystemctlRunner
     llamaCppEndpoint?: string
     fetch?: FetchLike
+    queryCuda0FreeMiB?: Cuda0FreeVramQuery | null
+    vramReleaseTimeoutMs?: number
+    vramPollIntervalMs?: number
+    warmupRetryCount?: number
+    warmupRetryDelayMs?: number
     now?: () => number
   } = {},
 ): Promise<Record<string, unknown>> {
@@ -1119,28 +1071,65 @@ export async function runAutomaticTrainingForSleep(username: string, sessionId: 
   )
   if (!readiness.eligible) return { skipped: true, reason: readiness.blockers.join('; '), readiness }
   const automatic = { sessionId, cutoff: session.startedAt, deadline: new Date(now + input.config.maxRuntimeMinutes * 60_000).toISOString() }
-  if (input.config.method === 'local-lora' && input.config.trainingTarget === 'llama-cpp') {
-    await unloadLoadedLlamaCppModelsForLocalTraining({
-      endpoint: dependencies.llamaCppEndpoint,
-      signal,
-      fetch: dependencies.fetch,
-    })
+  const manageLocalLlamaCpp = input.config.method === 'local-lora' && input.config.trainingTarget === 'llama-cpp'
+  const useLiveHardwareVramProbe = manageLocalLlamaCpp
+    && dependencies.queryCuda0FreeMiB !== null
+    && (dependencies.queryCuda0FreeMiB !== undefined || (!dependencies.fetch && !dependencies.llamaCppEndpoint))
+  const vramProbe = dependencies.queryCuda0FreeMiB ?? (useLiveHardwareVramProbe ? defaultQueryCuda0FreeVramMiB : undefined)
+  let unloadedModels: string[] = []
+  let shouldWarmAfterRun = false
+
+  try {
+    if (manageLocalLlamaCpp) {
+      unloadedModels = await unloadLoadedLlamaCppModelsForLocalTraining({
+        endpoint: dependencies.llamaCppEndpoint,
+        signal,
+        fetch: dependencies.fetch,
+      })
+      shouldWarmAfterRun = unloadedModels.length > 0
+      if (unloadedModels.length > 0 || vramProbe) {
+        await waitForLlamaCppCuda0Release({
+          unloadedModels,
+          endpoint: dependencies.llamaCppEndpoint,
+          signal,
+          fetch: dependencies.fetch,
+          queryCuda0FreeMiB: vramProbe,
+          maxWaitMs: dependencies.vramReleaseTimeoutMs,
+          pollIntervalMs: dependencies.vramPollIntervalMs,
+        })
+      }
+    }
+    const launched = (dependencies.launch ?? launchTrainingJob)(username, automaticTrainingLaunchRequest(username, input.config), automatic)
+    if (!launched.success) throw new Error(launched.error)
+    await (dependencies.wait ?? waitForTrainingJob)(username, launched.pid, launched.runLabel, signal)
+    if (
+      input.config.autoActivateInSleep === true
+      && input.config.trainingTarget === 'llama-cpp'
+      && input.config.method !== 'fine-tune'
+    ) {
+      if (manageLocalLlamaCpp) shouldWarmAfterRun = true
+      return await (dependencies.promote ?? promoteSleepPersonaLoraCandidate)(username, launched.runLabel, {
+        modelsIniPath: dependencies.modelsIniPath,
+        systemctl: dependencies.systemctl,
+        now: dependencies.now,
+      })
+    }
+    return { trained: true, runLabel: launched.runLabel, activation: 'review-required' }
+  } finally {
+    if (manageLocalLlamaCpp && shouldWarmAfterRun && !signal.aborted) {
+      const targetModel = unloadedModels[0]
+        ?? mapCandidateBaseModelToLlamaPreset(input.config.baseModel)
+        ?? 'qwen4-35b-a3b'
+      await warmLlamaCppModelAfterLocalTraining({
+        model: targetModel,
+        endpoint: dependencies.llamaCppEndpoint,
+        signal,
+        fetch: dependencies.fetch,
+        retryCount: dependencies.warmupRetryCount ?? (dependencies.fetch || dependencies.llamaCppEndpoint ? 1 : 5),
+        retryDelayMs: dependencies.warmupRetryDelayMs ?? (dependencies.fetch || dependencies.llamaCppEndpoint ? 0 : 1_000),
+      })
+    }
   }
-  const launched = (dependencies.launch ?? launchTrainingJob)(username, automaticTrainingLaunchRequest(username, input.config), automatic)
-  if (!launched.success) throw new Error(launched.error)
-  await (dependencies.wait ?? waitForTrainingJob)(username, launched.pid, launched.runLabel, signal)
-  if (
-    input.config.autoActivateInSleep === true
-    && input.config.trainingTarget === 'llama-cpp'
-    && input.config.method !== 'fine-tune'
-  ) {
-    return await (dependencies.promote ?? promoteSleepPersonaLoraCandidate)(username, launched.runLabel, {
-      modelsIniPath: dependencies.modelsIniPath,
-      systemctl: dependencies.systemctl,
-      now: dependencies.now,
-    })
-  }
-  return { trained: true, runLabel: launched.runLabel, activation: 'review-required' }
 }
 
 // ---------------------------------------------------------------------------

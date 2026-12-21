@@ -17,6 +17,8 @@ import sys
 import time
 import traceback
 
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
 QUANTIZATIONS = {"q4_k_m", "q5_k_m", "q6_k", "q8_0", "f16", "bf16", "f32"}
 ALLOWED_OPTIMIZERS = {"adamw_torch", "adamw_torch_fused", "adamw_8bit", "paged_adamw_8bit", "paged_adamw_32bit", "sgd"}
 # Qwen4 GGUF base checkpoints merge linear-attention inputs (attn_qkv_gate, ssm_beta_alpha)
@@ -157,7 +159,26 @@ def ensure_chat_template(tokenizer, cfg, model_path=None, local_only=False):
     return tokenizer
 
 
+def is_local_gguf_packed(cfg):
+    return (
+        isinstance(cfg, dict)
+        and cfg.get("gguf_packed") is True
+        and isinstance(cfg.get("gguf_file"), str)
+        and bool(cfg["gguf_file"].strip())
+    )
+
+
+def enforce_local_gguf_cuda_pinning(cfg):
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    if is_local_gguf_packed(cfg):
+        os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+
+
 def use_local_files_only(cfg):
+    if isinstance(cfg, dict) and cfg.get("local_files_only") is True:
+        return True
+    if is_local_gguf_packed(cfg) and Path(cfg["gguf_file"]).is_file():
+        return True
     return is_offline() or has_complete_cached_base(cfg)
 
 
@@ -320,8 +341,33 @@ def validate_config(cfg):
     for name in ("load_in_4bit", "load_in_16bit"):
         if type(cfg.get(name)) is not bool:
             raise ValueError(f"{name} must be explicitly configured")
-    if cfg["load_in_4bit"] == cfg["load_in_16bit"]:
+    gguf_packed = cfg.get("gguf_packed", False)
+    if type(gguf_packed) is not bool:
+        raise ValueError("gguf_packed must be a boolean")
+    gguf_file = cfg.get("gguf_file")
+    if gguf_file is not None:
+        if (
+            not isinstance(gguf_file, str)
+            or not gguf_file.strip()
+            or len(gguf_file) > 1024
+            or gguf_file.startswith("-")
+            or CONTROL_CHARS_RE.search(gguf_file)
+            or ".." in Path(gguf_file).parts
+            or not gguf_file.strip().lower().endswith(".gguf")
+        ):
+            raise ValueError("gguf_file must be a safe non-empty .gguf file path")
+    if gguf_packed:
+        if mode != "lora":
+            raise ValueError("gguf_packed requires LoRA training mode")
+        if not isinstance(gguf_file, str) or not gguf_file.strip():
+            raise ValueError("gguf_packed=true requires gguf_file")
+        if cfg["load_in_4bit"] and cfg["load_in_16bit"]:
+            raise ValueError("load_in_4bit and load_in_16bit cannot both be true")
+    elif cfg["load_in_4bit"] == cfg["load_in_16bit"]:
         raise ValueError("Choose exactly one of load_in_4bit and load_in_16bit")
+    for bool_opt in ("offload_embedding", "local_files_only"):
+        if bool_opt in cfg and type(cfg[bool_opt]) is not bool:
+            raise ValueError(f"{bool_opt} must be a boolean")
     if mode != "lora" and cfg["load_in_4bit"]:
         raise ValueError("Full fine-tuning requires unquantized weights")
     if cfg.get("dtype", "bfloat16") not in ("bfloat16", "float16", "float32"):
@@ -498,7 +544,7 @@ def finite_loss(metrics):
 
 def artifact_files(output):
     output = Path(output)
-    names = ["adapter_config.json", "config.json", "tokenizer_config.json", "tokenizer.json",
+    names = ["adapter_config.json", "unsloth_gguf.json", "config.json", "tokenizer_config.json", "tokenizer.json",
              "tokenizer.model", "tiktoken.model", "spiece.model", "vocab.json", "vocab.txt", "merges.txt", "added_tokens.json",
              "special_tokens_map.json", "chat_template.jinja", "generation_config.json",
              "baseline-generation.json", "candidate-generation.json"]
@@ -542,6 +588,26 @@ def export_gguf(model, tokenizer, cfg, output):
                     local_files_only=True,
                     allow_patterns=["config.json", "generation_config.json", "tokenizer*", "tokenizer-compat/*", "chat_template*", "special_tokens_map.json", "vocab*", "merges.txt"],
                 ))
+            index_json = base / "model.safetensors.index.json"
+            missing_indexed_shards = False
+            if index_json.is_file():
+                try:
+                    weight_map = read_json(index_json).get("weight_map", {})
+                    missing_indexed_shards = any(not (base / shard).is_file() for shard in set(weight_map.values()))
+                except Exception:
+                    missing_indexed_shards = True
+            if missing_indexed_shards:
+                base_config_dir = conversion_dir / "base-config"
+                base_config_dir.mkdir(mode=0o700)
+                for item in base.iterdir():
+                    if item.name == "model.safetensors.index.json" or item.name.endswith((".safetensors", ".bin")):
+                        continue
+                    target = base_config_dir / item.name
+                    if item.is_dir():
+                        shutil.copytree(item, target)
+                    elif item.is_file():
+                        shutil.copy2(item, target)
+                base = base_config_dir
             preinstalled_source = Path(os.environ.get("LLAMA_CPP_SOURCE", "/workspace/llama.cpp-source"))
             source = preinstalled_source if (preinstalled_source / "convert_lora_to_gguf.py").is_file() else Path(LLAMA_CPP_DEFAULT_DIR).with_name("llama.cpp-source")
             converter = source / "convert_lora_to_gguf.py"
@@ -555,6 +621,11 @@ def export_gguf(model, tokenizer, cfg, output):
             subprocess.run([sys.executable, str(converter), str(output), "--base", str(base),
                             "--outtype", "f16", "--outfile", str(conversion_dir / "adapter.F16.gguf")], check=True)
             converted = gguf_artifact(conversion_dir, "f16")
+            if model is not None:
+                from unsloth.models.gguf_packed import fuse_hf_lora_gguf_halves
+                fused_count = fuse_hf_lora_gguf_halves(str(converted), model, sibling=False)
+                if fused_count:
+                    log("GGUF_FUSE", f"Fused {fused_count} split GGUF LoRA tensor pairs in {converted.name}")
             destination = Path(output) / "adapter.gguf"
         else:
             quantization = conversion["quantization_type"].lower()
@@ -570,9 +641,20 @@ def export_gguf(model, tokenizer, cfg, output):
 
 
 def load_runtime(cfg, model_path=None, training=False):
+    enforce_local_gguf_cuda_pinning(cfg)
+    packed_gguf = is_local_gguf_packed(cfg)
     local_only = use_local_files_only(cfg)
     if local_only:
         enable_offline_mode()
+    if packed_gguf:
+        gguf_path = Path(cfg["gguf_file"]).expanduser().resolve()
+        if not gguf_path.is_file():
+            raise FileNotFoundError(f"Configured gguf_file does not exist: {gguf_path}")
+        resolved_gguf_dir = str(gguf_path.parent)
+        resolved_gguf_name = gguf_path.name
+    else:
+        resolved_gguf_dir = None
+        resolved_gguf_name = None
     # Import Unsloth before Transformers/Torch as required by its supported API.
     from unsloth import FastModel
     import torch
@@ -581,16 +663,45 @@ def load_runtime(cfg, model_path=None, training=False):
     dtype = getattr(torch, cfg.get("dtype", "bfloat16"))
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         raise RuntimeError("This GPU does not support the configured bfloat16 training dtype")
-    adapter_path = model_path if model_path and cfg.get("training_mode", "lora") == "lora" else None
+    adapter_path = (
+        model_path
+        if model_path and not packed_gguf and cfg.get("training_mode", "lora") == "lora"
+        else None
+    )
+    extra_load_kwargs = {}
+    if local_only:
+        extra_load_kwargs["local_files_only"] = True
+    if packed_gguf:
+        extra_load_kwargs["gguf_file"] = resolved_gguf_name
+        extra_load_kwargs["gguf_packed"] = True
+        extra_load_kwargs["offload_embedding"] = bool(cfg.get("offload_embedding", True))
+        extra_load_kwargs["offload_layers"] = cfg.get("offload_layers", "auto")
+    elif isinstance(cfg.get("offload_embedding"), bool):
+        extra_load_kwargs["offload_embedding"] = cfg["offload_embedding"]
+    resolved_model_name = (
+        str(model_path) if (packed_gguf and model_path)
+        else resolved_gguf_dir if packed_gguf
+        else str(cfg["base_model"] if adapter_path else model_path or cfg["base_model"])
+    )
+    resolved_revision = (
+        None
+        if packed_gguf
+        else (cfg.get("base_model_revision") if model_path is None or adapter_path else None)
+    )
     model, tokenizer = FastModel.from_pretrained(
-        model_name=str(cfg["base_model"] if adapter_path else model_path or cfg["base_model"]),
-        revision=cfg.get("base_model_revision") if model_path is None or adapter_path else None,
+        model_name=resolved_model_name,
+        revision=resolved_revision,
         max_seq_length=cfg["max_seq_length"], dtype=dtype,
-        load_in_4bit=cfg["load_in_4bit"], load_in_16bit=cfg["load_in_16bit"],
+        load_in_4bit=False if packed_gguf else cfg["load_in_4bit"],
+        load_in_16bit=False if packed_gguf else cfg["load_in_16bit"],
         full_finetuning=training and cfg.get("training_mode", "lora") != "lora",
         use_gradient_checkpointing="unsloth", text_only=True,
-        **({"local_files_only": True} if local_only else {}),
+        **extra_load_kwargs,
     )
+    if packed_gguf and model_path and not training:
+        for param in model.parameters():
+            param.requires_grad_(False)
+        model.eval()
     if adapter_path:
         # Unsloth's adapter-path loader drops the base revision. Load the exact
         # base first, then attach the persisted adapter through PEFT.
@@ -664,7 +775,8 @@ def make_trainer(model, tokenizer, cfg, output, training, evaluation):
         metric_for_best_model="eval_loss" if development else None,
         greater_is_better=False if development else None,
         save_total_limit=cfg.get("save_total_limit", cfg["num_train_epochs"] if development else 1),
-        torch_compile=False, optim=cfg.get("optimizer", "adamw_torch"),
+        torch_compile=False, optim=cfg.get("optimizer", "adamw_8bit" if is_local_gguf_packed(cfg) else "adamw_torch"),
+        **({"bf16_full_eval": cfg.get("dtype", "bfloat16") == "bfloat16", "fp16_full_eval": cfg.get("dtype", "bfloat16") == "float16"} if is_local_gguf_packed(cfg) and not training else {}),
         seed=cfg.get("seed", 42), data_seed=cfg.get("seed", 42),
         report_to="none", remove_unused_columns=True,
     )
@@ -726,14 +838,18 @@ def pinned_base_artifacts(cfg):
     # Unsloth's Qwen4 frozen-table loader streams/binds ple_embedding.ngram_embedding shards without
     # copying all 128 GB onto GPU; hash every cached shard present on disk plus config & tokenizer metadata.
     cached_weights = {w for w in weights if (snapshot / w).is_file()}
-    if not cached_weights:
+    packed_gguf_path = Path(cfg["gguf_file"]).expanduser().resolve() if is_local_gguf_packed(cfg) else None
+    if not cached_weights and (packed_gguf_path is None or not packed_gguf_path.is_file()):
         raise ValueError(f"Pinned base model {cfg['base_model']}@{cfg['base_model_revision']} has no cached weight files")
     files = cached_weights | {"config.json"}
     files.update(name for name in (
         "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
         "tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json", "tokenizer-compat/chat_template.jinja",
     ) if (snapshot / name).is_file())
-    return {name: digest(snapshot / name) for name in sorted(files)}
+    artifacts = {name: digest(snapshot / name) for name in sorted(files)}
+    if not cached_weights and packed_gguf_path is not None:
+        artifacts[packed_gguf_path.name] = digest(packed_gguf_path)
+    return artifacts
 
 
 def evaluate_artifact(args, cfg):
@@ -891,6 +1007,7 @@ def main():
     if not args.config or not args.output:
         parser.error("Training and artifact evaluation require --config and --output")
     cfg = validate_config(read_json(args.config))
+    enforce_local_gguf_cuda_pinning(cfg)
     if args.evaluate_artifact:
         if args.validate_only or not args.eval_data or not (Path(args.output) / "training-result.json").is_file():
             parser.error("Artifact evaluation requires an existing candidate and --eval-data")

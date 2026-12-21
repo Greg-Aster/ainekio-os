@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import { registerProfileStorageConfigGetter } from './path-builder.js'
 import {
   DEFAULT_AUTOMATIC_TRAINING_CONFIG,
+  MIN_LOCAL_TRAINING_CUDA0_FREE_MIB,
   automaticTrainingLaunchRequest,
   buildAnchorMixedDataset,
   evaluateAutomaticTrainingReadiness,
@@ -25,6 +26,8 @@ import {
   saveAutomaticTrainingConfig,
   unloadLoadedLlamaCppModelsForLocalTraining,
   verifyImmutableBenchmarkIntegrity,
+  waitForLlamaCppCuda0Release,
+  warmLlamaCppModelAfterLocalTraining,
 } from './training-automation.js'
 import {
   extractVerifiedToolLoopTrajectories,
@@ -1179,20 +1182,28 @@ test('promoteSleepPersonaLoraCandidate preserves multi-GPU device and split-mode
   )
 })
 
-test('local-lora training unloads loaded/loading llama-server models before launch, stays non-fatal when offline, and skips remote/ollama jobs', async t => {
+test('local-lora training unloads CUDA0 llama-server models, preserves CUDA1 models, confirms VRAM release, and hot-reloads in finally', async t => {
   const events: string[] = []
   const unloadedModels: string[] = []
+  const loadedModels: string[] = []
+  const initialModelStates = () => new Map<string, { value: string; preset?: string }>([
+    ['qwen4-35b-a3b', { value: 'loaded', preset: 'device = CUDA0\nsplit-mode = none' }],
+    ['environment-0.8b-base', { value: 'loaded', preset: 'device = CUDA1\nsplit-mode = none' }],
+    ['qwen3-embedding-0.6b', { value: 'loaded', preset: 'device = CUDA1\nsplit-mode = none' }],
+    ['qwen3.5:9b', { value: 'loading' }],
+    ['idle-model', { value: 'unloaded' }],
+  ])
+  let modelStates = initialModelStates()
 
   const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/models') {
       events.push('GET /models')
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({
-        data: [
-          { id: 'qwen4-35b-a3b', status: { value: 'loaded' } },
-          { id: 'qwen3-embedding-0.6b', status: { value: 'unloaded' } },
-          { id: 'qwen3.5:9b', status: { value: 'loading' } },
-        ],
+        data: [...modelStates.entries()].map(([id, state]) => ({
+          id,
+          status: { value: state.value, ...(state.preset ? { preset: state.preset } : {}) },
+        })),
       }))
       return
     }
@@ -1201,7 +1212,25 @@ test('local-lora training unloads loaded/loading llama-server models before laun
       for await (const chunk of req) raw += chunk
       const parsed = JSON.parse(raw) as { model?: string }
       events.push(`POST /models/unload:${parsed.model}`)
-      if (typeof parsed.model === 'string') unloadedModels.push(parsed.model)
+      if (typeof parsed.model === 'string') {
+        unloadedModels.push(parsed.model)
+        const prev = modelStates.get(parsed.model)
+        modelStates.set(parsed.model, { value: 'unloaded', ...(prev?.preset ? { preset: prev.preset } : {}) })
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ success: true }))
+      return
+    }
+    if (req.method === 'POST' && req.url === '/models/load') {
+      let raw = ''
+      for await (const chunk of req) raw += chunk
+      const parsed = JSON.parse(raw) as { model?: string }
+      events.push(`POST /models/load:${parsed.model}`)
+      if (typeof parsed.model === 'string') {
+        loadedModels.push(parsed.model)
+        const prev = modelStates.get(parsed.model)
+        modelStates.set(parsed.model, { value: 'loaded', ...(prev?.preset ? { preset: prev.preset } : {}) })
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ success: true }))
       return
@@ -1240,12 +1269,23 @@ test('local-lora training unloads loaded/loading llama-server models before laun
     }
   }
 
-  // 1) local-lora + llama-cpp unloads loaded & loading models before launch, skipping unloaded models
+  // 1) local-lora + llama-cpp unloads CUDA0 models, preserves CUDA1 models, polls CUDA0 free VRAM >= 14.5 GiB, and warms in finally
   const controller = new AbortController()
+  const vramSamples = [8_192, MIN_LOCAL_TRAINING_CUDA0_FREE_MIB + 512]
+  let vramIdx = 0
   await runAutomaticTrainingForSleep('unload-fixture', session.id, controller.signal, {
     sleep: () => ({ currentSession: session }) as any,
     runtime: () => ({
-      config: { ...DEFAULT_AUTOMATIC_TRAINING_CONFIG, enabled: true, method: 'local-lora', trainingTarget: 'llama-cpp' },
+      config: {
+        ...DEFAULT_AUTOMATIC_TRAINING_CONFIG,
+        enabled: true,
+        method: 'local-lora',
+        trainingTarget: 'llama-cpp',
+        baseModel: 'unsloth/Qwen4-35B-A3B',
+        ggufFile: '/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf',
+        ggufPacked: true,
+        offloadEmbedding: true,
+      },
       selection: selection(),
       history: { assignments: {}, completedSampleIds: [] },
       runs: [],
@@ -1254,17 +1294,111 @@ test('local-lora training unloads loaded/loading llama-server models before laun
       unconfirmedCleanup: [],
     }) as any,
     llamaCppEndpoint: endpoint,
+    queryCuda0FreeMiB: async () => vramSamples[Math.min(vramIdx++, vramSamples.length - 1)]!,
+    vramPollIntervalMs: 5,
     launch: makeLaunch(),
     wait: async () => {},
     now: () => Date.parse('2026-12-15T01:05:00.000Z'),
   })
   assert.deepEqual(unloadedModels, ['qwen4-35b-a3b', 'qwen3.5:9b'])
+  assert.equal(modelStates.get('environment-0.8b-base')?.value, 'loaded')
+  assert.equal(modelStates.get('qwen3-embedding-0.6b')?.value, 'loaded')
+  assert.deepEqual(loadedModels, ['qwen4-35b-a3b'])
   assert.deepEqual(events, [
     'GET /models',
     'POST /models/unload:qwen4-35b-a3b',
     'POST /models/unload:qwen3.5:9b',
+    'GET /models',
+    'GET /models',
     'launch',
+    'POST /models/load:qwen4-35b-a3b',
   ])
+
+  // 1b) try / finally still hot-reloads qwen4-35b-a3b when training or promotion throws
+  events.length = 0
+  unloadedModels.length = 0
+  loadedModels.length = 0
+  modelStates = initialModelStates()
+  await assert.rejects(
+    () => runAutomaticTrainingForSleep('unload-fixture', session.id, controller.signal, {
+      sleep: () => ({ currentSession: session }) as any,
+      runtime: () => ({
+        config: {
+          ...DEFAULT_AUTOMATIC_TRAINING_CONFIG,
+          enabled: true,
+          method: 'local-lora',
+          trainingTarget: 'llama-cpp',
+          autoActivateInSleep: true,
+          baseModel: 'unsloth/Qwen4-35B-A3B',
+        },
+        selection: selection(),
+        history: { assignments: {}, completedSampleIds: [] },
+        runs: [],
+        runningProcesses: [],
+        remoteCredentialsConfigured: false,
+        unconfirmedCleanup: [],
+      }) as any,
+      llamaCppEndpoint: endpoint,
+      queryCuda0FreeMiB: async () => 15_360,
+      launch: makeLaunch(),
+      wait: async () => { throw new Error('Simulated trainer crash') },
+      now: () => Date.parse('2026-12-15T01:05:00.000Z'),
+    }),
+    /Simulated trainer crash/,
+  )
+  assert.deepEqual(loadedModels, ['qwen4-35b-a3b'])
+  assert.equal(events.at(-1), 'POST /models/load:qwen4-35b-a3b')
+
+  // 1c) waitForLlamaCppCuda0Release fails closed when CUDA0 VRAM remains below 14.5 GiB past deadline
+  await assert.rejects(
+    () => waitForLlamaCppCuda0Release({
+      unloadedModels: [],
+      endpoint,
+      queryCuda0FreeMiB: async () => 4_096,
+      maxWaitMs: 15,
+      pollIntervalMs: 5,
+    }),
+    /CUDA0 free VRAM \(4096 MiB\) did not reach 14848 MiB/,
+  )
+
+  // 1d) parseAutomaticTrainingConfig + automaticTrainingLaunchRequest propagate gguf_packed settings
+  const parsedPacked = parseAutomaticTrainingConfig({
+    ...DEFAULT_AUTOMATIC_TRAINING_CONFIG,
+    enabled: true,
+    method: 'local-lora',
+    trainingTarget: 'llama-cpp',
+    baseModel: 'unsloth/Qwen4-35B-A3B',
+    ggufFile: '/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf',
+    ggufPacked: true,
+    offloadEmbedding: true,
+    localFilesOnly: true,
+  })
+  assert.equal(parsedPacked.ggufFile, '/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf')
+  assert.equal(parsedPacked.ggufPacked, true)
+  assert.equal(parsedPacked.offloadEmbedding, true)
+  assert.equal(parsedPacked.localFilesOnly, true)
+  const launchReq = automaticTrainingLaunchRequest('unload-fixture', parsedPacked)
+  assert.equal(launchReq.trainingConfig.gguf_file, '/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf')
+  assert.equal(launchReq.trainingConfig.gguf_packed, true)
+  assert.equal(launchReq.trainingConfig.offload_embedding, true)
+  assert.equal(launchReq.trainingConfig.local_files_only, true)
+
+  // 1e) warmLlamaCppModelAfterLocalTraining falls back to 1-token chat wakeup on 404 /models/load
+  let chatPinged = false
+  const warmed = await warmLlamaCppModelAfterLocalTraining({
+    model: 'qwen4-35b-a3b',
+    endpoint,
+    fetch: async (url) => {
+      if (url.endsWith('/models/load')) return new Response('Not Found', { status: 404 })
+      if (url.endsWith('/v1/chat/completions')) {
+        chatPinged = true
+        return new Response(JSON.stringify({ id: 'wakeup' }), { status: 200 })
+      }
+      return new Response('Not Found', { status: 404 })
+    },
+  })
+  assert.equal(warmed, true)
+  assert.equal(chatPinged, true)
 
   // 2) remote-lora and ollama targets must NOT query or unload llama-server
   events.length = 0

@@ -92,6 +92,21 @@ export function buildCliTrainingConfig(
 
 const execFileAsync = promisify(execFile)
 const LLAMA_CPP_USER_SERVICE = 'llama-cpp.service'
+const MIN_LOCAL_TRAINING_CUDA0_FREE_MIB = 14_848
+
+async function queryCuda0FreeVramMiB(): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      'nvidia-smi',
+      ['--query-gpu=memory.free', '--format=csv,noheader,nounits', '-i', '0'],
+      { timeout: 5_000 },
+    )
+    const freeMiB = Number(stdout.trim().split('\n')[0]?.trim())
+    return Number.isFinite(freeMiB) ? freeMiB : null
+  } catch {
+    return null
+  }
+}
 
 async function getLlamaCppServiceState(): Promise<string> {
   try {
@@ -116,11 +131,14 @@ export async function runLocalTraining(options: {
 
   let stoppedLlamaCppService = false
   if (process.env.METAHUMAN_SKIP_SERVICE_STOP !== '1') {
-    const serviceState = await getLlamaCppServiceState()
-    if (serviceState === 'active' || serviceState === 'activating') {
-      console.log(`[full-cycle] Stopping ${LLAMA_CPP_USER_SERVICE} (${serviceState}) to free VRAM for local training`)
-      await execFileAsync('systemctl', ['--user', 'stop', LLAMA_CPP_USER_SERVICE], { timeout: 30_000 })
-      stoppedLlamaCppService = true
+    const freeMiB = await queryCuda0FreeVramMiB()
+    if (freeMiB === null || freeMiB < MIN_LOCAL_TRAINING_CUDA0_FREE_MIB) {
+      const serviceState = await getLlamaCppServiceState()
+      if (serviceState === 'active' || serviceState === 'activating') {
+        console.log(`[full-cycle] Stopping ${LLAMA_CPP_USER_SERVICE} (${serviceState}) to free VRAM for local training`)
+        await execFileAsync('systemctl', ['--user', 'stop', LLAMA_CPP_USER_SERVICE], { timeout: 30_000 })
+        stoppedLlamaCppService = true
+      }
     }
   }
 
@@ -136,6 +154,8 @@ export async function runLocalTraining(options: {
       stdio: 'inherit',
       env: {
         ...childEnv,
+        CUDA_DEVICE_ORDER: 'PCI_BUS_ID',
+        CUDA_VISIBLE_DEVICES: childEnv.CUDA_VISIBLE_DEVICES ?? '0',
         PYTHONUNBUFFERED: '1',
         UNSLOTH_SKIP_SYSTEM_INSTALL: '1',
         UNSLOTH_CE_LOSS_N_CHUNKS: childEnv.UNSLOTH_CE_LOSS_N_CHUNKS ?? '16',

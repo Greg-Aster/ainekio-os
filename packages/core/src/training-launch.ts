@@ -34,32 +34,12 @@ export type { TrainingTarget } from './training-schema.js'
 
 const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const LAUNCH_CONFIG_KEYS = new Set([
-  'base_model',
-  'base_model_revision',
-  'num_train_epochs',
-  'max_samples',
-  'monthly_training',
-  'days_recent',
-  'old_samples',
-  'lora_rank',
-  'lora_alpha',
-  'learning_rate',
-  'per_device_train_batch_size',
-  'gradient_accumulation_steps',
-  'max_seq_length',
-  'quantization',
-  'skipGguf',
-  'load_in_4bit',
-  'mode_filter',
+  'base_model', 'base_model_revision', 'num_train_epochs', 'max_samples', 'monthly_training', 'days_recent', 'old_samples',
+  'lora_rank', 'lora_alpha', 'learning_rate', 'per_device_train_batch_size', 'gradient_accumulation_steps', 'max_seq_length',
+  'quantization', 'skipGguf', 'load_in_4bit', 'mode_filter', 'gguf_file', 'gguf_packed', 'offload_embedding', 'local_files_only',
 ])
 const LAUNCH_REQUEST_KEYS = new Set([
-  'method',
-  'trainingTarget',
-  'runpodConfig',
-  'trainingConfig',
-  'reviewedDataset',
-  'generationEvaluation',
-  'advancedSettings',
+  'method', 'trainingTarget', 'runpodConfig', 'trainingConfig', 'reviewedDataset', 'generationEvaluation', 'advancedSettings',
 ])
 const RUNPOD_CONFIG_KEYS = new Set(['apiKey', 'templateId', 'gpuType'])
 const ADVANCED_SETTINGS_KEYS = new Set(['enableS3Upload', 'enablePreprocessing'])
@@ -165,6 +145,10 @@ export interface TrainingLaunchConfig {
   skipGguf?: boolean
   load_in_4bit?: boolean
   mode_filter?: CognitiveMode
+  gguf_file?: string
+  gguf_packed?: boolean
+  offload_embedding?: boolean
+  local_files_only?: boolean
 }
 
 export interface TrainingLaunchRequest {
@@ -358,25 +342,36 @@ function validateReviewedDatasetShape(value: unknown): string | null {
   return null
 }
 
+function validateGgufFile(value: unknown): string | null {
+  if (value === undefined) return null
+  if (typeof value !== 'string' || !value.trim() || value.length > 1024) return 'gguf_file must be a non-empty .gguf path'
+  const trimmed = value.trim()
+  if (value !== trimmed || CONTROL_CHARS_PATTERN.test(value) || value.startsWith('-')
+      || value.split(/[\\/]+/).includes('..') || !trimmed.toLowerCase().endsWith('.gguf')) {
+    return 'gguf_file contains an invalid .gguf path'
+  }
+  return null
+}
+
 function pickTrainingLaunchConfig(config: TrainingLaunchConfig): TrainingLaunchConfig {
   return {
     base_model: config.base_model,
     ...(config.base_model_revision !== undefined ? { base_model_revision: config.base_model_revision } : {}),
-    num_train_epochs: config.num_train_epochs,
-    max_samples: config.max_samples,
+    num_train_epochs: config.num_train_epochs, max_samples: config.max_samples,
     ...(config.monthly_training !== undefined ? { monthly_training: config.monthly_training } : {}),
     ...(config.days_recent !== undefined ? { days_recent: config.days_recent } : {}),
     ...(config.old_samples !== undefined ? { old_samples: config.old_samples } : {}),
-    lora_rank: config.lora_rank,
-    lora_alpha: config.lora_alpha,
-    learning_rate: config.learning_rate,
+    lora_rank: config.lora_rank, lora_alpha: config.lora_alpha, learning_rate: config.learning_rate,
     per_device_train_batch_size: config.per_device_train_batch_size,
     gradient_accumulation_steps: config.gradient_accumulation_steps,
-    max_seq_length: config.max_seq_length,
-    quantization: config.quantization,
+    max_seq_length: config.max_seq_length, quantization: config.quantization,
     ...(config.skipGguf !== undefined ? { skipGguf: config.skipGguf } : {}),
     ...(config.load_in_4bit !== undefined ? { load_in_4bit: config.load_in_4bit } : {}),
     ...(config.mode_filter !== undefined ? { mode_filter: config.mode_filter } : {}),
+    ...(config.gguf_file !== undefined ? { gguf_file: config.gguf_file } : {}),
+    ...(config.gguf_packed !== undefined ? { gguf_packed: config.gguf_packed } : {}),
+    ...(config.offload_embedding !== undefined ? { offload_embedding: config.offload_embedding } : {}),
+    ...(config.local_files_only !== undefined ? { local_files_only: config.local_files_only } : {}),
   }
 }
 
@@ -386,16 +381,10 @@ function cloneGenerationEvaluation(
   return {
     cases: evaluation.cases.map(item => ({
       id: item.id,
-      messages: item.messages.map(message => ({
-        role: message.role,
-        content: message.content,
-      })),
+      messages: item.messages.map(message => ({ role: message.role, content: message.content })),
     })),
-    maxNewTokens: evaluation.maxNewTokens,
-    temperature: evaluation.temperature,
-    topP: evaluation.topP,
-    topK: evaluation.topK,
-    repeatPenalty: evaluation.repeatPenalty,
+    maxNewTokens: evaluation.maxNewTokens, temperature: evaluation.temperature,
+    topP: evaluation.topP, topK: evaluation.topK, repeatPenalty: evaluation.repeatPenalty,
   }
 }
 
@@ -453,6 +442,12 @@ export function validateTrainingLaunchConfig(value: unknown): string | null {
   }
   if (config.load_in_4bit !== undefined && typeof config.load_in_4bit !== 'boolean') return 'load_in_4bit must be a boolean'
   if (config.mode_filter !== undefined && !['dual', 'agent', 'emulation', 'environment'].includes(String(config.mode_filter))) return 'mode_filter is invalid'
+  const ggufFileError = validateGgufFile(config.gguf_file)
+  if (ggufFileError) return ggufFileError
+  if (config.gguf_packed !== undefined && typeof config.gguf_packed !== 'boolean') return 'gguf_packed must be a boolean'
+  if (config.gguf_packed === true && !nonEmptyString(config.gguf_file)) return 'gguf_packed requires gguf_file'
+  if (config.offload_embedding !== undefined && typeof config.offload_embedding !== 'boolean') return 'offload_embedding must be a boolean'
+  if (config.local_files_only !== undefined && typeof config.local_files_only !== 'boolean') return 'local_files_only must be a boolean'
   if (config.monthly_training !== undefined && typeof config.monthly_training !== 'boolean') {
     return 'monthly_training must be a boolean'
   }
@@ -495,7 +490,7 @@ export function validateTrainingLaunchRequest(value: unknown): string | null {
   const config = request.trainingConfig as TrainingLaunchConfig
   if (config.skipGguf === true) return 'Training candidate serving review requires GGUF export'
   if (method !== 'fine-tune' && (!config.lora_rank || !config.lora_alpha)) return 'LoRA rank and alpha must be positive for LoRA training'
-  if (method === 'fine-tune' && config.load_in_4bit) return 'Full fine-tuning requires unquantized training weights'
+  if (method === 'fine-tune' && (config.load_in_4bit || config.gguf_packed)) return 'Full fine-tuning requires unquantized training weights'
 
   const runpodError = validateRunpodConfig(request.runpodConfig, method === 'remote-lora' || method === 'fine-tune')
   if (runpodError) return runpodError
@@ -537,23 +532,18 @@ export function trainingLaunchConfigForProfile(
     ...(baseChangedWithoutExplicitRevision ? { base_model_revision: undefined } : {}),
   }
   const selected = pickTrainingLaunchConfig({
-    base_model: effective.base_model as string,
-    base_model_revision: effective.base_model_revision as string | undefined,
-    num_train_epochs: effective.num_train_epochs as number,
-    max_samples: effective.max_samples as number | null,
-    monthly_training: effective.monthly_training as boolean | undefined,
-    days_recent: effective.days_recent as number | undefined,
-    old_samples: effective.old_samples as number | undefined,
-    lora_rank: effective.lora_rank as number,
-    lora_alpha: effective.lora_alpha as number,
-    learning_rate: effective.learning_rate as number,
+    base_model: effective.base_model as string, base_model_revision: effective.base_model_revision as string | undefined,
+    num_train_epochs: effective.num_train_epochs as number, max_samples: effective.max_samples as number | null,
+    monthly_training: effective.monthly_training as boolean | undefined, days_recent: effective.days_recent as number | undefined,
+    old_samples: effective.old_samples as number | undefined, lora_rank: effective.lora_rank as number,
+    lora_alpha: effective.lora_alpha as number, learning_rate: effective.learning_rate as number,
     per_device_train_batch_size: effective.per_device_train_batch_size as number,
     gradient_accumulation_steps: effective.gradient_accumulation_steps as number,
-    max_seq_length: effective.max_seq_length as number,
-    quantization: effective.quantization as string,
-    skipGguf: effective.skipGguf as boolean | undefined,
-    load_in_4bit: effective.load_in_4bit as boolean | undefined,
-    mode_filter: effective.mode_filter as CognitiveMode | undefined,
+    max_seq_length: effective.max_seq_length as number, quantization: effective.quantization as string,
+    skipGguf: effective.skipGguf as boolean | undefined, load_in_4bit: effective.load_in_4bit as boolean | undefined,
+    mode_filter: effective.mode_filter as CognitiveMode | undefined, gguf_file: effective.gguf_file as string | undefined,
+    gguf_packed: effective.gguf_packed as boolean | undefined, offload_embedding: effective.offload_embedding as boolean | undefined,
+    local_files_only: effective.local_files_only as boolean | undefined,
   })
   const error = validateTrainingLaunchConfig(selected)
   if (error) throw new Error(`Profile training configuration is not launchable: ${error}`)
@@ -582,7 +572,8 @@ export function buildTrainingEngineConfig(request: TrainingLaunchRequest, profil
   if (error) throw new Error(error)
   const config = pickTrainingLaunchConfig(request.trainingConfig)
   const dtype = Object.hasOwn(profile, 'dtype') ? profile.dtype : 'bfloat16'
-  const optimizer = Object.hasOwn(profile, 'optimizer') ? profile.optimizer : 'adamw_torch'
+  const packedGguf = config.gguf_packed === true
+  const optimizer = Object.hasOwn(profile, 'optimizer') ? profile.optimizer : (packedGguf ? 'adamw_8bit' : 'adamw_torch')
   const dropout = Object.hasOwn(profile, 'lora_dropout') ? profile.lora_dropout : 0
   if (!['bfloat16', 'float16'].includes(String(dtype))) throw new Error('Training dtype must be bfloat16 or float16')
   if (!['adamw_torch', 'adamw_8bit'].includes(String(optimizer))) throw new Error('Training optimizer must be adamw_torch or adamw_8bit')
@@ -608,20 +599,20 @@ export function buildTrainingEngineConfig(request: TrainingLaunchRequest, profil
   const engineConfig: Record<string, unknown> = {
     base_model: config.base_model,
     ...(config.base_model_revision !== undefined ? { base_model_revision: config.base_model_revision } : {}),
-    num_train_epochs: config.num_train_epochs,
-    max_samples: config.max_samples,
+    num_train_epochs: config.num_train_epochs, max_samples: config.max_samples,
     ...(config.monthly_training !== undefined ? { monthly_training: config.monthly_training } : {}),
     ...(config.days_recent !== undefined ? { days_recent: config.days_recent } : {}),
     ...(config.old_samples !== undefined ? { old_samples: config.old_samples } : {}),
-    lora_rank: config.lora_rank,
-    lora_alpha: config.lora_alpha,
-    learning_rate: config.learning_rate,
+    lora_rank: config.lora_rank, lora_alpha: config.lora_alpha, learning_rate: config.learning_rate,
     per_device_train_batch_size: config.per_device_train_batch_size,
     gradient_accumulation_steps: config.gradient_accumulation_steps,
-    max_seq_length: config.max_seq_length,
-    quantization: config.quantization,
+    max_seq_length: config.max_seq_length, quantization: config.quantization,
     ...(config.skipGguf !== undefined ? { skipGguf: config.skipGguf } : {}),
     ...(config.mode_filter !== undefined ? { mode_filter: config.mode_filter } : {}),
+    ...(config.gguf_file !== undefined ? { gguf_file: config.gguf_file } : {}),
+    ...(config.gguf_packed !== undefined ? { gguf_packed: config.gguf_packed } : {}),
+    ...(config.offload_embedding !== undefined ? { offload_embedding: config.offload_embedding } : {}),
+    ...(config.local_files_only !== undefined ? { local_files_only: config.local_files_only } : (packedGguf ? { local_files_only: true } : {})),
     training_mode: request.method === 'fine-tune' ? 'full_finetune' : 'lora',
     trainingTarget: request.trainingTarget ?? 'llama-cpp',
     data,
@@ -630,8 +621,8 @@ export function buildTrainingEngineConfig(request: TrainingLaunchRequest, profil
     dtype,
     optimizer,
     lora_dropout: dropout,
-    load_in_4bit: config.load_in_4bit === true,
-    load_in_16bit: config.load_in_4bit !== true,
+    load_in_4bit: packedGguf ? false : config.load_in_4bit === true,
+    load_in_16bit: packedGguf ? false : config.load_in_4bit !== true,
     chat_template: 'native',
     train_on_responses_only: true,
     gguf_conversion: {
@@ -867,6 +858,13 @@ function admitTrainingJob(username: string, request: TrainingLaunchRequest, auto
         ...resolvedRequest,
         ...(runpodConfig ? { runpodConfig } : {}),
       }),
+      ...(method === 'local-lora'
+        ? {
+            CUDA_DEVICE_ORDER: 'PCI_BUS_ID',
+            ...(launchConfig.gguf_packed === true ? { CUDA_VISIBLE_DEVICES: inheritedEnv.CUDA_VISIBLE_DEVICES || '0' } : {}),
+            ...(automatic && trainingTarget === 'llama-cpp' ? { METAHUMAN_SKIP_SERVICE_STOP: '1' } : {}),
+          }
+        : {}),
       METAHUMAN_TRAINING_CONFIG_PATH: engineConfigPath,
       METAHUMAN_TRAINING_RUN_LABEL: timestamp,
     }
