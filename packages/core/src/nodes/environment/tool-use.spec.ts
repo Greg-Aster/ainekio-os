@@ -4324,3 +4324,145 @@ test('autonomy tool-free Case A routes unvoiced deliberation to inner thought in
   assert.equal(parsedTool.live_body_events[0].kind, 'rapid_movement')
   assert.equal(parsedTool.live_body_events[0].rotation_dps, 190.94)
 })
+
+test('delegate_operator(background_agent) gates duplicate in-flight jobs and blocks autonomous unchanged-evidence rumination bypasses', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { getBufferPathForUser, loadBufferForUser: readBuf } = await import('../../conversation-buffer.js')
+  const username = 'bg-gov-gate-owner'
+  resetUsersDb()
+  createUser(username, 'fixture-password', 'owner')
+  for (const agentDir of ['inner-curiosity', 'daydreamer']) {
+    const cliFile = path.join(root, 'brain', 'agents', agentDir, 'cli.ts')
+    fs.mkdirSync(path.dirname(cliFile), { recursive: true })
+    fs.writeFileSync(cliFile, '// fixture\n')
+  }
+
+  const bufPath = getBufferPathForUser(username, 'conversation')
+  fs.mkdirSync(path.dirname(bufPath), { recursive: true })
+  const initialBuf = readBuf(username, 'conversation')
+  const userTurnMs = Date.now() - 120_000
+  initialBuf.messages.push({
+    role: 'user',
+    content: 'Quiet afternoon.',
+    timestamp: userTurnMs,
+  } as any)
+  initialBuf.lastUpdated = new Date(userTurnMs).toISOString()
+  fs.writeFileSync(bufPath, JSON.stringify(initialBuf, null, 2))
+
+  const dispatchBg = async (
+    origin: 'human' | 'autonomy',
+    toolCalls: Array<{ id: string; agent_id: string; request: string }>,
+    executionId = 'exec-bg-caller',
+  ) => {
+    const dispatched: any[] = []
+    const out = await embodiedToolDispatchNode.execute(
+      {
+        origin,
+        instruction: origin === 'human' ? 'run helper' : 'autonomous turn',
+        toolCalls: toolCalls.map(tc => ({
+          id: tc.id,
+          type: 'function',
+          function: {
+            name: 'delegate_operator',
+            arguments: JSON.stringify({ target: 'background_agent', agent_id: tc.agent_id, request: tc.request }),
+          },
+        })),
+      },
+      {
+        username,
+        userId: username,
+        graphExecution: {
+          executionId,
+          occurrenceId: `${executionId}-occ`,
+          dispatch: (intent: any) => {
+            dispatched.push(intent)
+            return { effectId: `eff-bg-${dispatched.length}` }
+          },
+        } as any,
+      },
+      {},
+    )
+    return { out, dispatched }
+  }
+
+  // 1. In-flight background agent is rejected across both human and autonomy turns, and same-batch duplicates do not stack
+  const queuedInner = manager.enqueue({
+    type: 'generic',
+    handler: 'agent.inner-curiosity',
+    source: 'autonomy',
+    username,
+    input: { agentId: 'inner-curiosity', usesLLM: true },
+    metadata: { selectedAgent: 'inner-curiosity', producer: 'robot-autonomy-controller' },
+    maxAttempts: 1,
+  })
+  try {
+    await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+      for (const turnOrigin of ['human', 'autonomy'] as const) {
+        const res = await dispatchBg(turnOrigin, [
+          { id: `tc-inflight-${turnOrigin}`, agent_id: 'inner-curiosity', request: 'ask another private question' },
+        ])
+        assert.equal(res.dispatched.length, 0)
+        assert.equal(res.out.dispatchState.pendingItems[0].immediateResult?.admitted, false)
+        assert.equal(res.out.dispatchState.pendingItems[0].immediateResult?.reason, 'in_flight')
+      }
+
+      const batchDup = await dispatchBg('human', [
+        { id: 'tc-batch-1', agent_id: 'daydreamer', request: 'first daydream' },
+        { id: 'tc-batch-2', agent_id: 'daydreamer', request: 'duplicate daydream in same step' },
+      ])
+      assert.equal(batchDup.dispatched.length, 1, 'Only first daydreamer call in batch may dispatch')
+      assert.equal(batchDup.out.dispatchState.pendingItems[0].immediateResult?.admitted, true)
+      assert.equal(batchDup.out.dispatchState.pendingItems[1].immediateResult?.admitted, false)
+      assert.equal(batchDup.out.dispatchState.pendingItems[1].immediateResult?.reason, 'in_flight')
+    })
+  } finally {
+    manager.cancel(queuedInner.id, 'test cleanup')
+  }
+
+  // 2. Completed inner-curiosity run after latest external evidence saturates autonomous delegate_operator
+  //    while leaving fresh daydreamer admissible and allowing explicit human requests when not in-flight
+  const store = openExecutionStore(username)
+  try {
+    const completedAtMs = Date.now() - 20_000
+    const entered = store.enter(
+      username,
+      {
+        graphId: 'Unified Curiosity Workflow',
+        graphHash: 'fixture',
+        runtimeVersion: '1',
+        checkpointSchemaVersion: 1,
+        nodeVersions: {},
+      },
+      'fixture-inner-curiosity-1',
+      { context: { curiosityMode: 'inner' } },
+    )
+    store.stmt('UPDATE executions SET status = ?, updated_at = ? WHERE execution_id = ?').run(
+      'completed',
+      completedAtMs,
+      entered.executionId,
+    )
+  } finally {
+    store.close()
+  }
+
+  await withUserContext({ username, userId: username, role: 'owner' }, async () => {
+    const autoSaturated = await dispatchBg('autonomy', [
+      { id: 'tc-sat-inner', agent_id: 'inner-curiosity', request: 'ruminate again on unchanged room' },
+    ])
+    assert.equal(autoSaturated.dispatched.length, 0, 'Autonomous Environment Mode must not bypass saturated_unchanged_evidence')
+    assert.equal(autoSaturated.out.dispatchState.pendingItems[0].immediateResult?.admitted, false)
+    assert.equal(autoSaturated.out.dispatchState.pendingItems[0].immediateResult?.reason, 'saturated_unchanged_evidence')
+
+    const autoFreshDaydream = await dispatchBg('autonomy', [
+      { id: 'tc-fresh-daydream', agent_id: 'daydreamer', request: 'gentle waking daydream' },
+    ])
+    assert.equal(autoFreshDaydream.dispatched.length, 1, 'Unsaturated enrichment agent remains admissible')
+    assert.equal(autoFreshDaydream.out.dispatchState.pendingItems[0].immediateResult?.admitted, true)
+
+    const humanExplicit = await dispatchBg('human', [
+      { id: 'tc-human-inner', agent_id: 'inner-curiosity', request: 'explicitly requested inner curiosity' },
+    ])
+    assert.equal(humanExplicit.dispatched.length, 1, 'Explicit human request is not blocked by autonomous saturation')
+    assert.equal(humanExplicit.out.dispatchState.pendingItems[0].immediateResult?.admitted, true)
+  })
+})

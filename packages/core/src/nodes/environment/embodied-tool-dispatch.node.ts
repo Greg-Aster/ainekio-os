@@ -53,11 +53,19 @@ import type {
 import { summarizeDepthSpatialClearance, type EnvironmentTaskProgram } from '../../environment-interface/active-task.js';
 import type { EnvironmentTaskDecision } from '../../environment-interface/task-selection.js';
 import { getAgentCatalogSnapshot } from '../../agent-catalog.js';
+import { evaluateAutonomyGovernorGate, isAutonomyAgentInFlight } from '../../active-operator/governor.js';
+import { loadCuriosityConfig } from '../../config.js';
+import { curiosityQuestionStore, evaluateQuestionAdmission } from '../../curiosity-questions.js';
+import { openExecutionStore } from '../../durable-execution/storage.js';
 import { agentTaskType } from '../../queue/agent-work-catalog.js';
+import { readActiveQueueItems } from '../../queue/queue-persister.js';
+import { getQueueManager } from '../../queue/unified-queue-manager.js';
 import { loadGraphForMode } from '../../graph-streaming.js';
+import { readRobotAutonomyActivity } from '../robot-operator/autonomy-activity-history.node.js';
 import { buildBigBrotherChildGraphContext } from '../utility/big-brother-tools.node.js';
 import { getUserContext } from '../../context.js';
 import { resolveBigBrotherDelegationModel } from '../../model-resolver.js';
+import { loadTrustLevel } from '../../skills.js';
 import { getUserByUsername, listUsers } from '../../users.js';
 import type { ProviderMessage, ProviderTimings, ProviderToolCall } from '../../providers/types.js';
 
@@ -1964,154 +1972,135 @@ export const embodiedToolDispatchNode = defineNode({
 
         if (target === 'background_agent') {
           const agentId = typeof args.agent_id === 'string' ? args.agent_id.trim() : '';
+          const rejectBg = (error: string, extra?: Record<string, unknown>) => {
+            pendingItems.push({
+              toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
+              immediateResult: { admitted: false, ...(extra ?? {}), error },
+            });
+          };
           if (!context.graphExecution || !username || !agentId) {
             const runnableAgents = getAgentCatalogSnapshot().agents
               .filter(a => a.enabled && a.canRun && a.lifecycle !== 'service')
               .map(a => a.id);
-            pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'immediate',
-              immediateResult: {
-                admitted: false,
-                error: 'background_agent requires agent_id and authenticated runtime',
-                ...(runnableAgents.length > 0 ? { available_agent_ids: runnableAgents } : {}),
-              },
-            });
+            rejectBg(
+              'background_agent requires agent_id and authenticated runtime',
+              runnableAgents.length > 0 ? { available_agent_ids: runnableAgents } : undefined,
+            );
             continue;
           }
           if (agentId === 'sleep' || agentId === 'workflow.sleep' || agentId === 'sleep-workflow') {
-            const sleepAuth = authorizeDelegation(username, {
-              requireOwner: true,
-              actionLabel: 'Sleep workflow',
-            });
+            const sleepAuth = authorizeDelegation(username, { requireOwner: true, actionLabel: 'Sleep workflow' });
             if (!sleepAuth.authorized) {
-              pendingItems.push({
-                toolCallId: callId,
-                toolName,
-                canonicalKey,
-                args,
-                duplicateMeta,
-                kind: 'immediate',
-                immediateResult: { admitted: false, error: sleepAuth.error },
-              });
+              rejectBg(sleepAuth.error);
               continue;
             }
-            const catalog = getAgentCatalogSnapshot();
-            const sleepAgent = catalog.agents.find(a => a.id === 'sleep-workflow');
+            const sleepAgent = getAgentCatalogSnapshot().agents.find(a => a.id === 'sleep-workflow');
             if (!sleepAgent || !sleepAgent.enabled || !sleepAgent.canRun) {
-              pendingItems.push({
-                toolCallId: callId,
-                toolName,
-                canonicalKey,
-                args,
-                duplicateMeta,
-                kind: 'immediate',
-                immediateResult: { admitted: false, error: 'Sleep workflow is unavailable or disabled' },
-              });
+              rejectBg('Sleep workflow is unavailable or disabled');
+              continue;
+            }
+            const sleepQueuedInBatch = pendingItems.some(
+              item => item.kind === 'background_agent' && (item.immediateResult as Record<string, unknown> | undefined)?.agent_id === 'sleep',
+            );
+            if (sleepQueuedInBatch || isAutonomyAgentInFlight(username, 'sleep-workflow')) {
+              rejectBg('Sleep workflow is already queued or running', { reason: 'in_flight' });
               continue;
             }
             const eff = context.graphExecution.dispatch({
               kind: 'coordinator_work',
               payload: {
-                type: 'generic',
-                handler: 'workflow.sleep',
-                executionScope: 'independent',
-                source: origin === 'human' ? 'user' : 'autonomy',
-                priority: 'low',
-                username,
-                maxAttempts: 1,
+                type: 'generic', handler: 'workflow.sleep', executionScope: 'independent',
+                source: origin === 'human' ? 'user' : 'autonomy', priority: 'low', username, maxAttempts: 1,
                 input: { triggeredBy: 'embodied-tool-dispatch', request: requestText },
+                metadata: { producer: 'embodied-tool-dispatch', selectedAgent: 'sleep-workflow' },
               },
             });
             pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'background_agent',
-              effectId: eff.effectId,
-              immediateResult: {
-                admitted: true,
-                handoff_completed: true,
-                pollable_in_current_turn: false,
-                agent_id: 'sleep',
-                work_item_id: eff.effectId,
-              },
+              toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'background_agent', effectId: eff.effectId,
+              immediateResult: { admitted: true, handoff_completed: true, pollable_in_current_turn: false, agent_id: 'sleep', work_item_id: eff.effectId },
             });
             continue;
           }
-          const catalog = getAgentCatalogSnapshot();
-          const agent = catalog.agents.find(a => a.id === agentId);
+          const agent = getAgentCatalogSnapshot().agents.find(a => a.id === agentId);
           const agentAuth = authorizeDelegation(username, {
             requireOwner: isOwnerOnlyBackgroundAgent(agentId, agent?.risk),
             actionLabel: `Background agent "${agentId}"`,
           });
           if (!agentAuth.authorized) {
-            pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'immediate',
-              immediateResult: { admitted: false, error: agentAuth.error },
-            });
+            rejectBg(agentAuth.error);
             continue;
           }
           if (!agent || !agent.canRun || agent.lifecycle === 'service') {
-            pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'immediate',
-              immediateResult: { admitted: false, error: `Background agent "${agentId}" is unavailable or disabled` },
-            });
+            rejectBg(`Background agent "${agentId}" is unavailable or disabled`);
             continue;
+          }
+          const queuedInBatch = pendingItems.some(
+            item => item.kind === 'background_agent' && (item.immediateResult as Record<string, unknown> | undefined)?.agent_id === agent.id,
+          );
+          if (queuedInBatch || isAutonomyAgentInFlight(username, agent.id)) {
+            rejectBg(`Background agent "${agent.id}" is already queued or running`, { reason: 'in_flight' });
+            continue;
+          }
+          if (origin !== 'human') {
+            if (agent.id === 'curiosity') {
+              const curCfg = loadCuriosityConfig(username);
+              const openQuestions = await curiosityQuestionStore.countPending(username);
+              const currentTrust = loadTrustLevel({ strict: false, username });
+              const blockReason = evaluateQuestionAdmission({
+                maxOpenQuestions: curCfg.maxOpenQuestions, openQuestions, currentTrust, requiredTrust: curCfg.minTrustLevel,
+              });
+              if (blockReason) {
+                rejectBg(`Background agent "curiosity" gated (${blockReason})`, { reason: blockReason });
+                continue;
+              }
+            }
+            const currentExecId = context.graphExecution.executionId;
+            const inMemTasks = getQueueManager().getAllTasks();
+            const rawTasks = inMemTasks.length > 0 ? inMemTasks : readActiveQueueItems();
+            const queueItems = rawTasks.filter(t => !(
+              t.handler === 'environment.observation'
+              && (t.activeGraphExecutionId === currentExecId || t.graphExecutions?.includes(currentExecId))
+            ));
+            const store = openExecutionStore(username);
+            let gateReason: string | undefined;
+            try {
+              const scopedStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+                active: (u: string) => store.active(u).filter((r: { executionId: string }) => r.executionId !== currentExecId),
+              });
+              const activity = await readRobotAutonomyActivity(store, username, queueItems, 24);
+              const gate = evaluateAutonomyGovernorGate({
+                username,
+                candidateTaskIds: ['robot-autonomy-executor', agent.id],
+                observation: observation ?? undefined,
+                activity,
+                queueItems,
+                store: scopedStore,
+              });
+              gateReason = gate.gatedOperations[agent.id];
+            } finally {
+              store.close();
+            }
+            if (gateReason) {
+              rejectBg(`Background agent "${agent.id}" suppressed by autonomy governor (${gateReason})`, { reason: gateReason });
+              continue;
+            }
           }
           const eff = context.graphExecution.dispatch({
             kind: 'coordinator_work',
             payload: {
-              type: agentTaskType(agent.id) as any,
-              handler: agent.handler,
-              executionScope: 'independent',
-              source: origin === 'human' ? 'user' : 'autonomy',
-              priority: agent.priority,
-              username,
-              cognitiveMode: 'environment',
-              maxAttempts: 1,
+              type: agentTaskType(agent.id) as any, handler: agent.handler, executionScope: 'independent',
+              source: origin === 'human' ? 'user' : 'autonomy', priority: agent.priority, username,
+              cognitiveMode: 'environment', maxAttempts: 1,
               input: {
-                agentId: agent.id,
-                args: [],
-                triggeredBy: 'embodied-tool-dispatch',
-                usesLLM: agent.usesLLM,
-                sessionId,
-                graphContext: { taskBrief: requestText },
+                agentId: agent.id, args: [], triggeredBy: 'embodied-tool-dispatch',
+                usesLLM: agent.usesLLM, sessionId, graphContext: { taskBrief: requestText },
               },
               metadata: { producer: 'embodied-tool-dispatch', selectedAgent: agent.id },
             },
           });
           pendingItems.push({
-            toolCallId: callId,
-            toolName,
-            canonicalKey,
-            args,
-            duplicateMeta,
-            kind: 'background_agent',
-            effectId: eff.effectId,
-            immediateResult: {
-              admitted: true,
-              handoff_completed: true,
-              pollable_in_current_turn: false,
-              agent_id: agent.id,
-              work_item_id: eff.effectId,
-            },
+            toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'background_agent', effectId: eff.effectId,
+            immediateResult: { admitted: true, handoff_completed: true, pollable_in_current_turn: false, agent_id: agent.id, work_item_id: eff.effectId },
           });
           continue;
         }
