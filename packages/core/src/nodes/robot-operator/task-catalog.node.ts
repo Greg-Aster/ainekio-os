@@ -59,6 +59,7 @@ async function isCuriosityAdmissibleForUser(username: string | undefined): Promi
   if (!normalized || normalized === 'anonymous') return true
   try {
     const config = loadCuriosityConfig(normalized)
+    await curiosityQuestionStore.expireAgeStalePendingQuestions(normalized)
     const openQuestions = await curiosityQuestionStore.countPending(normalized)
     const trust = loadTrustLevel({ strict: false, username: normalized })
     return evaluateQuestionAdmission({

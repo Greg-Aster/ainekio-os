@@ -175,7 +175,7 @@ const OPERATIONAL_STATUS_TEXT_PATTERNS: readonly RegExp[] = [
   /^Desire Agent reviewed\s+\d+\s+new evidence items:/i,
   /Pending work is tracked by Agency;\s*only an approved plan may execute\.?$/i,
   /^Intention:\s+[\s\S]*\bReason:\s*SubconsciousCore\b/i,
-  /^Intention:\s+(?:Pursue cue-recalled desire|Nurture and evaluate desire|Full Auto (?:curiosity wakeup|social check-in|wakeup):)/i,
+  /^Intention:\s+(?:Pursue cue-recalled desire|Nurture and evaluate desire|Full Auto (?:curiosity wakeup|social check-in|wakeup):|Explore one genuine self-directed question in private inner dialogue|Drift through a calm waking daydream|Formulate one concise, natural text-only conversational question|Follow an associative private train of thought|Assess current companion mood and persona facet)/i,
   /^Nurture and evaluate desire\s+"[^"]+"\s+against current context\.?$/i,
   /^Full Auto (?:curiosity wakeup|social check-in|wakeup):\s+/i,
   /^(?:📚\s*)?Curated\s+\d+\s+memories\b/i,
@@ -1094,9 +1094,11 @@ export function evolveHomeostaticAffect(
   const dtScale = safeDt > 0 ? clamp(safeDt, 0, 2.5) : 0;
   const alpha = 1 - Math.exp(-safeDt / HOMEOSTATIC_TAU_SECONDS);
 
+  const activeWork = options?.activeWork === true;
+  const alphaWork = activeWork ? 1 - Math.exp(-safeDt / 25) : alpha;
   const stillnessActive = Boolean(
     options?.bodyConnected === true
-    && options?.activeWork !== true
+    && !activeWork
     && typeof options?.secondsStationary === 'number'
     && Number.isFinite(options.secondsStationary)
     && options.secondsStationary > 15,
@@ -1108,7 +1110,10 @@ export function evolveHomeostaticAffect(
     ? 1 - Math.exp(-safeDt / STILLNESS_BOREDOM_TAU_SECONDS)
     : alpha;
   const targetRestlessness = DEFAULT_HOMEOSTATIC_AFFECT.restlessness + 0.56 * stillness01;
-  const targetCuriosity = DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive + 0.28 * stillness01;
+  const targetCuriosity = activeWork ? 0.42 : DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive + 0.28 * stillness01;
+  const targetCognitiveLoad = activeWork
+    ? Math.max(current.affect.cognitiveLoad, 0.42)
+    : DEFAULT_HOMEOSTATIC_AFFECT.cognitiveLoad;
 
   const relax = (
     curr: number,
@@ -1121,12 +1126,11 @@ export function evolveHomeostaticAffect(
     return decayed + step;
   };
 
-  const curiosityAlpha = stillness01 > 0 && current.affect.curiosityDrive < targetCuriosity
-    ? alphaStill
-    : alpha;
-  const restlessnessAlpha = stillness01 > 0 && current.affect.restlessness < targetRestlessness
-    ? alphaStill
-    : alpha;
+  const curiosityAlpha = activeWork ? alphaWork : (stillness01 > 0 && current.affect.curiosityDrive < targetCuriosity ? alphaStill : alpha);
+  const restlessnessAlpha = activeWork ? alphaWork : (stillness01 > 0 && current.affect.restlessness < targetRestlessness ? alphaStill : alpha);
+  const curiosityDelta = activeWork ? Math.min(0, delta.curiosityDrive ?? 0) : delta.curiosityDrive;
+  const restlessnessDelta = activeWork ? Math.min(0, delta.restlessness ?? 0) : delta.restlessness;
+  const cognitiveLoadDelta = activeWork ? Math.max(0, delta.cognitiveLoad ?? 0) : delta.cognitiveLoad;
 
   current.affect = {
     valence: clamp(
@@ -1141,13 +1145,13 @@ export function evolveHomeostaticAffect(
       relax(current.affect.socialWarmth, DEFAULT_HOMEOSTATIC_AFFECT.socialWarmth, delta.socialWarmth),
     ),
     curiosityDrive: clamp01(
-      relax(current.affect.curiosityDrive, targetCuriosity, delta.curiosityDrive, curiosityAlpha),
+      relax(current.affect.curiosityDrive, targetCuriosity, curiosityDelta, curiosityAlpha),
     ),
     restlessness: clamp01(
-      relax(current.affect.restlessness, targetRestlessness, delta.restlessness, restlessnessAlpha),
+      relax(current.affect.restlessness, targetRestlessness, restlessnessDelta, restlessnessAlpha),
     ),
     cognitiveLoad: clamp01(
-      relax(current.affect.cognitiveLoad, DEFAULT_HOMEOSTATIC_AFFECT.cognitiveLoad, delta.cognitiveLoad),
+      relax(current.affect.cognitiveLoad, targetCognitiveLoad, cognitiveLoadDelta, activeWork ? alphaWork : alpha),
     ),
   };
 
@@ -1164,6 +1168,28 @@ export function evolveHomeostaticAffect(
     return cloneForegroundMindState(storedCopy);
   }
 
+  return persistAndEmitForegroundMind(username, current);
+}
+
+export function consumeAutonomousEpisodeAffect(
+  username: string,
+  options?: { persistToDisk?: boolean },
+): ForegroundMindState {
+  const current = readForegroundMindState(username);
+  current.affect = {
+    ...current.affect,
+    curiosityDrive: clamp01(Math.max(0.28, current.affect.curiosityDrive - 0.18)),
+    restlessness: clamp01(Math.max(DEFAULT_HOMEOSTATIC_AFFECT.restlessness, current.affect.restlessness - 0.16)),
+    cognitiveLoad: clamp01(Math.min(0.62, Math.max(current.affect.cognitiveLoad, 0.32) + 0.10)),
+  };
+  current.updatedAt = new Date().toISOString();
+  if (options?.persistToDisk === false) {
+    const key = username.trim() || 'anonymous';
+    const existing = foregroundMindCache.get(key);
+    const storedCopy = cloneForegroundMindState(current);
+    foregroundMindCache.set(key, { state: storedCopy, diskMtimeMs: existing?.diskMtimeMs });
+    return cloneForegroundMindState(storedCopy);
+  }
   return persistAndEmitForegroundMind(username, current);
 }
 

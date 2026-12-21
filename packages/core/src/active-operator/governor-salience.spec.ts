@@ -1343,8 +1343,39 @@ test('Post-exploration Full Auto continuity: live feature hygiene (reasoning-tai
     })
   }
 
-  // Admissible catalog tasks omit disabled `mood` (`etc/agents.json` `enabled: false`) automatically
-  assert.equal(livePostExplore.gate.admittedTaskIds.includes('mood'), false, 'disabled mood agent must not be evaluated as runnable candidate')
+  // Enabled `mood` and `train-of-thought` in `etc/agents.json` are admitted, while disabled agents (`system-code-review`) are omitted;
+  // toggling an agent to `enabled: false` in `etc/agents.json` omits it from admissible catalog tasks automatically.
+  assert.equal(livePostExplore.gate.admittedTaskIds.includes('mood'), true, 'enabled mood agent must be evaluated as runnable candidate')
+  assert.equal(livePostExplore.gate.admittedTaskIds.includes('train-of-thought'), true, 'registered train-of-thought agent must be evaluated as runnable candidate')
+  assert.equal(livePostExplore.gate.admittedTaskIds.includes('system-code-review'), false, 'disabled system-code-review agent must not be evaluated as runnable candidate')
+  {
+    const { getTriggerConfigService } = await import('../queue/trigger-config-service.js')
+    const agentsCfgFile = path.join(root, 'etc', 'agents.json')
+    const rawAgentsJson = fs.readFileSync(agentsCfgFile, 'utf8')
+    try {
+      const parsed = JSON.parse(rawAgentsJson)
+      parsed.agents.mood.enabled = false
+      fs.writeFileSync(agentsCfgFile, JSON.stringify(parsed, null, 2))
+      getTriggerConfigService().reload()
+      resetLiveSalienceGovernorState(simUser.username)
+      const disabledCheck = await evaluateLiveSalienceGovernor({
+        username: simUser.username,
+        mode: 'full',
+        bodyConnected: true,
+        observation: allExploredObs,
+        activity: activityHistory,
+        queueItems: [],
+        nowMs: nowMs + 14_000,
+        modelDir: realActiveModelDir,
+        dryRun: true,
+      })
+      assert.equal(disabledCheck.gate.admittedTaskIds.includes('mood'), false, 'disabled mood agent must not be evaluated as runnable candidate')
+    } finally {
+      fs.writeFileSync(agentsCfgFile, rawAgentsJson)
+      getTriggerConfigService().reload()
+      resetLiveSalienceGovernorState(simUser.username)
+    }
+  }
   // Inner rumination remains valid despite 25 trailing `role: "reasoning"` messages
   assert.equal(livePostExplore.vector.named.inner_rumination_score.valid, true)
   assert.ok(livePostExplore.vector.named.inner_rumination_score.value < 0.45)
@@ -2545,6 +2576,214 @@ test('Failure backoff: exponential backoff gates consecutive failed robot-autono
       gateAfterHumanTurn.gatedOperations['robot-autonomy-executor'],
       undefined,
       'Fresh human turn after latest failure must clear failure_backoff immediately',
+    )
+  } finally {
+    store.close()
+  }
+})
+
+test('Enrichment brief bindings, cross-path activity attribution, homeostatic work load, zero-motion executor saturation, and preserved inner-curiosity baseline', async () => {
+  const {
+    evolveHomeostaticAffect,
+    consumeAutonomousEpisodeAffect,
+    resetForegroundMindCache,
+    isOperationalStatusSummaryText,
+  } = await import('../subconscious-governor/foreground-mind.js')
+  const { DEFAULT_GRAPH_SCHEDULER } = await import('../cognitive-graph-schema.js')
+
+  // 1. salience-brief.ts binds daydreamer to waking daydream brief and inner-curiosity to approved private inquiry brief
+  const daydreamBrief = buildGroundedSalienceBrief({
+    operationId: 'daydreamer',
+    salienceReason: 'SubconsciousCore dispatch_dreamer',
+    evidence: null,
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+  })
+  assert.equal(
+    daydreamBrief.instruction,
+    'Drift through a calm waking daydream connecting recent impressions with episodic memories.',
+  )
+  const innerCuriosityBrief = buildGroundedSalienceBrief({
+    operationId: 'inner-curiosity',
+    salienceReason: 'SubconsciousCore dispatch_curiosity',
+    evidence: null,
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+  })
+  assert.equal(
+    innerCuriosityBrief.instruction,
+    'Explore one genuine self-directed question in private inner dialogue grounded in recent observations and saved memories.',
+  )
+  assert.equal(
+    isOperationalStatusSummaryText(`Intention: ${innerCuriosityBrief.instruction} Reason: Semi-Auto 100%`),
+    true,
+    'Operational controller intention logs must stay filtered from companion reflections',
+  )
+
+  // 2. Homeostatic affect accumulates cognitiveLoad during activeWork instead of draining to 0.0003 and consumes drive on episode completion
+  const affectUser = 'gov-homeostatic-work-user'
+  resetForegroundMindCache(affectUser)
+  let workAffect = evolveHomeostaticAffect(affectUser, {}, 0, 'default', { persistToDisk: false })
+  for (let tick = 0; tick < 100; tick += 1) {
+    workAffect = evolveHomeostaticAffect(
+      affectUser,
+      { curiosityDrive: 0.04, restlessness: 0.03, cognitiveLoad: -0.03 },
+      0.2,
+      'default',
+      { persistToDisk: false, bodyConnected: true, secondsStationary: 120, activeWork: true },
+    )
+  }
+  assert.ok(
+    workAffect.affect.cognitiveLoad >= 0.25,
+    `Active 35B/embodied work must accumulate cognitiveLoad instead of draining near 0 (got ${workAffect.affect.cognitiveLoad})`,
+  )
+  assert.ok(
+    workAffect.affect.curiosityDrive <= 0.50,
+    `Active work must not ratchet curiosityDrive upward to 0.85 (got ${workAffect.affect.curiosityDrive})`,
+  )
+  const postEpisode = consumeAutonomousEpisodeAffect(affectUser, { persistToDisk: false })
+  assert.ok(postEpisode.affect.curiosityDrive < workAffect.affect.curiosityDrive)
+  assert.ok(postEpisode.affect.cognitiveLoad > workAffect.affect.cognitiveLoad)
+  resetForegroundMindCache(affectUser)
+
+  // 3. Cross-path enrichment attribution + zero-spatial-change executor saturation + preserved inner-curiosity baseline across human turns
+  const loopUser = createUser('gov-enrichment-loop-user', 'fixture-pass', 'standard')
+  const tBase = Date.parse('2026-12-20T20:10:00.000Z')
+  writeUserBufferEntry(loopUser.username, {
+    role: 'user',
+    content: 'Hanging out in the living room.',
+    timestamp: tBase,
+  })
+
+  const store = openExecutionStore(loopUser.username)
+  try {
+    // 3a. Independent CLI inner-curiosity + embodied_tool_dispatch daydreamer run both surface with completedAt in readRobotAutonomyActivity
+    const cliInner = store.enter(
+      loopUser.username,
+      {
+        graphId: 'Unified Curiosity Workflow',
+        graphHash: 'hash-ic',
+        runtimeVersion: '1',
+        checkpointSchemaVersion: 1,
+        nodeVersions: {},
+      },
+      'cli-inner-1',
+      { context: { curiosityMode: 'inner' } },
+    )
+    const innerDoneMs = tBase + 25_000
+    store.stmt('UPDATE executions SET status = ?, created_at = ?, updated_at = ? WHERE execution_id = ?').run(
+      'completed',
+      tBase + 5_000,
+      innerDoneMs,
+      cliInner.executionId,
+    )
+
+    const reflExec = store.enter(
+      loopUser.username,
+      {
+        graphId: 'Reflector Agent Workflow',
+        graphHash: 'hash-refl',
+        runtimeVersion: '1',
+        checkpointSchemaVersion: 1,
+        nodeVersions: {},
+      },
+      'cli-refl-1',
+      { context: {} },
+    )
+    store.stmt('UPDATE executions SET status = ?, created_at = ?, updated_at = ? WHERE execution_id = ?').run(
+      'completed',
+      tBase + 6_000,
+      tBase + 20_000,
+      reflExec.executionId,
+    )
+
+    // Zero-motion autonomous Environment Mode execution (exits completed with 0 move/requestMotion/look dispatches)
+    const zeroMoveEnv = store.enter(
+      loopUser.username,
+      {
+        graphId: 'Environment Mode',
+        graphHash: 'hash-env-zero',
+        runtimeVersion: '1',
+        checkpointSchemaVersion: 1,
+        nodeVersions: { embodied_tool_dispatch: '1', embodied_tool_wait: '1' },
+      },
+      'auto-env-zero-1',
+      {
+        graph: { scheduler: DEFAULT_GRAPH_SCHEDULER },
+        context: {
+          robotOperatorContext: {
+            robotObserver: { triggerSource: 'autonomy', requestedBy: 'robot-autonomy-controller' },
+          },
+        },
+      },
+    )
+    const envDoneMs = tBase + 35_000
+    store.stmt('UPDATE executions SET status = ?, created_at = ?, updated_at = ? WHERE execution_id = ?').run(
+      'completed',
+      tBase + 30_000,
+      envDoneMs,
+      zeroMoveEnv.executionId,
+    )
+
+    const crossActivity = await readRobotAutonomyActivity(store, loopUser.username, [], 10)
+    const attributedInner = crossActivity.find(a => a.capabilityId === 'inner-curiosity')
+    assert.ok(attributedInner, 'Independent CLI inner-curiosity execution must appear in readRobotAutonomyActivity')
+    assert.equal(attributedInner!.state, 'completed')
+    assert.equal(attributedInner!.completedAt, new Date(innerDoneMs).toISOString())
+
+    const staticObs: any = {
+      sessionId: 'ainekio-static-room',
+      timestamp: new Date(envDoneMs + 193).toISOString(),
+      state: { adapterConnected: true, body: { authenticated: true, robotId: 'ainekio-v2' } },
+    }
+
+    // 193 ms after zero-motion autonomous Environment Mode exit on unchanged room -> robot-autonomy-executor is saturated!
+    const gate193ms = evaluateAutonomyGovernorGate({
+      username: loopUser.username,
+      candidateTaskIds: ['robot-autonomy-executor', 'inner-curiosity', 'reflector', 'daydreamer', 'train-of-thought'],
+      observation: staticObs,
+      activity: crossActivity,
+      queueItems: [],
+      store,
+      nowMs: envDoneMs + 193,
+    })
+    assert.equal(
+      gate193ms.gatedOperations['robot-autonomy-executor'],
+      'saturated_unchanged_evidence',
+      'Zero-spatial-change autonomous executor exit must not immediately re-fire 193 ms later on unchanged room',
+    )
+    assert.equal(gate193ms.gatedOperations['inner-curiosity'], 'saturated_unchanged_evidence')
+    assert.equal(gate193ms.gatedOperations.reflector, 'saturated_unchanged_evidence')
+    assert.ok(gate193ms.admittedTaskIds.includes('daydreamer'))
+    assert.ok(gate193ms.admittedTaskIds.includes('train-of-thought'))
+
+    // Unrelated human turn ("pretend you are a cat") unlocks reflector & robot-autonomy-executor,
+    // while preserving inner-curiosity's saturated_unchanged_evidence baseline!
+    const catTurnMs = envDoneMs + 10_000
+    writeUserBufferEntry(loopUser.username, {
+      role: 'user',
+      content: 'please wander around pretending you are a cat and make meowing noises',
+      timestamp: catTurnMs,
+    })
+    const gateAfterCatTurn = evaluateAutonomyGovernorGate({
+      username: loopUser.username,
+      candidateTaskIds: ['robot-autonomy-executor', 'inner-curiosity', 'reflector', 'daydreamer'],
+      observation: staticObs,
+      activity: crossActivity,
+      queueItems: [],
+      store,
+      nowMs: catTurnMs + 2_000,
+    })
+    assert.equal(gateAfterCatTurn.gatedOperations['robot-autonomy-executor'], undefined, 'Human turn unlocks executor')
+    assert.equal(gateAfterCatTurn.gatedOperations.reflector, undefined, 'Human turn unlocks conversation reflector')
+    assert.equal(
+      gateAfterCatTurn.gatedOperations['inner-curiosity'],
+      'saturated_unchanged_evidence',
+      'Unrelated human turn must NOT prematurely wipe inner-curiosity saturation baseline',
     )
   } finally {
     store.close()

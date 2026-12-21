@@ -67,11 +67,65 @@ export function autonomyActivityHistoryLimit(value: unknown): number {
   return Number.isFinite(parsed) ? Math.max(1, Math.min(25, Math.trunc(parsed))) : 10
 }
 
+const ENRICHMENT_CAPABILITY_TO_HANDLER: Record<string, string> = {
+  'inner-curiosity': 'agent.inner-curiosity',
+  curiosity: 'agent.curiosity-service',
+  'curiosity-researcher': 'agent.curiosity-researcher',
+  daydreamer: 'agent.daydreamer',
+  dreamer: 'agent.dreamer',
+  'train-of-thought': 'agent.train-of-thought',
+  reflector: 'agent.reflector',
+  mood: 'agent.mood',
+}
+
+const unsettledDispatchStates = new Set(['pending', 'admitted', 'accepted', 'outcome_unknown'])
+
+function resolveEnrichmentExecutionCapability(
+  store: ExecutionStore,
+  executionId: string,
+  definitionJson: string,
+): string | null {
+  let graphId = ''
+  try {
+    graphId = String((JSON.parse(definitionJson) as { graphId?: unknown })?.graphId ?? '').trim().toLowerCase()
+  } catch {
+    return null
+  }
+  if (!graphId) return null
+  if (graphId.includes('train of thought') || graphId === 'train-of-thought') return 'train-of-thought'
+  if (graphId.includes('reflector') || graphId === 'reflector-mode') return 'reflector'
+  if (graphId.includes('mood') || graphId === 'mood-review') return 'mood'
+  if (graphId.includes('curiosity')) {
+    const mode = store.entryOrNull(executionId, ['context', 'curiosityMode'])
+    if (mode === 'inner') return 'inner-curiosity'
+    if (mode === 'research') return 'curiosity-researcher'
+    return 'curiosity'
+  }
+  if (graphId.includes('dreamer')) {
+    const mode = store.entryOrNull(executionId, ['context', 'mode'])
+      ?? store.entryOrNull(executionId, ['context', 'dreamerMode'])
+    return mode === 'dream' ? 'dreamer' : 'daydreamer'
+  }
+  return null
+}
+
 function selectedWork(value: unknown): value is TaskInput {
-  if (!isRecord(value) || value.source !== 'autonomy') return false
-  return isRecord(value.metadata) && (value.metadata.producer === 'robot-autonomy-controller'
-      || value.metadata.requestedBy === 'robot-autonomy-controller')
-    || isRecord(value.input) && value.input.triggeredBy === 'robot-autonomy-controller'
+  if (!isRecord(value)) return false
+  if (value.source === 'autonomy') {
+    if (
+      (isRecord(value.metadata) && (value.metadata.producer === 'robot-autonomy-controller'
+        || value.metadata.requestedBy === 'robot-autonomy-controller'))
+      || (isRecord(value.input) && value.input.triggeredBy === 'robot-autonomy-controller')
+    ) {
+      return true
+    }
+  }
+  return (
+    isRecord(value.metadata)
+    && value.metadata.producer === 'embodied-tool-dispatch'
+    && typeof value.metadata.selectedAgent === 'string'
+    && value.metadata.selectedAgent.trim().length > 0
+  )
 }
 
 function workActivity(task: Pick<QueuedTask, 'id' | 'input' | 'metadata' | 'handler' | 'state' | 'createdAt' | 'completedAt' | 'correlationId' | 'result' | 'error'>,
@@ -185,11 +239,15 @@ export async function readRobotAutonomyActivity(store: ExecutionStore, username:
       ?? store.findEvent(dispatch.executionId, `work:${dispatch.workItemId}:undispatched`) : null
     const payload = event ? executionReceiptPayloadContext(event) : null
     const receipt = isRecord(payload) && isRecord(payload.result) ? payload.result : null
+    const terminalRoots = roots.length > 0 && roots.every(r => TERMINAL_EXECUTION_STATUSES.has(r.status))
+      ? [...roots].sort((a, b) => b.updatedAt - a.updatedAt)
+      : []
+    const rootFallback = !live && !receipt && terminalRoots.length > 0 ? terminalRoots[0]! : null
     const activity = workActivity({
       id: dispatch.workItemId ?? '', input: input.input, metadata: input.metadata, handler: input.handler!,
-      state: live?.state ?? receipt?.state as QueuedTask['state'] ?? dispatch.status as QueuedTask['state'],
+      state: live?.state ?? receipt?.state as QueuedTask['state'] ?? rootFallback?.status ?? dispatch.status as QueuedTask['state'],
       createdAt: live?.createdAt ?? new Date(parent.createdAt).toISOString(),
-      completedAt: live?.completedAt ?? (event ? new Date(event.createdAt).toISOString() : undefined),
+      completedAt: live?.completedAt ?? (event ? new Date(event.createdAt).toISOString() : rootFallback ? new Date(rootFallback.updatedAt).toISOString() : undefined),
       correlationId: live?.correlationId ?? dispatch.executionId,
       result: live?.result ?? (receipt?.result as QueuedTask['result']),
       error: live?.error ?? receipt?.error as QueuedTask['error'],
@@ -249,6 +307,102 @@ export async function readRobotAutonomyActivity(store: ExecutionStore, username:
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     if (terminal.length >= limit && terminal[limit - 1].createdAt >= new Date(parent.createdAt).toISOString()) break
   }
+
+  const wantsEnrichmentAttribution = !capabilityIds
+    || capabilityIds.some(id => id !== 'robot-autonomy-executor' && id !== 'workflow.robot-autonomy-controller')
+  if (wantsEnrichmentAttribution) {
+    let inspectedToolParents = 0
+    for (const parent of store.iterateNodeExecutions(username, 'embodied_tool_dispatch', true)) {
+      for (const dispatch of store.dispatches(parent.executionId)) readDispatch(dispatch, parent)
+      inspectedToolParents += 1
+      if (inspectedToolParents >= Math.max(limit * 2, 20)) break
+    }
+
+    try {
+      const enrichmentRows = store.stmt(
+        `SELECT execution_id, definition, status, created_at, updated_at
+         FROM executions
+         WHERE username = ?
+           AND (
+             definition LIKE '%Curiosity%'
+             OR definition LIKE '%curiosity%'
+             OR definition LIKE '%Dreamer%'
+             OR definition LIKE '%dreamer%'
+             OR definition LIKE '%Train of Thought%'
+             OR definition LIKE '%train-of-thought%'
+             OR definition LIKE '%Reflector%'
+             OR definition LIKE '%reflector%'
+             OR definition LIKE '%Mood%'
+             OR definition LIKE '%mood-review%'
+           )
+         ORDER BY created_at DESC LIMIT ?`,
+      ).all(username, Math.max(limit * 3, 30)) as Array<{
+        execution_id: string
+        definition: string
+        status: ExecutionRecord['status']
+        created_at: number
+        updated_at: number
+      }>
+
+      const linkedExecutionIds = new Set(
+        [...activities.values()].flatMap(item => item.executionIds ?? []),
+      )
+      for (const row of [...enrichmentRows].reverse()) {
+        if (linkedExecutionIds.has(row.execution_id)) continue
+        let capabilityId = resolveEnrichmentExecutionCapability(store, row.execution_id, row.definition)
+        if (!capabilityId) continue
+        if (
+          capabilityId === 'daydreamer'
+          && capabilityIds
+          && capabilityIds.includes('dreamer')
+          && !capabilityIds.includes('daydreamer')
+        ) {
+          capabilityId = 'dreamer'
+        }
+        if (capabilityIds && !capabilityIds.includes(capabilityId)) continue
+
+        let matchedRecord: RobotAutonomyActivityRecord | null = null
+        let bestDeltaMs = Number.POSITIVE_INFINITY
+        for (const candidate of activities.values()) {
+          if (candidate.capabilityId !== capabilityId) continue
+          if ((candidate.executionIds?.length ?? 0) > 0) continue
+          const dispatchMs = Date.parse(candidate.createdAt)
+          if (!Number.isFinite(dispatchMs)) continue
+          const deltaMs = row.created_at - dispatchMs
+          if (deltaMs >= -2_000 && deltaMs <= 120_000 && Math.abs(deltaMs) < bestDeltaMs) {
+            bestDeltaMs = Math.abs(deltaMs)
+            matchedRecord = candidate
+          }
+        }
+
+        if (matchedRecord) {
+          matchedRecord.executionIds = [row.execution_id]
+          linkedExecutionIds.add(row.execution_id)
+          if (unsettledDispatchStates.has(matchedRecord.state)) {
+            matchedRecord.state = row.status
+          }
+          if (TERMINAL_EXECUTION_STATUSES.has(row.status) && !matchedRecord.completedAt) {
+            matchedRecord.completedAt = new Date(row.updated_at).toISOString()
+          }
+        } else {
+          linkedExecutionIds.add(row.execution_id)
+          add(`exec:${row.execution_id}`, {
+            capabilityId,
+            handler: ENRICHMENT_CAPABILITY_TO_HANDLER[capabilityId] ?? `agent.${capabilityId}`,
+            state: row.status,
+            createdAt: new Date(row.created_at).toISOString(),
+            ...(TERMINAL_EXECUTION_STATUSES.has(row.status)
+              ? { completedAt: new Date(row.updated_at).toISOString() }
+              : {}),
+            executionIds: [row.execution_id],
+          })
+        }
+      }
+    } catch {
+      // Ignore schema differences in minimal mock stores
+    }
+  }
+
   const ordered = [...activities.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
   const selected = [...ordered.filter(isActive), ...ordered.filter(activity => !isActive(activity)).slice(0, limit)]
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))

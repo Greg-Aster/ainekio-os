@@ -684,3 +684,59 @@ test('H2 & M1 & M2: curiosity research blocks non-owner/low-trust before tool ex
   assert.match(outwardUserMsg, /"source":"chat"/);
   assert.match(outwardUserMsg, /"cognitiveMode":"environment"/);
 });
+
+test('outward curiosity admission ages out >7d stale pending questions while enforcing maxOpenQuestions on fresh pending questions', async t => {
+  const { curiosityQuestionStore } = await import('../../curiosity-questions.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'outward-curiosity-aging-'));
+  const username = `curiosity-aging-${process.pid}`;
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  registerProfileStorageConfigGetter(candidate => (candidate === username ? { path: root, type: 'internal' } : undefined));
+
+  // Seed 6 multi-month-old stale pending questions (> 7 days old, exceeding maxOpenQuestions: 2)
+  const staleIso = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
+  for (let i = 1; i <= 6; i += 1) {
+    await curiosityQuestionStore.create(username, {
+      id: `stale-q-${i}`,
+      question: `Stale question ${i}?`,
+      askedAt: staleIso,
+    });
+  }
+  assert.equal(await curiosityQuestionStore.countPending(username), 6);
+
+  const admitted = await executeInnerCuriosityState(
+    {},
+    { ...CONTEXT, username, userId: username, curiosityMode: 'outward' },
+    {},
+    {
+      loadConfig: () => ({ maxOpenQuestions: 2, researchMode: 'local', innerQuestionMode: 'local', minTrustLevel: 'observe' }),
+      loadTrust: () => 'observe',
+      loadReceipt: () => null,
+    },
+  );
+  assert.equal(admitted.status, 'outward', 'Stale >7d pending questions must expire before admission blocks outward curiosity');
+  assert.equal(admitted.shouldGenerateOutward, true);
+  assert.equal(await curiosityQuestionStore.countPending(username), 0);
+
+  // Fresh (<7d) pending questions reaching maxOpenQuestions: 2 still enforce max_open_questions_reached
+  const freshIso = new Date().toISOString();
+  for (let i = 1; i <= 2; i += 1) {
+    await curiosityQuestionStore.create(username, {
+      id: `fresh-q-${i}`,
+      question: `Fresh question ${i}?`,
+      askedAt: freshIso,
+    });
+  }
+  const capped = await executeInnerCuriosityState(
+    {},
+    { ...CONTEXT, username, userId: username, curiosityMode: 'outward' },
+    {},
+    {
+      loadConfig: () => ({ maxOpenQuestions: 2, researchMode: 'local', innerQuestionMode: 'local', minTrustLevel: 'observe' }),
+      loadTrust: () => 'observe',
+      loadReceipt: () => null,
+    },
+  );
+  assert.equal(capped.status, 'skipped');
+  assert.equal(capped.reason, 'max-open');
+  assert.equal(await curiosityQuestionStore.countPending(username), 2);
+});

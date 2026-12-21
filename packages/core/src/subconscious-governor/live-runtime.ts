@@ -62,6 +62,7 @@ import { readRobotOperatorBodyConnection } from '../robot-operator.js';
 import { resolvePath } from '../storage-client.js';
 import {
   clearForegroundEnvironmentContext,
+  consumeAutonomousEpisodeAffect,
   DAYDREAM_RESIDUE_MS,
   evolveHomeostaticAffect,
   observeEnvironmentInForegroundMind,
@@ -174,6 +175,7 @@ interface LiveSubconsciousUserState {
   lastSemiTickAtMs: number;
   semiAccumulatedLevels: Record<string, number>;
   lastEscalationAtMs: number | null;
+  lastCompletedEpisodeAtMs: number | null;
   lastAffectPersistAtMs: number;
   lastPersistedFacet: string;
   prevTickInput: SalienceTickInput | null;
@@ -218,6 +220,7 @@ function getOrCreateUserState(username: string, model: SubconsciousCoreModel): L
     lastSemiTickAtMs: 0,
     semiAccumulatedLevels: {},
     lastEscalationAtMs: null,
+    lastCompletedEpisodeAtMs: null,
     lastAffectPersistAtMs: 0,
     lastPersistedFacet: '',
     prevTickInput: null,
@@ -604,6 +607,32 @@ export async function evaluateLiveSubconsciousGovernor(
     explicitStore: params.store,
     nowMs,
   });
+
+  let latestCompletedEpisodeMs: number | null = null;
+  for (const item of activity) {
+    if (item.capabilityId === 'workflow.robot-autonomy-controller' || item.state !== 'completed') continue;
+    const execs = Array.isArray((item.result as Record<string, unknown> | undefined)?.executions)
+      ? ((item.result as Record<string, unknown>).executions as Array<Record<string, unknown>>)
+      : [];
+    const execUpdatedMs = execs.length > 0 ? parseIsoMs(execs[0]?.updatedAt) : null;
+    const doneMs = execUpdatedMs ?? parseIsoMs(item.completedAt) ?? parseIsoMs(item.createdAt);
+    if (doneMs !== null && doneMs <= nowMs + 5_000 && (latestCompletedEpisodeMs === null || doneMs > latestCompletedEpisodeMs)) {
+      latestCompletedEpisodeMs = doneMs;
+    }
+  }
+  if (userState.lastCompletedEpisodeAtMs === null) {
+    userState.lastCompletedEpisodeAtMs = latestCompletedEpisodeMs ?? 0;
+  } else if (
+    !params.dryRun
+    && username !== 'anonymous'
+    && latestCompletedEpisodeMs !== null
+    && latestCompletedEpisodeMs > userState.lastCompletedEpisodeAtMs
+  ) {
+    userState.lastCompletedEpisodeAtMs = latestCompletedEpisodeMs;
+    userState.lastEscalationAtMs = Math.max(userState.lastEscalationAtMs ?? 0, latestCompletedEpisodeMs);
+    consumeAutonomousEpisodeAffect(username, { persistToDisk: true });
+    userState.lastAffectPersistAtMs = nowMs;
+  }
 
   if (!params.dryRun && username !== 'anonymous' && observation) {
     observeEnvironmentInForegroundMind(username, observation, {

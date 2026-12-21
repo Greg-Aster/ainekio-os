@@ -433,10 +433,12 @@ function collectRecentCompletedInnerRuns(
   sinceMs: number,
   candidateTaskIds?: ReadonlySet<string>,
   nowMs = Date.now(),
+  innerCuriositySinceMs = sinceMs,
 ): Map<string, { count: number; latestAtMs: number }> {
   const stats = new Map<string, { count: number; latestAtMs: number }>()
+  const floorForOp = (opId: string) => (opId === 'inner-curiosity' ? innerCuriositySinceMs : sinceMs)
   const recordRun = (opId: string, atMs: number) => {
-    if (!INNER_RUMINATION_OPERATIONS.has(opId) || atMs <= sinceMs) return
+    if (!INNER_RUMINATION_OPERATIONS.has(opId) || atMs <= floorForOp(opId)) return
     const prev = stats.get(opId)
     if (!prev) {
       stats.set(opId, { count: 1, latestAtMs: atMs })
@@ -454,6 +456,7 @@ function collectRecentCompletedInnerRuns(
 
   // Also inspect durable graph completions/failures (e.g. Reflector-chained Train of Thought)
   // that were not directly listed as top-level Coordinator tasks.
+  const queryFloorMs = Math.min(sinceMs, innerCuriositySinceMs)
   if (store && username) {
     try {
       const rows = store.stmt(
@@ -461,7 +464,7 @@ function collectRecentCompletedInnerRuns(
          FROM executions
          WHERE username = ? AND status IN ('completed', 'failed') AND updated_at > ? AND updated_at <= ?
          ORDER BY updated_at DESC LIMIT 24`,
-      ).all(username, sinceMs, nowMs + 5_000) as Array<{
+      ).all(username, queryFloorMs, nowMs + 5_000) as Array<{
         execution_id: string
         definition: string
         status: string
@@ -483,7 +486,7 @@ function collectRecentCompletedInnerRuns(
         ) {
           mapped = 'dreamer'
         }
-        if (mapped && INNER_RUMINATION_OPERATIONS.has(mapped)) {
+        if (mapped && INNER_RUMINATION_OPERATIONS.has(mapped) && row.updated_at > floorForOp(mapped)) {
           const existing = stats.get(mapped)
           if (!existing) {
             stats.set(mapped, { count: 1, latestAtMs: row.updated_at })
@@ -497,7 +500,92 @@ function collectRecentCompletedInnerRuns(
     }
   }
 
+  const innerStat = stats.get('inner-curiosity')
+  if (innerStat) {
+    let newestCatalystMs = innerCuriositySinceMs
+    for (const [opId, stat] of stats.entries()) {
+      if (opId !== 'inner-curiosity' && opId !== 'train-of-thought' && stat.latestAtMs > newestCatalystMs) {
+        newestCatalystMs = stat.latestAtMs
+      }
+    }
+    if (innerStat.latestAtMs <= newestCatalystMs) {
+      stats.delete('inner-curiosity')
+    }
+  }
+
   return stats
+}
+
+const SPATIAL_POSE_ACTION_TYPES = new Set(['move', 'requestMotion', 'look'])
+
+function hasZeroChangeAutonomousExecutorSaturation(params: {
+  username: string
+  store: ExecutionStore | undefined
+  activity: RobotAutonomyActivityRecord[]
+  observation: EnvironmentObservation | undefined
+  baselineFloorMs: number
+  quietReentryMs: number
+  nowMs: number
+}): { saturated: boolean; latestAtMs: number | null } {
+  const { username, store, activity, observation, baselineFloorMs, quietReentryMs, nowMs } = params
+  if (!observation) return { saturated: false, latestAtMs: null }
+  if (store) {
+    try {
+      if (store.projectedTasks(username).parkedGoals.length > 0) {
+        return { saturated: false, latestAtMs: null }
+      }
+      const rows = store.stmt(
+        `SELECT execution_id, definition, status, updated_at
+         FROM executions
+         WHERE username = ? AND status IN ('completed', 'failed') AND updated_at > ? AND updated_at <= ?
+         ORDER BY updated_at DESC LIMIT 12`,
+      ).all(username, baselineFloorMs, nowMs + 5_000) as Array<{
+        execution_id: string
+        definition: string
+        status: string
+        updated_at: number
+      }>
+      for (const row of rows) {
+        let def: { graphId?: string; nodeVersions?: Record<string, string> } | undefined
+        try { def = JSON.parse(row.definition) } catch { def = undefined }
+        if (!isEmbodiedEnvironmentExecution(store, row.execution_id, def?.graphId, def?.nodeVersions)) continue
+        if (row.status !== 'completed' || nowMs - row.updated_at >= quietReentryMs) {
+          return { saturated: false, latestAtMs: null }
+        }
+        const observer = store.entryOrNull(row.execution_id, ['context', 'robotOperatorContext', 'robotObserver'])
+        const isAutonomous = isRecordObject(observer)
+          && (observer.triggerSource === 'autonomy' || observer.requestedBy === 'robot-autonomy-controller')
+        if (!isAutonomous) return { saturated: false, latestAtMs: null }
+        const movedInOutbox = store.dispatches(row.execution_id).some(d => {
+          if (d.kind !== 'coordinator_work' || !isRecordObject(d.payload)) return false
+          const input = isRecordObject(d.payload.input) ? d.payload.input : null
+          return typeof input?.type === 'string' && SPATIAL_POSE_ACTION_TYPES.has(input.type)
+        })
+        if (movedInOutbox) return { saturated: false, latestAtMs: null }
+        return { saturated: true, latestAtMs: row.updated_at }
+      }
+    } catch {
+      // Fall through to activity inspection
+    }
+  }
+  for (const item of activity) {
+    if (item.capabilityId !== 'robot-autonomy-executor') continue
+    if (item.state !== 'completed') return { saturated: false, latestAtMs: null }
+    const atMs = extractActivityTimestampMs(item)
+    if (atMs === null || atMs <= baselineFloorMs || nowMs - atMs >= quietReentryMs) {
+      return { saturated: false, latestAtMs: null }
+    }
+    const execs = Array.isArray((item.result as Record<string, unknown> | undefined)?.executions)
+      ? ((item.result as Record<string, unknown>).executions as Array<Record<string, unknown>>)
+      : null
+    if (!execs || execs.length === 0) return { saturated: false, latestAtMs: null }
+    const movedInExecs = execs.some(ex => Array.isArray(ex.results) && ex.results.some((r: unknown) => {
+      const req = isRecordObject(r) && isRecordObject(r.requested) ? r.requested : null
+      return typeof req?.type === 'string' && SPATIAL_POSE_ACTION_TYPES.has(req.type)
+    }))
+    return movedInExecs ? { saturated: false, latestAtMs: null } : { saturated: true, latestAtMs: atMs }
+  }
+  return { saturated: false, latestAtMs: null }
 }
 
 export const EXECUTOR_FAILURE_BACKOFF_BASE_MS = 15_000
@@ -933,37 +1021,25 @@ export function evaluateAutonomyGovernorGate(params: {
 
   if (!normalizedUser || normalizedUser === 'anonymous' || params.candidateTaskIds.length === 0) {
     return {
-      admittedTaskIds: [...params.candidateTaskIds],
-      gatedOperations: {},
-      inFlightOperationIds: [],
-      activeExecutionIds: [],
-      steerableExecutionIds: [],
-      saturatedOperationIds: [],
-      localLlmInFlightCount: 0,
-      autonomousInFlightCount: 0,
-      latestExternalEvidenceAt: null,
-      latestDesireAttemptAt: null,
+      admittedTaskIds: [...params.candidateTaskIds], gatedOperations: {},
+      inFlightOperationIds: [], activeExecutionIds: [], steerableExecutionIds: [], saturatedOperationIds: [],
+      localLlmInFlightCount: 0, autonomousInFlightCount: 0, latestExternalEvidenceAt: null, latestDesireAttemptAt: null,
     }
   }
 
   const ownStore = params.store ? null : openExecutionStore(normalizedUser)
   const store = params.store ?? ownStore ?? undefined
   try {
-    const inFlight = collectInFlightAutonomyOperations(normalizedUser, {
-      queueItems: params.queueItems,
-      store,
-    })
+    const inFlight = collectInFlightAutonomyOperations(normalizedUser, { queueItems: params.queueItems, store })
     const inFlightSet = new Set(inFlight.inFlightOperationIds)
     const latestExternalMs = measureLatestExternalEvidenceMs(normalizedUser, params.observation, nowMs)
     const baselineFloorMs = latestExternalMs ?? (nowMs - quietReentryMs)
+    const rawBodyEventMs = parseTimestampMs((params.observation?.state?.bodyEvent as Record<string, unknown> | undefined)?.timestamp)
+    const bodyEventFloorMs = rawBodyEventMs !== null && rawBodyEventMs <= nowMs + 5_000 ? rawBodyEventMs : 0
+    const innerCuriosityFloorMs = Math.max(nowMs - quietReentryMs, bodyEventFloorMs)
     const candidateSet = new Set(params.candidateTaskIds)
     const innerRuns = collectRecentCompletedInnerRuns(
-      normalizedUser,
-      store,
-      params.activity ?? [],
-      baselineFloorMs,
-      candidateSet,
-      nowMs,
+      normalizedUser, store, params.activity ?? [], baselineFloorMs, candidateSet, nowMs, innerCuriosityFloorMs,
     )
     let latestInnerAtMs = 0
     for (const stat of innerRuns.values()) {
@@ -971,8 +1047,7 @@ export function evaluateAutonomyGovernorGate(params: {
     }
     let latestDesireRunAtMs: number | null = null
     for (const item of params.activity ?? []) {
-      if (item.capabilityId !== 'desire-agent') continue
-      if (item.state !== 'completed' && item.state !== 'failed') continue
+      if (item.capabilityId !== 'desire-agent' || (item.state !== 'completed' && item.state !== 'failed')) continue
       const atMs = parseTimestampMs(item.completedAt ?? item.createdAt)
       if (atMs !== null && atMs <= nowMs + 5_000 && (latestDesireRunAtMs === null || atMs > latestDesireRunAtMs)) {
         latestDesireRunAtMs = atMs
@@ -981,27 +1056,17 @@ export function evaluateAutonomyGovernorGate(params: {
     if (store && normalizedUser) {
       try {
         const desireRows = store.stmt(
-          `SELECT execution_id, definition, status, updated_at
-           FROM executions
+          `SELECT execution_id, definition, status, updated_at FROM executions
            WHERE username = ? AND status IN ('completed', 'failed') AND updated_at > ? AND updated_at <= ?
            ORDER BY updated_at DESC LIMIT 24`,
         ).all(normalizedUser, nowMs - quietReentryMs, nowMs + 5_000) as Array<{
-          execution_id: string
-          definition: string
-          status: string
-          updated_at: number
+          execution_id: string; definition: string; status: string; updated_at: number
         }>
         for (const row of desireRows) {
           let graphId: string | undefined
-          try {
-            graphId = (JSON.parse(row.definition) as { graphId?: string })?.graphId
-          } catch {
-            graphId = undefined
-          }
+          try { graphId = (JSON.parse(row.definition) as { graphId?: string })?.graphId } catch { graphId = undefined }
           if (mapGraphIdToOperationId(graphId, store, row.execution_id) === 'desire-agent') {
-            if (latestDesireRunAtMs === null || row.updated_at > latestDesireRunAtMs) {
-              latestDesireRunAtMs = row.updated_at
-            }
+            if (latestDesireRunAtMs === null || row.updated_at > latestDesireRunAtMs) latestDesireRunAtMs = row.updated_at
           }
         }
       } catch {
@@ -1011,26 +1076,22 @@ export function evaluateAutonomyGovernorGate(params: {
 
     const gatedOperations: Record<string, GovernorSuppressionReason> = {}
     const saturatedOperationIds: string[] = []
-
-    const hasEmbodiedInFlight = (
-      inFlightSet.has('robot-autonomy-executor') || inFlight.activeExecutionIds.length > 0
-    )
+    const hasEmbodiedInFlight = inFlightSet.has('robot-autonomy-executor') || inFlight.activeExecutionIds.length > 0
     const hasUnsteerableEmbodiedInFlight = hasEmbodiedInFlight && inFlight.steerableExecutionIds.length === 0
-
     const latestHumanMs = measureLatestHumanInteractionMs(normalizedUser, nowMs)
-    const executorFailures = collectTrailingExecutorFailures(
-      normalizedUser,
-      store,
-      params.activity ?? [],
-      latestHumanMs,
-      nowMs,
-    )
+    const executorFailures = collectTrailingExecutorFailures(normalizedUser, store, params.activity ?? [], latestHumanMs, nowMs)
     const executorBackoffMs = computeExecutorFailureBackoffMs(executorFailures.consecutiveFailures)
     const executorInFailureBackoff = Boolean(
       executorFailures.consecutiveFailures >= 1
       && executorFailures.latestFailedAtMs !== null
       && nowMs - executorFailures.latestFailedAtMs < executorBackoffMs,
     )
+    const executorZeroChange = !hasEmbodiedInFlight && !executorInFailureBackoff && candidateSet.has('robot-autonomy-executor')
+      ? hasZeroChangeAutonomousExecutorSaturation({
+          username: normalizedUser, store, activity: params.activity ?? [],
+          observation: params.observation, baselineFloorMs, quietReentryMs, nowMs,
+        })
+      : { saturated: false, latestAtMs: null }
 
     for (const id of params.candidateTaskIds) {
       if (id === 'robot-autonomy-executor') {
@@ -1040,6 +1101,11 @@ export function evaluateAutonomyGovernorGate(params: {
         }
         if (!hasEmbodiedInFlight && executorInFailureBackoff) {
           gatedOperations[id] = 'failure_backoff'
+          continue
+        }
+        if (!hasEmbodiedInFlight && executorZeroChange.saturated) {
+          gatedOperations[id] = 'saturated_unchanged_evidence'
+          saturatedOperationIds.push(id)
           continue
         }
       }
@@ -1076,6 +1142,7 @@ export function evaluateAutonomyGovernorGate(params: {
     if (
       admittedTaskIds.length === 0
       && params.candidateTaskIds.length > 0
+      && !params.candidateTaskIds.includes('robot-autonomy-executor')
       && params.candidateTaskIds.every(id => gatedOperations[id] === 'saturated_unchanged_evidence')
     ) {
       const saturatedFallback = [...params.candidateTaskIds]

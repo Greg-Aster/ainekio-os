@@ -413,6 +413,9 @@ export async function executeInnerCuriosityState(
     const existingQuestion = stableQuestionId
       ? await getQuestion(username, stableQuestionId)
       : null;
+    if (!dependencies.countPendingQuestions) {
+      await curiosityQuestionStore.expireAgeStalePendingQuestions(username);
+    }
     const openQuestions = await countPending(username);
     if (existingQuestion && existingQuestion.status !== 'pending') {
       return {

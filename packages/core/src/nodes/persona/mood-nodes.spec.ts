@@ -218,3 +218,59 @@ test('MoodPersonaSwitchNode prefers review.username over raw userId and blocks N
   assert.equal(switched.activeFacet, 'work')
   assert.equal(loadPersonaFacetConfig(username).activeFacet, 'work')
 })
+
+test('MoodContextLoaderNode stays eligible on Stage 3/4 Persona LoRA profiles (includePersonaSummary: false) while gating manually disabled persona', async t => {
+  const { username, root } = setupEncryptedProfile(t)
+
+  // Manually disabling includePersonaSummary WITHOUT an active Persona LoRA -> eligible: false
+  storageClient.writeSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'models.json',
+    encoding: 'utf8',
+    data: JSON.stringify({
+      version: '1.0',
+      description: 'Test model registry',
+      models: {
+        'base-persona': { id: 'base-persona', provider: 'llama-cpp', model: 'qwen3.5', roles: ['persona'] },
+      },
+      defaults: { persona: 'base-persona' },
+      globalSettings: { includePersonaSummary: false },
+    }, null, 2),
+  })
+  const withoutLora = await MoodContextLoaderNode.execute({}, { username }, {})
+  assert.equal(withoutLora.eligible, false)
+  assert.equal(withoutLora.reviewContext.personaDisabled, true)
+
+  // Graduated Stage 3/4 Persona LoRA active on defaults.persona with includePersonaSummary: false -> eligible: true
+  const adapterFile = path.join(root, 'out', 'adapters', '2026-12-20', '2026-12-20-persona', 'adapter.gguf')
+  fs.mkdirSync(path.dirname(adapterFile), { recursive: true })
+  fs.writeFileSync(adapterFile, 'gguf-fixture')
+  storageClient.writeSync({
+    username,
+    category: 'config',
+    subcategory: 'etc',
+    relativePath: 'models.json',
+    encoding: 'utf8',
+    data: JSON.stringify({
+      version: '1.0',
+      description: 'Test model registry',
+      models: {
+        'graduated-persona': {
+          id: 'graduated-persona',
+          provider: 'llama-cpp',
+          model: 'qwen3.5',
+          roles: ['persona'],
+          metadata: { trainingRunLabel: '2026-12-20-persona', personaLoraPath: adapterFile },
+          options: { lora: [{ path: adapterFile, scale: 1.0 }] },
+        },
+      },
+      defaults: { persona: 'graduated-persona' },
+      globalSettings: { includePersonaSummary: false },
+    }, null, 2),
+  })
+  const withLora = await MoodContextLoaderNode.execute({}, { username }, {})
+  assert.equal(withLora.eligible, true, 'Graduated Stage 3/4 Persona LoRA profile must remain eligible for Mood reviews')
+  assert.equal(withLora.reviewContext.personaDisabled, false)
+})

@@ -393,6 +393,16 @@ export class CuriosityQuestionStore {
     }
   }
 
+  async expireAgeStalePendingQuestions(
+    username: string,
+    nowMs?: number,
+  ): Promise<string[]> {
+    return this.expireStalePendingQuestions(username, {
+      maxPending: -1,
+      ...(nowMs !== undefined ? { nowMs } : {}),
+    });
+  }
+
   async expireStalePendingQuestions(
     username: string,
     options?: ExpireStaleCuriosityQuestionsOptions,

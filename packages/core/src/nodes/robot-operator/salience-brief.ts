@@ -349,7 +349,16 @@ export function buildGroundedSalienceBrief(params: {
     }
   }
 
-  if (operationId === 'dreamer') {
+  if (operationId === 'inner-curiosity') {
+    return {
+      instruction: overrideInstruction?.trim()
+        || 'Explore one genuine self-directed question in private inner dialogue grounded in recent observations and saved memories.',
+      reason: salienceReason,
+      target: null,
+    }
+  }
+
+  if (operationId === 'dreamer' || operationId === 'daydreamer') {
     return {
       instruction: overrideInstruction?.trim()
         || 'Drift through a calm waking daydream connecting recent impressions with episodic memories.',

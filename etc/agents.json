@@ -1,6 +1,6 @@
 {
   "version": "1.1.0",
-  "revision": 9,
+  "revision": 10,
   "description": "Canonical finite-agent registry. Trigger Manager manages its own entries; robot-operator-owned workflows remain outside Trigger Manager runtime.",
   "globalSettings": {
     "pauseAll": false,
@@ -155,6 +155,25 @@
       "startupPolicy": "skip",
       "runtimeOwner": "robot-operator"
     },
+    "train-of-thought": {
+      "id": "train-of-thought",
+      "enabled": true,
+      "type": "manual",
+      "priority": "low",
+      "agentPath": "train-of-thought/cli.ts",
+      "usesLLM": true,
+      "maxRetries": 1,
+      "comment": "Selected by Active Operator activation assessment or explicit invocation.",
+      "lifecycle": "scheduled-work",
+      "handler": "agent.train-of-thought",
+      "allowedModes": [
+        "reactive",
+        "semi",
+        "full"
+      ],
+      "startupPolicy": "skip",
+      "runtimeOwner": "robot-operator"
+    },
     "curiosity": {
       "id": "curiosity",
       "enabled": true,
@@ -271,7 +290,7 @@
       "id": "mood",
       "displayName": "Mood",
       "description": "Reviews recent conversation or inner dialogue and selects an enabled persona facet through the editable Mood Persona Review graph.",
-      "enabled": false,
+      "enabled": true,
       "type": "event",
       "lifecycle": "scheduled-work",
       "handler": "agent.mood",

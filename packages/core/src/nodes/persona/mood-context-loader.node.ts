@@ -1,4 +1,5 @@
 import { getUserContext } from '../../context.js';
+import { loadModelRegistry } from '../../model-resolver.js';
 import {
   isPersonaSummaryGloballyEnabled,
   loadMoodSettings,
@@ -8,6 +9,7 @@ import {
   readPersonaFacetFile,
   type PersonaFacetDefinition,
 } from '../../persona-facets.js';
+import { resolveActivePersonaLoraDescriptor } from '../../persona-lora-lifecycle.js';
 import { loadBufferForUser, type ConversationMessage } from '../../conversation-buffer.js';
 import { getUser } from '../../users.js';
 import { defineNode, type NodeDefinition } from '../types.js';
@@ -84,7 +86,9 @@ export const MoodContextLoaderNode: NodeDefinition = defineNode({
     const facets = loadPersonaFacetConfig(username);
     const activeFacet = facets.activeFacet;
     const personaSummaryEnabled = isPersonaSummaryGloballyEnabled(username);
-    const personaDisabled = activeFacet === 'inactive' || !personaSummaryEnabled;
+    const personaLoraActive = !personaSummaryEnabled
+      && resolveActivePersonaLoraDescriptor(loadModelRegistry(false, username)) !== null;
+    const personaDisabled = activeFacet === 'inactive' || (!personaSummaryEnabled && !personaLoraActive);
     const candidates: MoodPersonaCandidate[] = Object.entries(facets.facets)
       .filter(([id, facet]) => id !== 'inactive' && facet.enabled && Boolean(facet.personaFile))
       .map(([id, facet]) => ({
