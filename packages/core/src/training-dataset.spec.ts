@@ -189,7 +189,18 @@ test('structural validator excludes test-harness fixtures, leaked curator meta-r
   const telemetryLoop = {
     ...input.records[3]!,
     id: 'telemetry-loop-1',
-    assistantResponse: 'My audio capture system shows zero confidence on that last input (the frame came back with "confidence":0.0 and camera_ready:false).',
+    assistantResponse: 'I did not catch that clearly — the frame shows camera_ready:false with confidence 0.0 and no motion data.',
+  }
+  const asyncBigBrotherCallback = {
+    ...input.records[4]!,
+    id: 'big-brother-cb-1',
+  }
+  const bbSource = input.sources.find(s => s.id === asyncBigBrotherCallback.sourceMemoryIds[1])!
+  bbSource.metadata = { ...bbSource.metadata, idempotencyKey: 'big-brother-tools:task-1:effect:0:assistant' }
+  const rawDelegationJson = {
+    ...input.records[5]!,
+    id: 'raw-delegation-json-1',
+    assistantResponse: '{"currentInstruction":"what is on port 3099?","delegatedRequest":"Check port 3099"}',
   }
 
   const mutatedRecords = [
@@ -197,7 +208,9 @@ test('structural validator excludes test-harness fixtures, leaked curator meta-r
     harnessBySourceMeta,
     leakedCuratorMeta,
     telemetryLoop,
-    ...input.records.slice(4),
+    asyncBigBrotherCallback,
+    rawDelegationJson,
+    ...input.records.slice(6),
   ]
   const selected = selectPersonalizationDataset({ ...input, records: mutatedRecords }, settings)
   const exportedCuratedIds = new Set(
@@ -207,7 +220,9 @@ test('structural validator excludes test-harness fixtures, leaked curator meta-r
   assert.equal(exportedCuratedIds.has('harness-meta-1'), false)
   assert.equal(exportedCuratedIds.has('leaked-meta-1'), false)
   assert.equal(exportedCuratedIds.has('telemetry-loop-1'), false)
-  assert.equal(selected.excluded['contaminated-harness-or-meta'], 4)
+  assert.equal(exportedCuratedIds.has('big-brother-cb-1'), false)
+  assert.equal(exportedCuratedIds.has('raw-delegation-json-1'), false)
+  assert.equal(selected.excluded['contaminated-harness-or-meta'], 6)
 })
 
 test('multi-day hardware bridge sessionIds scope split groups by UTC day without leaking same-day turns or poisoning later days', () => {

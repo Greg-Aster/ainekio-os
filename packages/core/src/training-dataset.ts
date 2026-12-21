@@ -10,9 +10,10 @@ import { scanCuratedMemories, sourceCurationStatus } from './nodes/curator/curat
 import { parseTrainingDataSettings, validatePersonalizationSample, type PersonalizationSample, type TrainingDataSettings, type CognitiveMode, type TrainingObjective } from './training-schema.js'
 import { isOperationalStatusInnerEntry } from './subconscious-governor/foreground-mind.js'
 
-const HARNESS_IDENTITY_PATTERN = /\bRobot Function Tester\b/i
+const HARNESS_IDENTITY_PATTERN = /\b(?:Robot Function Tester|Greg['’]s test agent)\b/i
 const LEAKED_CURATOR_META_RESPONSE_PATTERN = /^(?:None provided\s*\(standalone\b|This is a standalone (?:creative writing|memory|reflection)\b)|(?:\bdoes not contain a conversational exchange between user and assistant\b)/i
-const RAW_TELEMETRY_ECHO_LOOP_PATTERN = /"confidence"\s*:\s*0(?:\.0+)?\b[\s\S]*\bcamera_ready\s*:\s*false\b|\bcamera_ready\s*:\s*false\b[\s\S]*"confidence"\s*:\s*0(?:\.0+)?\b/i
+const RAW_TELEMETRY_ECHO_LOOP_PATTERN = /\bconfidence["']?\s*[:=]?\s*0(?:\.0+)?\b[\s\S]*\bcamera_ready\s*:\s*false\b|\bcamera_ready\s*:\s*false\b[\s\S]*\bconfidence["']?\s*[:=]?\s*0(?:\.0+)?\b/i
+const RAW_DELEGATION_JSON_PATTERN = /^\s*\{\s*"(?:currentInstruction|delegatedRequest)"\s*:/
 const HARNESS_TAGS = new Set(['test-harness', 'smoke-test', 'qualification-fixture'])
 
 /**
@@ -40,6 +41,7 @@ export function isContaminatedPersonalizationRecord(
   if (
     LEAKED_CURATOR_META_RESPONSE_PATTERN.test(assistantText)
     || RAW_TELEMETRY_ECHO_LOOP_PATTERN.test(assistantText)
+    || RAW_DELEGATION_JSON_PATTERN.test(assistantText)
   ) {
     return true
   }
@@ -55,6 +57,7 @@ export function isContaminatedPersonalizationRecord(
         if (
           meta.testHarness === true
           || meta.syntheticTest === true
+          || String(meta.idempotencyKey ?? '').startsWith('big-brother-tools:')
           || HARNESS_IDENTITY_PATTERN.test(String(meta.senderName ?? ''))
           || HARNESS_IDENTITY_PATTERN.test(String(meta.actor ?? ''))
         ) {
