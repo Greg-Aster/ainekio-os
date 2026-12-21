@@ -291,6 +291,7 @@ export async function executeEnvironmentObservation(
   }
 
   const [{ loadGraphForMode }, { runGraph }, {
+    deliverRapidMovementToActiveHumanExecutions,
     isHumanVoiceObservationTask,
     isPhysicalDisruptionBodyEventTask,
     supersedeActiveEnvironmentExecutionsInQueue,
@@ -319,10 +320,13 @@ export async function executeEnvironmentObservation(
       supersedeActiveEnvironmentExecutionsInQueue(queueManager, user.username, supersedeOptions);
     }
   } else if (disruption.isPhysicalDisruption && user.role !== 'guest') {
+    const absorbedByHumanIds = disruption.kind === 'rapid_movement'
+      ? deliverRapidMovementToActiveHumanExecutions(user.username, task)
+      : [];
     const supersedeOptions = {
       sessionId: disruption.sessionId || undefined,
       reason: `Interrupted by physical body event (${disruption.kind})`,
-      excludeExecutionIds: task.graphExecutions,
+      excludeExecutionIds: [...(task.graphExecutions ?? []), ...absorbedByHumanIds],
       excludeTaskIds: [task.id],
       isBridgeSession: Boolean(disruption.sessionId),
       preserveQueuedHumanVoice: true,
@@ -331,6 +335,14 @@ export async function executeEnvironmentObservation(
       supersedeActiveEnvironmentExecutions(user.username, supersedeOptions);
     } else {
       supersedeActiveEnvironmentExecutionsInQueue(queueManager, user.username, supersedeOptions);
+    }
+    if (absorbedByHumanIds.length > 0) {
+      return {
+        recorded: true,
+        sessionId: observation.sessionId,
+        graphExecuted: false,
+        deliveredToExecutionIds: absorbedByHumanIds,
+      };
     }
   }
   const loaded = await loadGraphForMode(graphName, user.username);

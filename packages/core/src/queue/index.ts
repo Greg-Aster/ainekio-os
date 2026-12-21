@@ -55,6 +55,7 @@ export {
 export {
   QueueSystem,
   buildRobotOperatorManualTaskInput,
+  deliverRapidMovementToActiveHumanExecutions,
   enqueueCoordinatorTask,
   ensureQueueSystemStarted,
   getQueueSystem,

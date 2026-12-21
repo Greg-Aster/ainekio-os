@@ -277,42 +277,11 @@ export function supersedeActiveEnvironmentExecutionsInQueue(
       const activeIdSet = new Set(activeRecords.map(record => record.executionId));
 
       for (const record of activeRecords) {
-        const entry = store.entryOrNull(record.executionId) as Record<string, any> | null;
-        const entryGraph = entry?.graph && typeof entry.graph === 'object'
-          ? entry.graph as Record<string, any>
-          : null;
-        const entryContext = entry?.context && typeof entry.context === 'object'
-          ? entry.context as Record<string, any>
-          : null;
-        const graphNodeVersions = entryGraph?.nodeVersions && typeof entryGraph.nodeVersions === 'object'
-          ? entryGraph.nodeVersions as Record<string, unknown>
-          : null;
-        const defNodeVersions = record.definition?.nodeVersions && typeof record.definition.nodeVersions === 'object'
-          ? record.definition.nodeVersions as Record<string, unknown>
-          : null;
-
-        const isDirectReasoningLoop = record.executionKind === 'reasoning_turn' || record.executionKind === 'embodied_loop';
-        const hasEnvironmentLoopNodes = Boolean(
-          isDirectReasoningLoop
-          || (graphNodeVersions && ('environment_event_request' in graphNodeVersions || 'embodied_tool_wait' in graphNodeVersions))
-          || (defNodeVersions && ('environment_event_request' in defNodeVersions || 'embodied_tool_wait' in defNodeVersions)),
-        );
-
-        const isChildActiveTask = (
-          record.executionKind === 'active_task'
-          || entryGraph?.cognitiveMode === 'robot-active-task'
-          || entryContext?.cognitiveMode === 'robot-active-task'
-          || record.definition?.graphId === 'Robot Active Task Mode'
-          || (
-            Boolean(defNodeVersions && ('environment_active_task_step' in defNodeVersions || 'environment_active_task_wait' in defNodeVersions))
-            && !hasEnvironmentLoopNodes
-          )
-        );
-
-        if (isChildActiveTask) {
+        const inspected = inspectActiveEnvironmentExecution(store, record, knownBridgeSessions);
+        if (inspected.isChildActiveTask) {
           const parentDispatch = store.executionWork(record.executionId);
           const parentId = parentDispatch?.executionId
-            || (typeof entryContext?.parentExecutionId === 'string' ? entryContext.parentExecutionId.trim() : '');
+            || (typeof inspected.entryContext?.parentExecutionId === 'string' ? inspected.entryContext.parentExecutionId.trim() : '');
           if (parentId) {
             const parentRecord = activeIdSet.has(parentId) ? { status: 'running' as const } : store.find(parentId);
             if (parentRecord && ['running', 'waiting'].includes(parentRecord.status)) {
@@ -320,67 +289,43 @@ export function supersedeActiveEnvironmentExecutionsInQueue(
             }
           }
         } else {
-          const isControllerOrCuratorGraph = !hasEnvironmentLoopNodes && [
-            'Active Operator',
-            'robot-autonomy-controller',
-            'Environment Training Curator',
-            'Big Brother Tool Workflow',
-          ].includes(record.definition?.graphId ?? '');
-          if (isControllerOrCuratorGraph) continue;
-
-          const isEnvironmentMode = (
-            entryGraph?.cognitiveMode === 'environment'
-            || entryContext?.cognitiveMode === 'environment'
-            || hasEnvironmentLoopNodes
-          );
-          const isAutonomyContemplation = !isEnvironmentMode && isAutonomousExecution(store, record.executionId);
-          if (!isEnvironmentMode && !isAutonomyContemplation) continue;
+          if (inspected.isControllerOrCuratorGraph) continue;
+          const isAutonomyContemplation = !inspected.isEnvironmentMode && inspected.isAutonomous;
+          if (!inspected.isEnvironmentMode && !isAutonomyContemplation) continue;
         }
-
-        const existingTask = store.task(record.executionId);
-        const robotCtx = entryContext?.robotOperatorContext && typeof entryContext.robotOperatorContext === 'object'
-          ? entryContext.robotOperatorContext as Record<string, any>
-          : null;
-        const envObs = entryContext?.environmentObservation && typeof entryContext.environmentObservation === 'object'
-          ? entryContext.environmentObservation as Record<string, any>
-          : null;
-
-        const resolvedExecSessionId = (typeof robotCtx?.sessionId === 'string' && robotCtx.sessionId.trim() ? robotCtx.sessionId.trim() : '')
-          || (typeof envObs?.sessionId === 'string' && envObs.sessionId.trim() ? envObs.sessionId.trim() : '')
-          || (typeof existingTask?.personResume?.sessionId === 'string' && existingTask.personResume.sessionId.trim()
-            ? existingTask.personResume.sessionId.trim()
-            : '')
-          || (typeof entryContext?.sessionId === 'string' && knownBridgeSessions.has(entryContext.sessionId.trim())
-            ? entryContext.sessionId.trim()
-            : '');
 
         if (
           requestedIsKnownBridgeSession
-          && resolvedExecSessionId
-          && knownBridgeSessions.has(resolvedExecSessionId)
-          && resolvedExecSessionId !== requestedSessionId
+          && inspected.resolvedExecSessionId
+          && knownBridgeSessions.has(inspected.resolvedExecSessionId)
+          && inspected.resolvedExecSessionId !== requestedSessionId
         ) {
           continue;
         }
 
-        const isAutonomous = Boolean(
-          isAutonomousExecution(store, record.executionId)
-          || entryContext?.autonomy === true,
-        );
+        const taskObjective = typeof inspected.existingTask?.objective === 'string' && inspected.existingTask.objective.trim()
+          ? inspected.existingTask.objective.trim()
+          : '';
+        const humanPromptObjective = inspected.isHumanExecution
+          && typeof inspected.entryContext?.userMessage === 'string'
+          && inspected.entryContext.userMessage.trim()
+          ? inspected.entryContext.userMessage.trim()
+          : '';
+        const objectiveToPark = taskObjective || humanPromptObjective;
 
-        if (isAutonomous && existingTask && typeof existingTask.objective === 'string' && existingTask.objective.trim()) {
-          const rawRobotId = typeof envObs?.state?.body?.robotId === 'string' && envObs.state.body.robotId.trim()
-            ? envObs.state.body.robotId.trim()
+        if (objectiveToPark) {
+          const rawRobotId = typeof inspected.envObs?.state?.body?.robotId === 'string' && inspected.envObs.state.body.robotId.trim()
+            ? inspected.envObs.state.body.robotId.trim()
             : undefined;
           parkedObjectivesToRecord.push({
-            objectiveId: (typeof existingTask.objectiveId === 'string' && existingTask.objectiveId.trim())
-              ? existingTask.objectiveId.trim()
+            objectiveId: (typeof inspected.existingTask?.objectiveId === 'string' && inspected.existingTask.objectiveId.trim())
+              ? inspected.existingTask.objectiveId.trim()
               : record.executionId,
             executionId: record.executionId,
-            objective: existingTask.objective.trim(),
+            objective: objectiveToPark,
             parkedAt: new Date().toISOString(),
             reason: effectiveReason,
-            ...(resolvedExecSessionId ? { sessionId: resolvedExecSessionId } : {}),
+            ...(inspected.resolvedExecSessionId ? { sessionId: inspected.resolvedExecSessionId } : {}),
             ...(rawRobotId ? { robotId: rawRobotId } : {}),
           });
         }
@@ -461,6 +406,179 @@ export function supersedeActiveEnvironmentExecutionsInQueue(
   return cancelledIds;
 }
 
+function inspectActiveEnvironmentExecution(
+  store: ReturnType<typeof openExecutionStore>,
+  record: ReturnType<ReturnType<typeof openExecutionStore>['active']>[number],
+  knownBridgeSessions: ReadonlySet<string>,
+) {
+  const entry = store.entryOrNull(record.executionId) as Record<string, any> | null;
+  const entryGraph = entry?.graph && typeof entry.graph === 'object' ? entry.graph as Record<string, any> : null;
+  const entryContext = entry?.context && typeof entry.context === 'object' ? entry.context as Record<string, any> : null;
+  const graphNodeVersions = entryGraph?.nodeVersions && typeof entryGraph.nodeVersions === 'object'
+    ? entryGraph.nodeVersions as Record<string, unknown>
+    : null;
+  const defNodeVersions = record.definition?.nodeVersions && typeof record.definition.nodeVersions === 'object'
+    ? record.definition.nodeVersions as Record<string, unknown>
+    : null;
+  const isDirectReasoningLoop = record.executionKind === 'reasoning_turn' || record.executionKind === 'embodied_loop';
+  const hasEnvironmentLoopNodes = Boolean(
+    isDirectReasoningLoop
+    || (graphNodeVersions && ('environment_event_request' in graphNodeVersions || 'embodied_tool_wait' in graphNodeVersions))
+    || (defNodeVersions && ('environment_event_request' in defNodeVersions || 'embodied_tool_wait' in defNodeVersions)),
+  );
+  const isChildActiveTask = (
+    record.executionKind === 'active_task'
+    || entryGraph?.cognitiveMode === 'robot-active-task'
+    || entryContext?.cognitiveMode === 'robot-active-task'
+    || record.definition?.graphId === 'Robot Active Task Mode'
+    || (
+      Boolean(defNodeVersions && ('environment_active_task_step' in defNodeVersions || 'environment_active_task_wait' in defNodeVersions))
+      && !hasEnvironmentLoopNodes
+    )
+  );
+  const isControllerOrCuratorGraph = !hasEnvironmentLoopNodes && [
+    'Active Operator',
+    'robot-autonomy-controller',
+    'Environment Training Curator',
+    'Big Brother Tool Workflow',
+  ].includes(record.definition?.graphId ?? '');
+  const isEnvironmentMode = (
+    entryGraph?.cognitiveMode === 'environment'
+    || entryContext?.cognitiveMode === 'environment'
+    || hasEnvironmentLoopNodes
+  );
+  const existingTask = store.task(record.executionId);
+  const robotCtx = entryContext?.robotOperatorContext && typeof entryContext.robotOperatorContext === 'object'
+    ? entryContext.robotOperatorContext as Record<string, any>
+    : null;
+  const envObs = entryContext?.environmentObservation && typeof entryContext.environmentObservation === 'object'
+    ? entryContext.environmentObservation as Record<string, any>
+    : null;
+  const resolvedExecSessionId = (typeof robotCtx?.sessionId === 'string' && robotCtx.sessionId.trim() ? robotCtx.sessionId.trim() : '')
+    || (typeof envObs?.sessionId === 'string' && envObs.sessionId.trim() ? envObs.sessionId.trim() : '')
+    || (typeof existingTask?.personResume?.sessionId === 'string' && existingTask.personResume.sessionId.trim()
+      ? existingTask.personResume.sessionId.trim()
+      : '')
+    || (typeof entryContext?.sessionId === 'string' && knownBridgeSessions.has(entryContext.sessionId.trim())
+      ? entryContext.sessionId.trim()
+      : '');
+  const isAutonomous = Boolean(
+    isAutonomousExecution(store, record.executionId)
+    || entryContext?.autonomy === true
+    || entryContext?.origin === 'autonomy'
+    || robotCtx?.stimulusAgent === 'robot-autonomy-controller'
+    || robotCtx?.robotObserver?.triggerSource === 'autonomy',
+  );
+  const hasBodyEventOnlyStimulus = Boolean(
+    !isAutonomous
+    && entryContext?.origin !== 'human'
+    && !(typeof entryContext?.userMessage === 'string' && entryContext.userMessage.trim())
+    && envObs?.state?.bodyEvent,
+  );
+  const isHumanExecution = !isAutonomous && !hasBodyEventOnlyStimulus && (
+    entryContext?.origin === 'human'
+    || (typeof entryContext?.userMessage === 'string' && Boolean(entryContext.userMessage.trim()))
+    || existingTask?.source === 'user'
+  );
+  return {
+    entryContext,
+    existingTask,
+    envObs,
+    isChildActiveTask,
+    isControllerOrCuratorGraph,
+    isEnvironmentMode,
+    resolvedExecSessionId,
+    isAutonomous,
+    isHumanExecution,
+  };
+}
+
+/**
+ * Delivers a non-emergency `rapid_movement` body event into any active
+ * `origin: "human"` Environment Mode execution on the matching session so an
+ * in-flight human request is informed via its live event stream instead of
+ * being hard-cancelled. Returns the execution IDs that absorbed the event.
+ */
+export function deliverRapidMovementToActiveHumanExecutions(
+  username: string,
+  input: Pick<TaskInput, 'type' | 'handler' | 'source' | 'input' | 'metadata'>,
+): string[] {
+  const trimmedUser = typeof username === 'string' ? username.trim() : '';
+  if (!trimmedUser || trimmedUser === 'anonymous' || trimmedUser === 'guest') return [];
+  const disruption = isPhysicalDisruptionBodyEventTask(input);
+  if (!disruption.isPhysicalDisruption || disruption.kind !== 'rapid_movement') return [];
+
+  const resolved = resolvePath({
+    username: trimmedUser,
+    category: 'state',
+    subcategory: 'sessions',
+    relativePath: 'executions.sqlite',
+  });
+  if (!resolved.success || !resolved.path || resolved.usingFallback || !fs.existsSync(resolved.path)) {
+    return [];
+  }
+
+  const rawInput = input.input && typeof input.input === 'object'
+    ? input.input as Record<string, any>
+    : {};
+  const observation = rawInput.observation && typeof rawInput.observation === 'object'
+    ? rawInput.observation as Record<string, any>
+    : rawInput;
+  const bodyEvent = observation?.state?.bodyEvent && typeof observation.state.bodyEvent === 'object'
+    ? observation.state.bodyEvent as Record<string, unknown>
+    : null;
+  const rawEventId = typeof bodyEvent?.event_id === 'string' && bodyEvent.event_id.trim()
+    ? bodyEvent.event_id.trim()
+    : (typeof observation?.id === 'string' && observation.id.trim() ? observation.id.trim() : randomUUID());
+  const liveEventId = `body-event:${rawEventId}`;
+  const timestamp = typeof observation?.timestamp === 'string' && observation.timestamp.trim()
+    ? observation.timestamp.trim()
+    : new Date().toISOString();
+
+  const knownBridgeSessions = new Set(
+    getEnvironmentBridgeHooks().summarizeBridgeState().sessions
+      .map(session => session.sessionId)
+      .filter((id): id is string => typeof id === 'string' && Boolean(id.trim())),
+  );
+  const requestedSessionId = disruption.sessionId;
+  const requestedIsKnownBridgeSession = Boolean(requestedSessionId && knownBridgeSessions.has(requestedSessionId));
+
+  const store = openExecutionStore(trimmedUser);
+  const deliveredIds: string[] = [];
+  try {
+    for (const record of store.active(trimmedUser)) {
+      if (!['running', 'waiting'].includes(record.status)) continue;
+      const inspected = inspectActiveEnvironmentExecution(store, record, knownBridgeSessions);
+      if (inspected.isChildActiveTask || !inspected.isEnvironmentMode || !inspected.isHumanExecution) continue;
+      if (
+        requestedIsKnownBridgeSession
+        && inspected.resolvedExecSessionId
+        && knownBridgeSessions.has(inspected.resolvedExecSessionId)
+        && inspected.resolvedExecSessionId !== requestedSessionId
+      ) {
+        continue;
+      }
+
+      if (!store.findEvent(record.executionId, liveEventId)) {
+        store.appendEvent(record.executionId, {
+          eventId: liveEventId,
+          kind: 'body_event',
+          payload: {
+            kind: 'rapid_movement',
+            ...(bodyEvent ? { bodyEvent } : {}),
+            ...(requestedSessionId ? { sessionId: requestedSessionId } : {}),
+            timestamp,
+          },
+        });
+      }
+      deliveredIds.push(record.executionId);
+    }
+  } finally {
+    store.close();
+  }
+  return deliveredIds;
+}
+
 function applyEnqueueEnvironmentSupersession(
   input: TaskInput,
   supersede: (username: string, options?: SupersedeEnvironmentExecutionOptions) => void,
@@ -509,9 +627,13 @@ function applyEnqueueEnvironmentSupersession(
   } else {
     const disruption = isPhysicalDisruptionBodyEventTask(input);
     if (disruption.isPhysicalDisruption) {
+      const absorbedByHumanIds = disruption.kind === 'rapid_movement'
+        ? deliverRapidMovementToActiveHumanExecutions(username, input)
+        : [];
       supersede(username, {
         sessionId: disruption.sessionId || undefined,
         reason: `Interrupted by physical body event (${disruption.kind})`,
+        ...(absorbedByHumanIds.length > 0 ? { excludeExecutionIds: absorbedByHumanIds } : {}),
         isBridgeSession: Boolean(disruption.sessionId),
         preserveQueuedHumanVoice: true,
       });

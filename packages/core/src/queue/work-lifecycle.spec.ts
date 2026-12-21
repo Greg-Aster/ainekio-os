@@ -1510,3 +1510,227 @@ test('physical disruption body events (tipped, rapid_movement, servo_stall) supe
     await system.dispose();
   }
 });
+
+test('active human Environment Mode execution absorbs rapid_movement into its live event stream without cancellation and parks human objective on tipped/servo_stall preemption', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
+  const { createUser, getUserByUsername } = await import('../users.js');
+  const { openExecutionStore } = await import('../durable-execution/storage.js');
+  const { executionWorkInput } = await import('../durable-execution/coordinator-outbox.js');
+  const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
+  const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js');
+  const { defineNode } = await import('../nodes/types.js');
+  const { QueueSystem } = await import('./queue-system.js');
+
+  if (!getAuthenticatedRuntimeId()) beginAuthenticatedRuntime();
+  const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+  fs.mkdirSync(path.join(root, 'etc', 'cognitive-graphs'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'etc', 'queue.json'), path.join(root, 'etc', 'queue.json'));
+  if (!fs.existsSync(path.join(root, 'etc', 'agents.json'))) {
+    fs.copyFileSync(path.join(repoRoot, 'etc', 'agents.json'), path.join(root, 'etc', 'agents.json'));
+  }
+
+  const username = 'env-preserve-human-cat';
+  if (!getUserByUsername(username)) {
+    createUser(username, 'fixture-password', 'standard');
+  }
+  resetForegroundMindCache(username);
+
+  let bodyGraphRuns = 0;
+  const probeGraphName = 'human-rapid-movement-probe';
+  const probeNodeId = 'test_human_rapid_movement_probe_node';
+  const probeNode = defineNode({
+    id: probeNodeId,
+    name: probeNodeId,
+    category: 'utility',
+    description: 'Counts competing body_event graph executions',
+    inputs: [],
+    outputs: [{ name: 'ok', type: 'boolean' }],
+    execute: async () => {
+      bodyGraphRuns += 1;
+      return { ok: true };
+    },
+  });
+  nodeRegistry.set(probeNode.id, probeNode);
+  nodeExecutors.set(probeNode.id, probeNode.execute);
+  fs.writeFileSync(
+    path.join(root, 'etc', 'cognitive-graphs', `${probeGraphName}-mode.json`),
+    JSON.stringify({
+      version: '1.0',
+      format: 'svelte-flow',
+      name: 'Human Rapid Movement Probe',
+      cognitiveMode: 'environment',
+      scheduler: {
+        version: 1,
+        activation: 'demand',
+        skippedState: 'explicit',
+        sideEffectOrder: 'serial-topological",',
+        maxLoopIterations: 5,
+      },
+      nodes: [{
+        id: 'probe',
+        type: 'genericNode',
+        position: { x: 0, y: 0 },
+        data: { label: 'probe', nodeType: probeNodeId, properties: {} },
+      }],
+      edges: [],
+    }).replace('"serial-topological",', '"serial-topological"'),
+  );
+
+  const seedActiveHumanTurn = (system: InstanceType<typeof QueueSystem>, userMessage: string, withTaskRow = true) => {
+    const envDef = {
+      graphId: 'Environment Mode',
+      graphHash: `env-human-cat-hash-${randomUUID()}`,
+      runtimeVersion: 'langgraph-svelteflow-1:test',
+      checkpointSchemaVersion: 1,
+      nodeVersions: {
+        environment_event_request: 'v1',
+        embodied_tool_wait: 'v1',
+      },
+    };
+    const objectiveId = `obj-human-${randomUUID()}`;
+    const resumeEffectId = `eff-human-resume-${randomUUID()}`;
+    const store = openExecutionStore(username);
+    let executionId!: string;
+    let resumeTaskId!: string;
+    try {
+      const record = store.enter(
+        username,
+        envDef,
+        `human-cat-exec-${randomUUID()}`,
+        {
+          graph: { name: 'Environment Mode', cognitiveMode: 'environment' },
+          context: {
+            cognitiveMode: 'environment',
+            origin: 'human',
+            userMessage,
+            sessionId: 'ainekio-01',
+            environmentObservation: {
+              sessionId: 'ainekio-01',
+              state: { body: { robotId: 'ainekio-p4-e6ebe5' } },
+            },
+          },
+        },
+        'critical',
+      );
+      executionId = record.executionId;
+      const lease = store.claim(executionId, envDef);
+      try {
+        store.db.transaction(() => {
+          store.commitTransition(executionId, `cp-human-${randomUUID()}`, {
+            transitionId: `tx-human-${randomUUID()}`,
+            status: 'waiting',
+            ...(withTaskRow ? {
+              task: {
+                objectiveId,
+                executionId,
+                completionCriteria: userMessage,
+                objective: userMessage,
+                instruction: userMessage,
+                source: 'user',
+                decision: { outcome: 'continue', reason: 'Turning to prowl', objectiveComplete: false },
+                selectedAction: { type: 'move', direction: 'left' },
+                actionId: `act-${randomUUID()}`,
+                actionStatus: 'dispatched',
+                feedback: null,
+                baselineFrame: null,
+                updatedAt: new Date().toISOString(),
+              },
+            } : {}),
+            dispatches: [{
+              effectId: resumeEffectId,
+              kind: 'graph_resume',
+              payload: { executionId },
+            }],
+          });
+        }).immediate();
+        store.settle(lease, 'waiting', 'action_result');
+      } finally {
+        store.release(lease);
+      }
+      const resumeTask = system.queue.enqueue(executionWorkInput(store, store.dispatch(resumeEffectId)));
+      store.acknowledgeAdmission(resumeEffectId, resumeTask.id);
+      resumeTaskId = resumeTask.id;
+    } finally {
+      store.close();
+    }
+    return { executionId, objectiveId, resumeTaskId };
+  };
+
+  const makeBodyTask = (kind: 'rapid_movement' | 'tipped', eventId: string) => ({
+    type: 'environment_observation' as const,
+    handler: 'environment.observation',
+    source: 'environment' as const,
+    username,
+    cognitiveMode: 'environment' as const,
+    input: {
+      graph: probeGraphName,
+      observation: {
+        id: `obs-${kind}-${randomUUID()}`,
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        sessionId: 'ainekio-01',
+        timestamp: '2026-12-21T04:17:48.175Z',
+        metadata: { perceptionEvent: 'body_event' },
+        state: {
+          bodyEvent: {
+            name: 'body_event',
+            event_id: eventId,
+            data: { kind, rotation_dps: 190.94, tilt_degrees: 3.02 },
+          },
+        },
+      },
+    },
+    metadata: { producer: 'environment-bridge', sessionId: 'ainekio-01' },
+  });
+
+  const system = new QueueSystem();
+  try {
+    assert.equal(system.initialize(), true);
+
+    const catPrompt = 'please wander around pretending you are a cat and make meowing noises';
+    const humanTurn = seedActiveHumanTurn(system, catPrompt, true);
+
+    // 1. rapid_movement during active human turn -> delivered into live event stream, NOT cancelled, competing body_event graph skipped
+    const rapidTask = system.enqueue(makeBodyTask('rapid_movement', 'rapid-cat-106'));
+    assert.ok(system.queue.claim(rapidTask.id));
+    await (system.engine as unknown as { execute(work: typeof rapidTask): Promise<void> }).execute(rapidTask);
+    assert.equal(system.queue.getTask(rapidTask.id)?.state, 'completed');
+    assert.equal(bodyGraphRuns, 0, 'rapid_movement absorbed by active human turn must not launch a competing reply graph');
+
+    {
+      const verifyStore = openExecutionStore(username);
+      try {
+        assert.equal(verifyStore.get(humanTurn.executionId).status, 'waiting', 'Active human execution must remain alive');
+        const bodyEvents = verifyStore.events(humanTurn.executionId).filter(ev => ev.kind === 'body_event');
+        assert.equal(bodyEvents.length, 1, 'rapid_movement must be recorded once on active human execution');
+        assert.equal((bodyEvents[0]!.payload as any)?.kind, 'rapid_movement');
+      } finally {
+        verifyStore.close();
+      }
+      assert.equal(system.queue.getTask(humanTurn.resumeTaskId)?.state, 'queued', 'Human turn resume work must not be cancelled');
+    }
+
+    // 2. Hardware safety disruption (tipped) preempts active human turn AND parks human objective in ForegroundMind
+    const tippedTask = system.enqueue(makeBodyTask('tipped', 'tipped-cat-1'));
+    assert.equal(tippedTask.state, 'queued');
+    {
+      const verifyStore = openExecutionStore(username);
+      try {
+        assert.equal(verifyStore.get(humanTurn.executionId).status, 'cancelled');
+      } finally {
+        verifyStore.close();
+      }
+      const foreground = readForegroundMindState(username);
+      assert.equal(foreground.parkedObjectiveSummary?.executionId, humanTurn.executionId);
+      assert.equal(foreground.parkedObjectiveSummary?.objectiveId, humanTurn.objectiveId);
+      assert.equal(foreground.parkedObjectiveSummary?.objective, catPrompt);
+      assert.equal(foreground.parkedObjectiveSummary?.reason, 'Interrupted by physical body event (tipped)');
+    }
+  } finally {
+    nodeRegistry.delete(probeNode.id);
+    nodeExecutors.delete(probeNode.id);
+    resetForegroundMindCache(username);
+    await system.dispose();
+  }
+});
