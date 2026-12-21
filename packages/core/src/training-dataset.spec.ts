@@ -399,3 +399,134 @@ test('inspectTrainingDataset excludes superseded mid-loop progressUpdate pairs o
   assert.equal(afterRecurate.records.length, 1)
   assert.equal(afterRecurate.records[0]!.assistantResponse, 'The proving lab desk is clear.')
 })
+
+test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-human Environment Mode turns while keeping tool-free human dialogue and reflections', () => {
+  const settings = parseTrainingDataSettings({
+    objective: 'assistant-continuation',
+    objectivesByMode: { environment: 'assistant-continuation', dual: 'assistant-continuation' },
+    includePersona: false,
+    maxSyntheticPercent: 50,
+    memoryTypes: { percentages: { conversation: 100, reflection: 100 } },
+  })
+
+  const sources: EpisodicEvent[] = [
+    // 1) Valid 1-turn tool-free human Environment Mode exchange -> KEEP
+    {
+      id: 'clean-human-u',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:00:00.000Z',
+      content: 'How are you feeling tonight?',
+      metadata: { role: 'user', origin: 'human', sessionId: 's-clean', cognitiveMode: 'environment', idempotencyKey: 'clean-1:user' },
+    },
+    {
+      id: 'clean-human-a',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:00:02.000Z',
+      content: 'Rested and glad to hear your voice, Greg.',
+      metadata: {
+        role: 'assistant',
+        origin: 'human',
+        inReplyTo: 'clean-1:user',
+        sessionId: 's-clean',
+        cognitiveMode: 'environment',
+        embodiedTurn: {
+          origin: 'human',
+          objectiveStatus: 'done',
+          stepCount: 1,
+          hadPhysicalActionReceipt: false,
+          hadVisualFrameReceipt: false,
+          toolsExecuted: [],
+        },
+      },
+    },
+    // 2) Tool-executing human Environment Mode turn -> EXCLUDE (prevents tool-free SFT <tool_call> suppression)
+    {
+      id: 'tool-exec-u',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:05:00.000Z',
+      content: 'Please wander around pretending you are a cat.',
+      metadata: { role: 'user', origin: 'human', sessionId: 's-tool', cognitiveMode: 'environment', idempotencyKey: 'tool-1:user' },
+    },
+    {
+      id: 'tool-exec-a',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:05:04.000Z',
+      content: 'Meow! Prowling across the floor now.',
+      metadata: {
+        role: 'assistant',
+        origin: 'human',
+        inReplyTo: 'tool-1:user',
+        sessionId: 's-tool',
+        cognitiveMode: 'environment',
+        embodiedTurn: {
+          origin: 'human',
+          objectiveStatus: 'done',
+          stepCount: 2,
+          hadPhysicalActionReceipt: true,
+          hadVisualFrameReceipt: false,
+          toolsExecuted: [
+            { step: 1, tool: 'move_body', ok: true, actionKind: 'forward', receiptState: 'completed' },
+            { step: 1, tool: 'speak_aloud', ok: true, speakMode: 'conversation' },
+          ],
+        },
+      },
+    },
+    // 3) Legacy flattened multi-step \n\n pre/post-action narration -> EXCLUDE
+    {
+      id: 'flattened-u',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:10:00.000Z',
+      content: 'Stand up and check the desk.',
+      metadata: { role: 'user', origin: 'human', sessionId: 's-flat', cognitiveMode: 'environment', idempotencyKey: 'flat-1:user' },
+    },
+    {
+      id: 'flattened-a',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:10:05.000Z',
+      content: 'Standing up to take a look now.\n\nI am upright and the desk in front of me is clear.',
+      metadata: { role: 'assistant', origin: 'human', inReplyTo: 'flat-1:user', sessionId: 's-flat', cognitiveMode: 'environment' },
+    },
+    // 4) Non-human origin ('autonomy' / 'body_event') paired or curated exchange -> EXCLUDE
+    {
+      id: 'nonhuman-u',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:15:00.000Z',
+      content: '[Physical body event: rapid_movement]',
+      metadata: { role: 'user', origin: 'body_event', sessionId: 's-body', cognitiveMode: 'environment', idempotencyKey: 'body-1:user' },
+    },
+    {
+      id: 'nonhuman-a',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:15:02.000Z',
+      content: 'That was a sudden spin!',
+      metadata: { role: 'assistant', origin: 'body_event', inReplyTo: 'body-1:user', sessionId: 's-body', cognitiveMode: 'environment' },
+    },
+    // 5) Multi-paragraph reflection synthesis -> KEEP (multi-paragraph prose is valid outside embodied conversation turns)
+    {
+      id: 'reflection-1',
+      type: 'reflection',
+      timestamp: '2026-12-20T18:20:00.000Z',
+      content: 'Quiet evening in the workshop.\n\nListening before moving keeps our rhythm natural.',
+      metadata: { cognitiveMode: 'dual', sessionId: 's-reflect' },
+    },
+  ]
+
+  const assembly = assembleCuratorSources(sources.map(s => ({ ...s, path: `/tmp/${s.id}.json` })))
+  const records = assembly.memories.map(m => parseCuratorResponse(JSON.stringify({
+    conversationalEssence: 'Curated fixture',
+    suitableForTraining: true,
+    ...(m.type === 'reflection' ? { userMessage: 'What stood out to you tonight?' } : {}),
+  }), m, '2026-12-20T19:00:00.000Z'))
+
+  const selected = selectPersonalizationDataset(
+    { sources, records, cutoff: '2026-12-20T20:00:00.000Z' },
+    settings,
+  )
+  const kept = [...selected.train, ...selected.evaluation]
+  const keptResponses = kept.map(row => row.messages.at(-1)?.content)
+
+  assert.equal(kept.length, 2)
+  assert.ok(keptResponses.includes('Rested and glad to hear your voice, Greg.'))
+  assert.ok(keptResponses.includes('Quiet evening in the workshop.\n\nListening before moving keeps our rhythm natural.'))
+  assert.equal(selected.excluded['contaminated-harness-or-meta'], 3)
+})

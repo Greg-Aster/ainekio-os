@@ -254,6 +254,60 @@ export function isUnpromptedAutonomousConversation(
   return meta.origin === 'body_event' || meta.origin === 'autonomy' || meta.source === 'autonomy';
 }
 
+/**
+ * Excludes tool-executing, multi-step `\n\n`-flattened, or non-human embodied
+ * Environment Mode turns from plain-text tool-free `[system, user, assistant]`
+ * Persona SFT exports so Persona LoRAs shape companion voice and reflective
+ * syntheses without learning to suppress `<tool_call>` emission.
+ */
+export function isToolExecutingOrNonHumanEmbodiedRecord(
+  record: Pick<CuratedMemory, 'cognitiveMode' | 'memoryType' | 'assistantResponse' | 'sourceMemoryIds'>,
+  sourcesById?: ReadonlyMap<string, Pick<EpisodicMemory, 'type' | 'content' | 'response' | 'metadata'>>,
+): boolean {
+  const assistantText = typeof record.assistantResponse === 'string' ? record.assistantResponse.trim() : '';
+  if (
+    record.cognitiveMode === 'environment'
+    && record.memoryType === 'conversation'
+    && /\r?\n\s*\r?\n/.test(assistantText)
+  ) {
+    return true;
+  }
+  if (!sourcesById) return false;
+
+  const checkOrigin = record.cognitiveMode === 'environment' || record.memoryType === 'conversation';
+  for (const sourceId of record.sourceMemoryIds) {
+    const source = sourcesById.get(sourceId);
+    const meta = isPlainObject(source?.metadata) ? source.metadata : null;
+    if (!meta) continue;
+
+    const embodiedTurn = isPlainObject(meta.embodiedTurn) ? meta.embodiedTurn : null;
+    if (
+      embodiedTurn
+      && (
+        (Array.isArray(embodiedTurn.toolsExecuted) && embodiedTurn.toolsExecuted.length > 0)
+        || embodiedTurn.hadPhysicalActionReceipt === true
+        || embodiedTurn.hadVisualFrameReceipt === true
+      )
+    ) {
+      return true;
+    }
+
+    if (checkOrigin) {
+      const origin = typeof meta.origin === 'string' ? meta.origin.trim() : '';
+      const turnOrigin = embodiedTurn && typeof embodiedTurn.origin === 'string' ? embodiedTurn.origin.trim() : '';
+      if (
+        (origin.length > 0 && origin !== 'human')
+        || (turnOrigin.length > 0 && turnOrigin !== 'human')
+        || meta.source === 'autonomy'
+        || meta.dialogueSource === 'robot-autonomy-controller'
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function isFastRejectedCuratorMemory(
   policy: ProfileMemoryTypePolicy | null,
   memory: Pick<EpisodicMemory, 'type' | 'response' | 'tags' | 'metadata'>,

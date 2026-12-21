@@ -5,7 +5,13 @@ import { getStorageStatus, resolveProfileRoot } from './storage-client.js'
 import { loadPersonaCore } from './identity.js'
 import { buildPersonaSummary } from './persona-summary.js'
 import { episodicSourceHash, matchesEpisodicSourceHash, scanEpisodicMemoryRecords, type EpisodicEvent } from './memory.js'
-import { CURATOR_POLICY_VERSION, isTrainingCuratedMemory, isUnpromptedAutonomousConversation, type CuratedMemory } from './nodes/curator/contracts.js'
+import {
+  CURATOR_POLICY_VERSION,
+  isToolExecutingOrNonHumanEmbodiedRecord,
+  isTrainingCuratedMemory,
+  isUnpromptedAutonomousConversation,
+  type CuratedMemory,
+} from './nodes/curator/contracts.js'
 import { scanCuratedMemories, sourceCurationStatus } from './nodes/curator/curated-store.js'
 import { assembleCuratorSources } from './nodes/curator/source-assembler.js'
 import { parseTrainingDataSettings, validatePersonalizationSample, type PersonalizationSample, type TrainingDataSettings, type CognitiveMode, type TrainingObjective } from './training-schema.js'
@@ -45,6 +51,9 @@ export function isContaminatedPersonalizationRecord(
     || RAW_DELEGATION_JSON_PATTERN.test(assistantText)
     || (record.provenance?.kind === 'synthetic-exchange' && /^(?:none|n\/a|null)\b/i.test(userText))
   ) {
+    return true
+  }
+  if (isToolExecutingOrNonHumanEmbodiedRecord(record, sourcesById)) {
     return true
   }
   if (sourcesById) {

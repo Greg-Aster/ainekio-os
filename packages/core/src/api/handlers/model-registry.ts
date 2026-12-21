@@ -526,6 +526,28 @@ function normalizeProviderCapabilities(value: unknown): Array<'text' | 'image'> 
   return [...capabilities]
 }
 
+function readAdapterLineageStatusByModelId(username: string): Map<string, { rolledBack: boolean; rolledBackAt?: string; lineageActive: boolean }> {
+  const statusById = new Map<string, { rolledBack: boolean; rolledBackAt?: string; lineageActive: boolean }>();
+  const read = storageClient.readSync({ username, category: 'state', subcategory: 'training', relativePath: 'adapter-lineage.json', encoding: 'utf8' });
+  if (!read.success || typeof read.data !== 'string' || !read.data.trim()) return statusById;
+  try {
+    const parsed = JSON.parse(read.data) as { entries?: Record<string, Array<{ modelId?: unknown; parentModelId?: unknown; rolledBackAt?: unknown }>> };
+    for (const list of Object.values(parsed?.entries ?? {})) {
+      if (!Array.isArray(list)) continue;
+      const activeTip = [...list].reverse().find(item => typeof item?.modelId === 'string' && !(typeof item.rolledBackAt === 'string' && item.rolledBackAt.trim()));
+      for (const item of list) {
+        if (typeof item?.parentModelId === 'string' && item.parentModelId.startsWith('llama-cpp-lora.') && !statusById.has(item.parentModelId)) {
+          statusById.set(item.parentModelId, { rolledBack: !activeTip, lineageActive: false });
+        }
+        if (typeof item?.modelId !== 'string' || !item.modelId.trim()) continue;
+        const rolledBackAt = typeof item.rolledBackAt === 'string' && item.rolledBackAt.trim() ? item.rolledBackAt.trim() : undefined;
+        statusById.set(item.modelId.trim(), { rolledBack: Boolean(rolledBackAt), ...(rolledBackAt ? { rolledBackAt } : {}), lineageActive: activeTip === item });
+      }
+    }
+  } catch { /* ignore malformed optional lineage state */ }
+  return statusById;
+}
+
 /**
  * GET /api/model-registry - Get model registry (owner or standard)
  */
@@ -549,6 +571,7 @@ export async function handleGetModelRegistry(req: UnifiedRequest): Promise<Unifi
     const backendStatus = await getBackendStatus();
 
     // Process user registry models - this is the ONLY source of truth
+    const lineageByModelId = readAdapterLineageStatusByModelId(user.username);
     let availableModels = collapseModelInventory(
       Object.entries(registry.models || {})
         .filter(([id]) => !isRetiredDevelopmentModelId(id))
@@ -556,6 +579,7 @@ export async function handleGetModelRegistry(req: UnifiedRequest): Promise<Unifi
           const config = isBigBrotherModelId(id) || stored.provider === 'big-brother'
             ? { ...bigBrotherModelDefinition(id, user.username), roles: stored.roles }
             : stored;
+          const lineage = lineageByModelId.get(id);
           return {
             id,
             provider: config.provider,
@@ -565,7 +589,7 @@ export async function handleGetModelRegistry(req: UnifiedRequest): Promise<Unifi
             description: config.description || '',
             adapters: config.adapters || [],
             baseModel: config.baseModel || null,
-            metadata: config.metadata || {},
+            metadata: { ...(config.metadata || {}), ...(lineage || {}) },
             options: config.options || {},
             source: 'user-registry' as const
           };
