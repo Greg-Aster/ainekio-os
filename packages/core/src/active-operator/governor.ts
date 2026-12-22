@@ -15,6 +15,11 @@ import type { RobotAutonomyActivityRecord } from '../nodes/robot-operator/autono
 import { readActiveQueueItems } from '../queue/queue-persister.js'
 import type { QueuedTask } from '../queue/types.js'
 import { getQueueManager } from '../queue/unified-queue-manager.js'
+import {
+  matchesEmbodiedScope,
+  resolveExecutionEmbodiedScope,
+  resolveObservationRobotId,
+} from '../subconscious-governor/foreground-mind.js'
 import type {
   CueRecalledDesire,
   DriveChannelId,
@@ -518,6 +523,18 @@ function collectRecentCompletedInnerRuns(
 
 const SPATIAL_POSE_ACTION_TYPES = new Set(['move', 'requestMotion', 'look'])
 
+function hasFreshInScopeParkedGoal(
+  store: ExecutionStore, username: string, observation: EnvironmentObservation, afterMs: number, latestExecId: string,
+): boolean {
+  const currentScope = { sessionId: observation.sessionId ?? null, robotId: resolveObservationRobotId(observation) }
+  return store.projectedTasks(username, { robotId: currentScope.robotId }).parkedGoals.some(goal => {
+    if (goal.executionId === latestExecId) return false
+    const updatedMs = parseTimestampMs(goal.updatedAt)
+    return updatedMs !== null && updatedMs > afterMs
+      && matchesEmbodiedScope(resolveExecutionEmbodiedScope(store, goal.executionId), currentScope)
+  })
+}
+
 function hasZeroChangeAutonomousExecutorSaturation(params: {
   username: string
   store: ExecutionStore | undefined
@@ -531,9 +548,6 @@ function hasZeroChangeAutonomousExecutorSaturation(params: {
   if (!observation) return { saturated: false, latestAtMs: null }
   if (store) {
     try {
-      if (store.projectedTasks(username).parkedGoals.length > 0) {
-        return { saturated: false, latestAtMs: null }
-      }
       const rows = store.stmt(
         `SELECT execution_id, definition, status, updated_at
          FROM executions
@@ -545,10 +559,12 @@ function hasZeroChangeAutonomousExecutorSaturation(params: {
         status: string
         updated_at: number
       }>
+      const currentScope = { sessionId: observation.sessionId ?? null, robotId: resolveObservationRobotId(observation) }
       for (const row of rows) {
         let def: { graphId?: string; nodeVersions?: Record<string, string> } | undefined
         try { def = JSON.parse(row.definition) } catch { def = undefined }
         if (!isEmbodiedEnvironmentExecution(store, row.execution_id, def?.graphId, def?.nodeVersions)) continue
+        if (!matchesEmbodiedScope(resolveExecutionEmbodiedScope(store, row.execution_id), currentScope)) continue
         if (row.status !== 'completed' || nowMs - row.updated_at >= quietReentryMs) {
           return { saturated: false, latestAtMs: null }
         }
@@ -562,6 +578,9 @@ function hasZeroChangeAutonomousExecutorSaturation(params: {
           return typeof input?.type === 'string' && SPATIAL_POSE_ACTION_TYPES.has(input.type)
         })
         if (movedInOutbox) return { saturated: false, latestAtMs: null }
+        if (hasFreshInScopeParkedGoal(store, username, observation, row.updated_at, row.execution_id)) {
+          return { saturated: false, latestAtMs: null }
+        }
         return { saturated: true, latestAtMs: row.updated_at }
       }
     } catch {

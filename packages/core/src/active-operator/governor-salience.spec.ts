@@ -2761,6 +2761,91 @@ test('Enrichment brief bindings, cross-path activity attribution, homeostatic wo
     assert.ok(gate193ms.admittedTaskIds.includes('daydreamer'))
     assert.ok(gate193ms.admittedTaskIds.includes('train-of-thought'))
 
+    // 3b. Evaluated older parkedGoals, out-of-scope simulator parkedGoals, and self-parked autonomous goals
+    // must NOT bypass zero-change saturation (02:37 PM 4x Full Auto burst regression)
+    const addFixtureParkedGoal = (id: string, robotId: string, sessionId: string, updatedMs: number, existingExecId?: string) => {
+      const execId = existingExecId ?? store.enter(
+        loopUser.username,
+        {
+          graphId: 'Environment Mode',
+          graphHash: 'hash-parked',
+          runtimeVersion: '1',
+          checkpointSchemaVersion: 1,
+          nodeVersions: { embodied_tool_dispatch: '1', embodied_tool_wait: '1' },
+        },
+        `parked-${id}`,
+        {
+          context: {
+            sessionId,
+            environmentObservation: { sessionId, state: { body: { robotId } } },
+          },
+        },
+      ).executionId
+      if (!existingExecId) {
+        store.stmt('UPDATE executions SET status = ?, created_at = ?, updated_at = ? WHERE execution_id = ?')
+          .run('completed', updatedMs, updatedMs, execId)
+      }
+      const taskObj = {
+        objectiveId: `obj:${id}`,
+        executionId: execId,
+        objective: `Goal ${id}`,
+        completionCriteria: `Goal ${id}`,
+        instruction: `Goal ${id}`,
+        source: 'user',
+        decision: { outcome: 'wait', reason: 'parked', objectiveComplete: false, continuationPolicy: 'parked' },
+        selectedAction: null,
+        actionId: '',
+        actionStatus: 'wait',
+        feedback: null,
+        baselineFrame: null,
+        updatedAt: new Date(updatedMs).toISOString(),
+      }
+      store.stmt('INSERT OR REPLACE INTO execution_task VALUES (?, ?, ?)').run(
+        execId,
+        'cp-park',
+        store.encodeDocument(execId, taskObj),
+      )
+      return execId
+    }
+
+    // Older already-evaluated goal (updated before envDoneMs) + out-of-scope simulator goal (updated after envDoneMs) + self-parked goal
+    addFixtureParkedGoal('already-evaluated', 'ainekio-v2', 'ainekio-static-room', envDoneMs - 2_000)
+    addFixtureParkedGoal('out-of-scope-sim', 'ainekio-v2-sim', 'ainekio-sim-session', envDoneMs + 100)
+    addFixtureParkedGoal('self-parked-auto', 'ainekio-v2', 'ainekio-static-room', envDoneMs, zeroMoveEnv.executionId)
+
+    const gateWithStaleOrCrossScopeParked = evaluateAutonomyGovernorGate({
+      username: loopUser.username,
+      candidateTaskIds: ['robot-autonomy-executor'],
+      observation: staticObs,
+      activity: crossActivity,
+      queueItems: [],
+      store,
+      nowMs: envDoneMs + 250,
+    })
+    assert.equal(
+      gateWithStaleOrCrossScopeParked.gatedOperations['robot-autonomy-executor'],
+      'saturated_unchanged_evidence',
+      'Evaluated, self-parked, or out-of-scope parkedGoals must NOT bypass zero-change saturation',
+    )
+
+    // Fresh in-scope user parkedGoal updated AFTER envDoneMs bypasses saturation once
+    const freshInScopeExecId = addFixtureParkedGoal('fresh-in-scope', 'ainekio-v2', 'ainekio-static-room', envDoneMs + 120)
+    const gateWithFreshInScopeParked = evaluateAutonomyGovernorGate({
+      username: loopUser.username,
+      candidateTaskIds: ['robot-autonomy-executor'],
+      observation: staticObs,
+      activity: crossActivity,
+      queueItems: [],
+      store,
+      nowMs: envDoneMs + 250,
+    })
+    assert.equal(
+      gateWithFreshInScopeParked.gatedOperations['robot-autonomy-executor'],
+      undefined,
+      'A genuinely newer in-scope user parkedGoal allows one resumption evaluation',
+    )
+    store.stmt('DELETE FROM execution_task WHERE execution_id = ?').run(freshInScopeExecId)
+
     // Unrelated human turn ("pretend you are a cat") unlocks reflector & robot-autonomy-executor,
     // while preserving inner-curiosity's saturated_unchanged_evidence baseline!
     const catTurnMs = envDoneMs + 10_000
