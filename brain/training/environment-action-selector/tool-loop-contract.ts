@@ -90,6 +90,10 @@ export const EMBODIED_NATIVE_TOOLS: readonly OpenAIToolDefinition[] = [
           kind: { type: 'string', enum: ['posture', 'freestyle_gesture', 'face_expression', 'head_pan_tilt'] },
           preset: { type: 'string', enum: ['stand', 'sit', 'crouch', 'lay_down', 'rest', 'orient', 'head_tilt', 'nod', 'perk_up', 'wave', 'bow', 'stretch', 'shrug'] },
           description: { type: 'string' },
+          dsl: {
+            type: 'string',
+            description: "Optional compact freestyle-dsl-v1 semicolon script (e.g. 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4') for <2ms multi-beat choreography; prefer description when unsure of exact DSL syntax.",
+          },
           expression: { type: 'string' },
           yaw_deg: { type: 'number' },
           pitch_deg: { type: 'number' },

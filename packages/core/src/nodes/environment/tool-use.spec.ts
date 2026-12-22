@@ -4492,4 +4492,21 @@ test('DEFAULT_TOOL_LOOP_SYSTEM_PROMPT and EMBODIED_NATIVE_TOOLS clarify physical
   assert.equal(freeWithCycles.error, undefined)
   assert.equal(freeWithCycles.intent, undefined)
   assert.equal(freeWithCycles.freeFormDescription, 'Raise front paw and stomp dramatically')
+
+  const expectedDslDesc = "Optional compact freestyle-dsl-v1 semicolon script (e.g. 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4') for <2ms multi-beat choreography; prefer description when unsure of exact DSL syntax."
+  const postureProps = (postureTool?.function.parameters?.properties ?? {}) as Record<string, Record<string, unknown>>
+  assert.equal(postureProps.dsl?.type, 'string')
+  assert.equal(postureProps.dsl?.description, expectedDslDesc)
+  assert.equal(DEFAULT_TOOL_LOOP_SYSTEM_PROMPT.includes('freestyle-dsl-v1'), false, 'System prompt stays unbloated')
+
+  const dslExtracted = extractToolMotionIntent({
+    kind: 'freestyle_gesture',
+    dsl: 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4',
+    description: 'kneading biscuits',
+    cycles: 3,
+  })
+  assert.equal(dslExtracted.error, undefined)
+  assert.equal(dslExtracted.intent, undefined)
+  assert.equal(dslExtracted.dsl, 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4')
+  assert.equal(dslExtracted.freeFormDescription, 'kneading biscuits')
 })

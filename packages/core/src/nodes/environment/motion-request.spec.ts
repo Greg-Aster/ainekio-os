@@ -75,6 +75,31 @@ test('prepareEnvironmentCommand admits structured EnvironmentMotionIntent and sy
     () => prepareEnvironmentCommand({ type: 'stop', intent: { preset: 'stand' } }, { sessionId: 'p4' }),
     /only valid for requestMotion/,
   )
+
+  const dslOnly = prepareEnvironmentCommand(
+    { type: 'requestMotion', dsl: 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4' },
+    { sessionId: 'p4' },
+  )
+  assert.equal(dslOnly.input.type, 'requestMotion')
+  assert.equal(dslOnly.input.dsl, 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4')
+  assert.equal(dslOnly.input.description, 'dsl: face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4')
+  assert.equal('intent' in dslOnly.input, false)
+
+  const dslWithDescription = prepareEnvironmentCommand(
+    {
+      type: 'requestMotion',
+      description: 'Knead biscuits happily',
+      dsl: 'face happy\nknead amp=18 n=3 hz=1.6\nhold 0.4',
+    },
+    { sessionId: 'p4' },
+  )
+  assert.equal(dslWithDescription.input.dsl, 'face happy\nknead amp=18 n=3 hz=1.6\nhold 0.4')
+  assert.equal(dslWithDescription.input.description, 'Knead biscuits happily')
+
+  assert.throws(
+    () => prepareEnvironmentCommand({ type: 'stop', dsl: 'face stand' }, { sessionId: 'p4' }),
+    /only valid for requestMotion/,
+  )
 })
 
 test('compactRobotBaseline projects factual robot.stance from joint_feedback and omits it when absent', async () => {
@@ -352,7 +377,7 @@ test('control_posture_or_expression routes parameterized NeuralPose intents conc
   )
   assert.equal(disp3.dispatchState.pendingItems.every((item: any) => item.kind === 'environment_action'), true)
 
-  // Missing both description and primary preset/attitude still rejects with invalid_arguments
+  // Missing description, dsl, and primary preset/attitude still rejects with invalid_arguments
   const dispInvalid = await embodiedToolDispatchNode.execute(
     {
       initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
@@ -375,4 +400,62 @@ test('control_posture_or_expression routes parameterized NeuralPose intents conc
   )
   assert.equal(dispInvalid.dispatchState.pendingItems[0]?.kind, 'immediate')
   assert.equal(dispInvalid.dispatchState.pendingItems[0]?.immediateResult?.status, 'invalid_arguments')
+
+  // 4. Optional `dsl` passthrough forwards non-empty freestyle-dsl-v1 script (and preserves description if also supplied)
+  //    without triggering structured preset/torso-angle invalid_arguments even when auxiliary cycles/side are present
+  const dispatches4: any[] = []
+  const exec4 = {
+    ...exec1,
+    executionId: 'exec-emote-4',
+    dispatch: (intent: any) => {
+      dispatches4.push(intent)
+      return { effectId: `eff4-${dispatches4.length}` }
+    },
+  }
+  const disp4 = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
+      toolCalls: [
+        {
+          id: 'c-dsl-only',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({
+              kind: 'freestyle_gesture',
+              dsl: 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4',
+              cycles: 3,
+            }),
+          },
+        },
+        {
+          id: 'c-dsl-with-desc',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({
+              kind: 'freestyle_gesture',
+              description: 'making biscuits and tea',
+              dsl: 'face happy; knead amp=18 n=3 hz=1.6; stir fr x=25 y=-6 z=34 r=10 n=3; hold 0.35',
+              side: 'right',
+            }),
+          },
+        },
+      ],
+      observation: fullObs,
+      sessionId: 'p4-emote',
+      origin: 'human',
+    },
+    { username: 'emote-test-user', graphExecution: exec4 } as any,
+    {},
+  )
+  const workDispatches4 = dispatches4.filter(d => d.kind === 'coordinator_work')
+  assert.equal(workDispatches4.length, 2)
+  assert.equal(workDispatches4[0].payload.input.dsl, 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4')
+  assert.equal(workDispatches4[0].payload.input.description, 'dsl: face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4')
+  assert.equal('intent' in workDispatches4[0].payload.input, false)
+  assert.equal(workDispatches4[1].payload.input.dsl, 'face happy; knead amp=18 n=3 hz=1.6; stir fr x=25 y=-6 z=34 r=10 n=3; hold 0.35')
+  assert.equal(workDispatches4[1].payload.input.description, 'making biscuits and tea')
+  assert.equal('intent' in workDispatches4[1].payload.input, false)
+  assert.equal(disp4.dispatchState.pendingItems.every((item: any) => item.kind === 'environment_action'), true)
 })

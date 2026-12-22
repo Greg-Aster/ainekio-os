@@ -287,6 +287,7 @@ export interface EnvironmentAction {
   movementUpdate?: { actionId: string; revision: number; controls: Record<string, number> };
 
   description?: string;
+  dsl?: string;
   intent?: EnvironmentMotionIntent;
   expression?: string;
   displayToken?: string;

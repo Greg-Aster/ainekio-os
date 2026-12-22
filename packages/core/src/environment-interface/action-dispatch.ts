@@ -17,7 +17,7 @@ import type {
   EnvironmentFeedback,
 } from './types.js';
 import { environmentActionHasEnded } from './types.js';
-import { describeMotionIntent, normalizeMotionIntent } from './posture-intent.js';
+import { describeMotionDsl, describeMotionIntent, normalizeMotionIntent } from './posture-intent.js';
 import {
   environmentActionStageDurations,
   mergeEnvironmentActionTiming,
@@ -103,12 +103,25 @@ function normalizeAction(
   if (action.intent !== undefined && action.type !== 'requestMotion') {
     throw new Error('Environment motion intent is only valid for requestMotion actions');
   }
-  const normalizedIntent = action.intent !== undefined ? normalizeMotionIntent(action.intent) : undefined;
-  if (action.intent !== undefined && !normalizedIntent) {
+  if (action.dsl !== undefined && action.type !== 'requestMotion') {
+    throw new Error('Environment motion dsl is only valid for requestMotion actions');
+  }
+  if (action.dsl !== undefined && typeof action.dsl !== 'string') {
+    throw new Error('Environment requestMotion dsl must be a string');
+  }
+  const normalizedDsl = action.type === 'requestMotion' && typeof action.dsl === 'string' && action.dsl.trim()
+    ? action.dsl.trim()
+    : undefined;
+  const normalizedIntent = action.intent !== undefined && !normalizedDsl
+    ? normalizeMotionIntent(action.intent)
+    : undefined;
+  if (action.intent !== undefined && !normalizedDsl && !normalizedIntent) {
     throw new Error('Environment requestMotion intent requires a preset or attitude offset');
   }
   const resolvedMotionDescription = action.type === 'requestMotion'
-    ? (action.description?.trim() || (normalizedIntent ? describeMotionIntent(normalizedIntent) : ''))
+    ? (action.description?.trim()
+      || (normalizedDsl ? describeMotionDsl(normalizedDsl) : '')
+      || (normalizedIntent ? describeMotionIntent(normalizedIntent) : ''))
     : undefined;
   if (action.type === 'requestMotion' && !resolvedMotionDescription) {
     throw new Error('Environment requestMotion action requires a description');
@@ -190,6 +203,7 @@ function normalizeAction(
     vector: action.vector,
     direction: action.direction,
     description: type === 'requestMotion' ? resolvedMotionDescription : undefined,
+    ...(type === 'requestMotion' && normalizedDsl ? { dsl: normalizedDsl } : {}),
     ...(type === 'requestMotion' && normalizedIntent ? { intent: normalizedIntent } : {}),
     expression: type === 'faceExpression' ? action.expression?.trim() : undefined,
     ...(type === 'faceExpression' ? {

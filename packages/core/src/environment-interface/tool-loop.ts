@@ -28,6 +28,7 @@ import type { EnvironmentTaskProgram } from './active-task.js';
 import type { EnvironmentTaskDecision } from './task-selection.js';
 import {
   deriveRobotPostureStance,
+  describeMotionDsl,
   describeMotionIntent,
   extractToolMotionIntent,
 } from './posture-intent.js';
@@ -126,6 +127,10 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
             enum: ['stand', 'sit', 'crouch', 'lay_down', 'rest', 'orient', 'head_tilt', 'nod', 'perk_up', 'wave', 'bow', 'stretch', 'shrug'],
           },
           description: { type: 'string' },
+          dsl: {
+            type: 'string',
+            description: "Optional compact freestyle-dsl-v1 semicolon script (e.g. 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4') for <2ms multi-beat choreography; prefer description when unsure of exact DSL syntax.",
+          },
           expression: { type: 'string' },
           yaw_deg: { type: 'number' },
           pitch_deg: { type: 'number' },
@@ -1150,6 +1155,8 @@ export function describePendingToolActivity(
         parts.push(`Setting expression (${item.args.expression.trim()})`);
       } else if (freeForm) {
         parts.push(`Performing ${freeForm}`);
+      } else if (extracted.dsl) {
+        parts.push(`Performing ${describeMotionDsl(extracted.dsl)}`);
       } else if (extracted.intent) {
         parts.push(`Performing ${describeMotionIntent(extracted.intent)}`);
       } else {

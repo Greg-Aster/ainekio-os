@@ -20,6 +20,7 @@ import {
   type ToolCallHistoryEntry,
 } from '../../environment-interface/tool-loop.js';
 import {
+  describeMotionDsl,
   describeMotionIntent,
   extractToolMotionIntent,
   shouldDispatchConcurrentTerminalEmote,
@@ -1689,8 +1690,9 @@ export const embodiedToolDispatchNode = defineNode({
           const rawDescription = typeof args.description === 'string' ? args.description.trim() : '';
           const description = extracted.freeFormDescription
             || rawDescription
+            || (extracted.dsl ? describeMotionDsl(extracted.dsl) : '')
             || (extracted.intent ? describeMotionIntent(extracted.intent) : '');
-          if (!description) {
+          if (!description && !extracted.dsl) {
             pendingItems.push({
               toolCallId: callId,
               toolName,
@@ -1698,7 +1700,7 @@ export const embodiedToolDispatchNode = defineNode({
               args,
               duplicateMeta,
               kind: 'immediate',
-              immediateResult: { status: 'invalid_arguments', error: `${kind} requires a non-empty description or preset/attitude offset` },
+              immediateResult: { status: 'invalid_arguments', error: `${kind} requires a non-empty description, dsl, or preset/attitude offset` },
             });
             continue;
           }
@@ -1709,6 +1711,7 @@ export const embodiedToolDispatchNode = defineNode({
               type: 'requestMotion',
               sessionId,
               description,
+              ...(extracted.dsl ? { dsl: extracted.dsl } : {}),
               ...(extracted.intent ? { intent: extracted.intent } : {}),
             },
             {
@@ -1752,6 +1755,7 @@ export const embodiedToolDispatchNode = defineNode({
               id: prepared.input.id,
               type: 'requestMotion',
               description,
+              ...(extracted.dsl ? { dsl: extracted.dsl } : {}),
               ...(extracted.intent ? { intent: extracted.intent } : {}),
             },
             ...(concurrentTerminalEmote ? { nonBlocking: true } : {}),

@@ -126,13 +126,38 @@ export function describeMotionIntent(intent: EnvironmentMotionIntent): string {
   return parts.length > 0 ? `${preset} (${parts.join(', ')})` : preset;
 }
 
+export function describeMotionDsl(dsl: string): string {
+  const compact = dsl.split(/\r?\n/).map(line => line.trim()).filter(Boolean).join('; ');
+  return `dsl: ${compact.slice(0, 120)}`;
+}
+
 export function extractToolMotionIntent(
   args: Record<string, unknown>,
   allowedExpressions?: readonly string[],
-): { intent?: EnvironmentMotionIntent; freeFormDescription?: string; error?: string } {
+): { intent?: EnvironmentMotionIntent; freeFormDescription?: string; dsl?: string; error?: string } {
+  const rawDescription = typeof args.description === 'string' ? args.description.trim() : '';
+
+  if (args.dsl !== undefined && args.dsl !== null) {
+    if (typeof args.dsl !== 'string') {
+      return { error: 'Motion dsl must be a string' };
+    }
+    const trimmedDsl = args.dsl.trim();
+    if (trimmedDsl) {
+      if (typeof args.expression === 'string' && args.expression.trim()) {
+        const expr = args.expression.trim();
+        if (allowedExpressions && allowedExpressions.length > 0 && !allowedExpressions.includes(expr)) {
+          return { error: `Unsupported face expression: "${expr}"` };
+        }
+      }
+      return {
+        dsl: trimmedDsl,
+        ...(rawDescription ? { freeFormDescription: rawDescription } : {}),
+      };
+    }
+  }
+
   const hasPrimaryStructuredTarget = (['preset', 'yaw_deg', 'pitch_deg', 'roll_deg', 'dz_mm'] as const)
     .some(key => args[key] !== undefined && args[key] !== null);
-  const rawDescription = typeof args.description === 'string' ? args.description.trim() : '';
 
   if (!hasPrimaryStructuredTarget && rawDescription) {
     const modifiers: string[] = [];
