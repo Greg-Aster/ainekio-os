@@ -1,0 +1,377 @@
+import { getUserContext } from '../../context.js';
+import { getEnvironmentPerception } from '../../environment-interface/store.js';
+import {
+  compactSpatialCuriosity,
+  type EmbodiedToolDispatchState,
+  type EmbodiedToolLoopState,
+  type EmbodiedTurnOrigin,
+} from '../../environment-interface/tool-loop.js';
+import { applyInspectedTracksToSpatialCuriosity } from '../../environment-interface/perception.js';
+import type { EnvironmentObservation } from '../../environment-interface/types.js';
+import { getUserByUsername, listUsers } from '../../users.js';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export type EmbodiedLoopStateWithObstructions = EmbodiedToolLoopState & {
+  obstructedSectors?: number[];
+  walkOdometryDropCount?: number;
+  consecutiveLocomotionStalls?: number;
+};
+
+export type EmbodiedDispatchStateWithObstructions = Omit<
+  EmbodiedToolDispatchState,
+  'escalateToLoop' | 'oneShotMode' | 'oneShotTaskDecision' | 'oneShotActionSummary'
+> & {
+  obstructedSectors?: number[];
+  walkOdometryDropCount?: number;
+  consecutiveLocomotionStalls?: number;
+};
+
+export function normalizeSectorList(sectors: readonly number[] | undefined): number[] {
+  if (!Array.isArray(sectors) || sectors.length === 0) return [];
+  const out = new Set<number>();
+  for (const s of sectors) {
+    if (typeof s === 'number' && Number.isInteger(s) && s >= 0 && s <= 7) {
+      out.add(s);
+    }
+  }
+  return [...out].sort((a, b) => a - b);
+}
+
+function extractSectorNumber(entry: unknown): number | null {
+  if (typeof entry === 'number' && Number.isInteger(entry) && entry >= 0 && entry <= 7) return entry;
+  if (isRecord(entry) && typeof entry.sector === 'number' && Number.isInteger(entry.sector) && entry.sector >= 0 && entry.sector <= 7) {
+    return entry.sector;
+  }
+  return null;
+}
+
+export function sectorFromHeadingDeg(deg: number): number {
+  const normalized = ((deg % 360) + 360) % 360;
+  return Math.round(normalized / 45) % 8;
+}
+
+/**
+ * Pure helper projecting loop-tracked obstructed sectors onto raw or compact
+ * SpatialCuriosity snapshots and ordering `unvisited_turns` away from blocked
+ * adjacent turn arcs.
+ */
+export function applyObstructedSectorsToSpatialCuriosity(
+  spatialCuriosity: unknown,
+  obstructedSectors: readonly number[],
+  stalledTurnSign?: 'left' | 'right',
+): unknown {
+  if (!isRecord(spatialCuriosity)) return spatialCuriosity;
+  const normalizedObstructed = normalizeSectorList(obstructedSectors);
+  const existingBlockedNums = Array.isArray(spatialCuriosity.blocked)
+    ? normalizeSectorList(spatialCuriosity.blocked as number[])
+    : [];
+  const existingBlockedSectorNums = Array.isArray(spatialCuriosity.blockedSectors)
+    ? normalizeSectorList(
+        spatialCuriosity.blockedSectors
+          .map(extractSectorNumber)
+          .filter((s): s is number => s !== null),
+      )
+    : [];
+  const allBlockedSet = new Set<number>([...existingBlockedNums, ...existingBlockedSectorNums, ...normalizedObstructed]);
+  if (allBlockedSet.size === 0 && !stalledTurnSign) return spatialCuriosity;
+
+  const obstructedSet = new Set<number>(normalizedObstructed);
+  const next: Record<string, unknown> = { ...spatialCuriosity };
+
+  if (Array.isArray(spatialCuriosity.sectors) && obstructedSet.size > 0) {
+    const seen = new Set<number>();
+    const updatedSectors = spatialCuriosity.sectors.map(entry => {
+      if (!isRecord(entry)) return entry;
+      const sec = extractSectorNumber(entry.sector);
+      if (sec === null) return entry;
+      seen.add(sec);
+      if (!obstructedSet.has(sec)) return entry;
+      const prevFloor = typeof entry.freeFloorMeters === 'number' && Number.isFinite(entry.freeFloorMeters)
+        ? entry.freeFloorMeters
+        : 0.25;
+      return { ...entry, freeFloorMeters: Math.min(prevFloor, 0.25) };
+    });
+    for (const sec of normalizedObstructed) {
+      if (!seen.has(sec)) updatedSectors.push({ sector: sec, freeFloorMeters: 0.25 });
+    }
+    next.sectors = updatedSectors;
+  }
+
+  if (obstructedSet.size > 0) {
+    if (Array.isArray(spatialCuriosity.blockedSectors)) {
+      const usesObjectEntries = spatialCuriosity.blockedSectors.some(entry => isRecord(entry))
+        || (Array.isArray(spatialCuriosity.openSectors) && spatialCuriosity.openSectors.some(entry => isRecord(entry)));
+      const mergedBlocked = [...allBlockedSet].sort((a, b) => a - b);
+      if (usesObjectEntries) {
+        const bySector = new Map<number, Record<string, unknown>>();
+        for (const entry of spatialCuriosity.blockedSectors) {
+          if (isRecord(entry)) {
+            const sec = extractSectorNumber(entry.sector);
+            if (sec !== null) bySector.set(sec, entry);
+          }
+        }
+        next.blockedSectors = mergedBlocked.map(sec => {
+          const prev = bySector.get(sec);
+          const prevFloor = typeof prev?.freeFloorMeters === 'number' && Number.isFinite(prev.freeFloorMeters)
+            ? prev.freeFloorMeters
+            : 0.25;
+          return { ...(prev ?? {}), sector: sec, freeFloorMeters: Math.min(prevFloor, 0.25) };
+        });
+      } else {
+        next.blockedSectors = mergedBlocked;
+      }
+    }
+    if (Array.isArray(spatialCuriosity.openSectors)) {
+      next.openSectors = spatialCuriosity.openSectors.filter(entry => {
+        const sec = extractSectorNumber(entry);
+        return sec === null || !obstructedSet.has(sec);
+      });
+    }
+    next.blocked = [...allBlockedSet].sort((a, b) => a - b);
+    if (Array.isArray(spatialCuriosity.open)) {
+      next.open = spatialCuriosity.open.filter(entry => {
+        const sec = extractSectorNumber(entry);
+        return sec === null || !obstructedSet.has(sec);
+      });
+    }
+  }
+
+  if (Array.isArray(spatialCuriosity.unvisited_turns) && spatialCuriosity.unvisited_turns.length > 1) {
+    const currentSector = typeof spatialCuriosity.sector === 'number' && Number.isInteger(spatialCuriosity.sector)
+      ? ((spatialCuriosity.sector % 8) + 8) % 8
+      : (typeof spatialCuriosity.currentSector === 'number' && Number.isInteger(spatialCuriosity.currentSector)
+        ? ((spatialCuriosity.currentSector % 8) + 8) % 8
+        : null);
+    if (currentSector !== null) {
+      const turnPenalty = (entry: unknown): number => {
+        if (!isRecord(entry) || typeof entry.turn_deg !== 'number' || !Number.isFinite(entry.turn_deg)) return 0;
+        const turnDeg = entry.turn_deg;
+        const adjacentSector = turnDeg > 0 ? (currentSector + 1) % 8 : turnDeg < 0 ? (currentSector + 7) % 8 : currentSector;
+        const entersBlockedAdjacent = (turnDeg !== 0 && allBlockedSet.has(adjacentSector))
+          || (stalledTurnSign === 'left' && turnDeg > 0)
+          || (stalledTurnSign === 'right' && turnDeg < 0);
+        if (entersBlockedAdjacent) return 2;
+        const targetSector = extractSectorNumber(entry.sector);
+        if (targetSector !== null && allBlockedSet.has(targetSector)) return 1;
+        return 0;
+      };
+      next.unvisited_turns = [...spatialCuriosity.unvisited_turns].sort((a, b) => turnPenalty(a) - turnPenalty(b));
+    }
+  }
+
+  return next;
+}
+
+export function projectSpatialCuriosityWithLoopState(
+  rawSpatialCuriosity: unknown,
+  inspectedTrackIds?: readonly string[],
+  obstructedSectors?: readonly number[],
+  stalledTurnSign?: 'left' | 'right',
+): Record<string, unknown> | undefined {
+  const withInspected = inspectedTrackIds && inspectedTrackIds.length > 0
+    ? applyInspectedTracksToSpatialCuriosity(rawSpatialCuriosity, inspectedTrackIds)
+    : rawSpatialCuriosity;
+  const withObstructed = obstructedSectors && obstructedSectors.length > 0
+    ? applyObstructedSectorsToSpatialCuriosity(withInspected, obstructedSectors, stalledTurnSign)
+    : withInspected;
+  const compacted = compactSpatialCuriosity(withObstructed);
+  if (!compacted) return undefined;
+  return applyObstructedSectorsToSpatialCuriosity(compacted, obstructedSectors ?? [], stalledTurnSign) as Record<string, unknown>;
+}
+
+const OWNER_ONLY_BACKGROUND_AGENT_IDS = new Set([
+  'profile-sync',
+  'curator',
+  'sleep',
+  'sleep-workflow',
+  'workflow.sleep',
+]);
+
+export function isOwnerOnlyBackgroundAgent(agentId: string, risk?: string): boolean {
+  if (risk && risk !== 'standard') return true;
+  if (OWNER_ONLY_BACKGROUND_AGENT_IDS.has(agentId)) return true;
+  if (agentId.startsWith('environment-training-')) return true;
+  return false;
+}
+
+export function authorizeDelegation(
+  username: string,
+  options: { requireOwner: boolean; actionLabel: string },
+): { authorized: true } | { authorized: false; error: string } {
+  const normalized = username.trim();
+  const normalizedLower = normalized.toLowerCase();
+  const alsUser = getUserContext();
+  const alsActive = Boolean(alsUser && alsUser.username && alsUser.username.toLowerCase() !== 'anonymous');
+  const registeredUser = normalized ? getUserByUsername(normalized) : null;
+
+  if (!normalized || normalizedLower === 'guest' || normalizedLower === 'anonymous') {
+    return {
+      authorized: false,
+      error: options.requireOwner
+        ? `${options.actionLabel} requires owner role`
+        : `${options.actionLabel} requires an authenticated non-guest user`,
+    };
+  }
+  if (alsActive && alsUser!.username !== normalized) {
+    return {
+      authorized: false,
+      error: `${options.actionLabel} cannot cross authenticated user boundaries`,
+    };
+  }
+  const isGuest = registeredUser?.role === 'guest'
+    || (alsActive && (alsUser!.role === 'guest' || alsUser!.username.toLowerCase() === 'guest'));
+  if (isGuest) {
+    return {
+      authorized: false,
+      error: options.requireOwner
+        ? `${options.actionLabel} requires owner role`
+        : `${options.actionLabel} requires an authenticated non-guest user`,
+    };
+  }
+  if (!options.requireOwner) {
+    return { authorized: true };
+  }
+  const ownerAuthorized = (
+    (!alsActive || alsUser!.role === 'owner')
+    && (registeredUser
+      ? registeredUser.role === 'owner'
+      : (listUsers().length === 0 && alsActive && alsUser!.username === normalized && alsUser!.role === 'owner'))
+  );
+  if (!ownerAuthorized) {
+    return { authorized: false, error: `${options.actionLabel} requires owner role` };
+  }
+  return { authorized: true };
+}
+
+export function instructionExplicitlyRequestsServoRelease(
+  origin: EmbodiedTurnOrigin,
+  instruction: string,
+): boolean {
+  if (origin !== 'human') return false;
+  const trimmed = typeof instruction === 'string' ? instruction.trim() : '';
+  if (!trimmed) return false;
+  return /\b(?:relax|release|limp|disarm|unlock|power\s*(?:off|down)|turn\s*off|shut\s*off|disable|cut|free)\b[\s\S]{0,40}\b(?:servos?|motors?|joints?|actuators?|pwm|outputs?|legs?)\b/i.test(trimmed)
+    || /\b(?:servos?|motors?|joints?|actuators?|pwm)\b[\s\S]{0,30}\b(?:off|limp|relaxed|released|free|unlocked|disarmed)\b/i.test(trimmed)
+    || /\bgo\s+limp\b/i.test(trimmed);
+}
+
+const INDOOR_COCO_TOKEN_ALIASES: Record<string, string> = {
+  mug: 'cup',
+  sofa: 'couch',
+  tv: 'tvmonitor',
+  television: 'tvmonitor',
+  monitor: 'tvmonitor',
+  phone: 'cell phone',
+  cellphone: 'cell phone',
+  smartphone: 'cell phone',
+  plant: 'potted plant',
+  houseplant: 'potted plant',
+  table: 'dining table',
+  desk: 'dining table',
+};
+
+function tokenizeDetectionText(text: string): string[] {
+  return text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+function containsTokenSequence(haystack: string[], needle: string[]): boolean {
+  if (needle.length === 0 || needle.length > haystack.length) return false;
+  for (let i = 0; i <= haystack.length - needle.length; i += 1) {
+    let matched = true;
+    for (let j = 0; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+export function findMatchingPerceptionObject(
+  objects: NonNullable<ReturnType<typeof getEnvironmentPerception>>['objects'] | undefined,
+  target: string,
+) {
+  if (!Array.isArray(objects) || objects.length === 0) return undefined;
+  const trimmed = target.trim();
+  if (!trimmed) return undefined;
+  const lowerTarget = trimmed.toLowerCase();
+
+  const exactMatches = objects.filter(obj =>
+    obj.trackId === trimmed
+    || obj.label.toLowerCase() === lowerTarget
+    || (obj.identity && 'name' in obj.identity && typeof obj.identity.name === 'string' && obj.identity.name.toLowerCase() === lowerTarget),
+  );
+  if (exactMatches.length > 0) {
+    const withBox = exactMatches.filter(obj => Boolean(obj.box));
+    const pool = withBox.length > 0 ? withBox : exactMatches;
+    return pool.reduce((best, candidate) => ((candidate.score ?? -Infinity) > (best.score ?? -Infinity) ? candidate : best));
+  }
+
+  const rawTargetTokens = tokenizeDetectionText(trimmed);
+  if (rawTargetTokens.length === 0) return undefined;
+  const normalizedTargetTokens = rawTargetTokens.flatMap(token => {
+    const alias = INDOOR_COCO_TOKEN_ALIASES[token];
+    return alias ? tokenizeDetectionText(alias) : [token];
+  });
+
+  const tokenMatches = objects.filter(obj => {
+    if (!obj.box) return false;
+    const labelLower = obj.label.trim().toLowerCase();
+    if (!labelLower) return false;
+    const rawLabelTokens = tokenizeDetectionText(labelLower);
+    const aliasLabel = INDOOR_COCO_TOKEN_ALIASES[labelLower];
+    const normalizedLabelTokens = aliasLabel ? tokenizeDetectionText(aliasLabel) : rawLabelTokens;
+    return containsTokenSequence(rawTargetTokens, rawLabelTokens)
+      || containsTokenSequence(normalizedTargetTokens, normalizedLabelTokens);
+  });
+  if (tokenMatches.length === 0) return undefined;
+  return tokenMatches.reduce((best, candidate) => ((candidate.score ?? -Infinity) > (best.score ?? -Infinity) ? candidate : best));
+}
+
+export function normalizeMoveSpeedPercent(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  const pct = raw <= 2.0 ? Math.round(raw * 100) : Math.round(raw);
+  return Math.max(10, Math.min(200, pct));
+}
+
+export function resolveCurrentHeadingSectorForMove(
+  observation: EnvironmentObservation | null,
+): number | null {
+  const obsState = isRecord(observation?.state) ? observation!.state : {};
+  const sc = isRecord(obsState.spatialCuriosity) ? obsState.spatialCuriosity : null;
+  if (typeof sc?.currentSector === 'number' && Number.isInteger(sc.currentSector) && sc.currentSector >= 0 && sc.currentSector <= 7) {
+    return sc.currentSector;
+  }
+  if (typeof sc?.sector === 'number' && Number.isInteger(sc.sector) && sc.sector >= 0 && sc.sector <= 7) {
+    return sc.sector;
+  }
+  const meas = isRecord(obsState.locomotionMeasurement) ? obsState.locomotionMeasurement : null;
+  const yaw = isRecord(meas?.yaw) ? meas.yaw : null;
+  const robotStatus = isRecord(obsState.robotStatus) ? obsState.robotStatus : null;
+  const imu = isRecord(robotStatus?.imu) ? robotStatus.imu : null;
+  const deg = typeof yaw?.degrees === 'number' && Number.isFinite(yaw.degrees)
+    ? yaw.degrees
+    : (typeof imu?.yaw_deg === 'number' && Number.isFinite(imu.yaw_deg) ? imu.yaw_deg : undefined);
+  return deg === undefined ? null : sectorFromHeadingDeg(deg);
+}
+
+export function isSectorMarkedBlockedInObservation(
+  observation: EnvironmentObservation | null,
+  sector: number,
+  loopObstructedSectors?: readonly number[],
+): boolean {
+  if (Array.isArray(loopObstructedSectors) && loopObstructedSectors.includes(sector)) return true;
+  const obsState = isRecord(observation?.state) ? observation!.state : {};
+  const sc = isRecord(obsState.spatialCuriosity) ? obsState.spatialCuriosity : null;
+  if (!sc) return false;
+  if (Array.isArray(sc.blocked) && sc.blocked.includes(sector)) return true;
+  if (Array.isArray(sc.blockedSectors)) {
+    return sc.blockedSectors.some(entry => entry === sector || (isRecord(entry) && entry.sector === sector));
+  }
+  return false;
+}

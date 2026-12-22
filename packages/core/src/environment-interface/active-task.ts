@@ -13,13 +13,16 @@ import { callLLM } from '../model-router.js'
 import type { ImageRelativeTargetSighting, LocomotionStallTracker } from './locomotion-goal.js'
 
 export {
+  PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES,
   effectiveForwardClearanceMetres,
+  evaluatePreDispatchTranslationObstacle,
   hasFreshDepthSpatial,
   summarizeDepthSpatialClearance,
   summarizeEgocentricRingHazard,
   type DepthSpatialClearance,
   type EgocentricRingHazard,
   type EgocentricRingMotionMode,
+  type PreDispatchTranslationObstacleBlock,
 } from './spatial-clearance.js'
 
 export {

@@ -32,6 +32,7 @@ import {
   describeMotionIntent,
   extractToolMotionIntent,
 } from './posture-intent.js';
+import { compactBodyEventForEnvelope } from './body-events.js';
 import {
   DAYDREAM_RESIDUE_MS,
   OVERNIGHT_DREAM_RESIDUE_MS,
@@ -99,13 +100,13 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
         required: ['mode'],
         properties: {
           mode: { type: 'string', enum: ['walk', 'relative_turn', 'approach', 'stop'] },
-          direction: { type: 'string', enum: ['forward', 'backward', 'left', 'right'] },
-          degrees: { type: 'number' },
+          direction: { type: 'string', enum: ['forward', 'backward', 'left', 'right'], description: "Movement or turn direction: 'forward'/'backward' for walk, or 'left'/'right' for relative_turn ('right' forces clockwise -degrees; 'left' forces counter-clockwise +degrees)." },
+          degrees: { type: 'number', description: "Signed yaw angle in degrees for relative_turn: positive (+degrees) turns LEFT (counter-clockwise, increasing IMU yaw_deg); negative (-degrees) turns RIGHT (clockwise, decreasing IMU yaw_deg). If direction ('left' or 'right') is also provided on relative_turn, direction sets the turn sign." },
           meters: { type: 'number' },
           target_point: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 },
           target_label_or_id: { type: 'string' },
           stop_meters: { type: 'number' },
-          speed: { type: 'number' },
+          speed: { type: 'number', description: 'Speed percentage 10..200 (default 100; fractional multipliers 0.1..2.0 are automatically converted to 10..200%).' },
           release_servos: { type: 'boolean' },
         },
       },
@@ -122,15 +123,9 @@ export const EMBODIED_NATIVE_TOOLS: readonly ProviderToolDefinition[] = [
         required: ['kind'],
         properties: {
           kind: { type: 'string', enum: ['posture', 'freestyle_gesture', 'face_expression', 'head_pan_tilt'] },
-          preset: {
-            type: 'string',
-            enum: ['stand', 'sit', 'crouch', 'lay_down', 'rest', 'orient', 'head_tilt', 'nod', 'perk_up', 'wave', 'bow', 'stretch', 'shrug'],
-          },
+          preset: { type: 'string', enum: ['stand', 'sit', 'crouch', 'lay_down', 'rest', 'orient', 'head_tilt', 'nod', 'perk_up', 'wave', 'bow', 'stretch', 'shrug'] },
           description: { type: 'string' },
-          dsl: {
-            type: 'string',
-            description: "Optional compact freestyle-dsl-v1 semicolon script (e.g. 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4') for <2ms multi-beat choreography; prefer description when unsure of exact DSL syntax.",
-          },
+          dsl: { type: 'string', description: "Optional compact freestyle-dsl-v1 semicolon script (e.g. 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4') for <2ms multi-beat choreography; prefer description when unsure of exact DSL syntax." },
           expression: { type: 'string' },
           yaw_deg: { type: 'number' },
           pitch_deg: { type: 'number' },
@@ -517,6 +512,7 @@ export function compactRobotBaseline(
   bodyState?: string,
   nowMs?: number,
   inspectedTrackIds?: readonly string[],
+  options?: { includeCuriosity?: boolean },
 ): Record<string, unknown> | null {
   if (!observation) return null;
   const state = isRecord(observation.state) ? observation.state : {};
@@ -562,10 +558,13 @@ export function compactRobotBaseline(
   const resolvedBodyState = (typeof bodyState === 'string' && bodyState.trim())
     ? bodyState.trim()
     : (typeof robotStatus?.state === 'string' && robotStatus.state.trim() ? robotStatus.state.trim() : '');
-  const effectiveSpatialCuriosity = inspectedTrackIds && inspectedTrackIds.length > 0
-    ? applyInspectedTracksToSpatialCuriosity(state.spatialCuriosity, inspectedTrackIds)
-    : state.spatialCuriosity;
-  const curiosity = compactSpatialCuriosity(effectiveSpatialCuriosity);
+  const includeCuriosity = options?.includeCuriosity ?? true;
+  const effectiveSpatialCuriosity = includeCuriosity
+    ? (inspectedTrackIds && inspectedTrackIds.length > 0
+        ? applyInspectedTracksToSpatialCuriosity(state.spatialCuriosity, inspectedTrackIds)
+        : state.spatialCuriosity)
+    : undefined;
+  const curiosity = includeCuriosity ? compactSpatialCuriosity(effectiveSpatialCuriosity) : undefined;
   const recognition = isRecord(state.recognition) ? state.recognition : null;
   const visionOps = Array.isArray(recognition?.visionOperations) ? recognition.visionOperations : undefined;
   const expressions = observation.capabilities.expressionLibrary?.map(e => e.name);
@@ -792,6 +791,8 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
     input.batteryVoltage,
     input.bodyState,
     Number.isFinite(parsedTurnMs) ? parsedTurnMs : undefined,
+    undefined,
+    { includeCuriosity: input.origin === 'autonomy' },
   );
   const foregroundStems = collectForegroundMindSummaryStems(input.companionContext);
   const seenInnerNorms = new Set<string>();
@@ -853,7 +854,7 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
     ...(input.speaker ? { speaker: input.speaker } : {}),
     ...(input.channel ? { channel: input.channel } : {}),
     request: input.request,
-    ...(input.bodyEvent ? { body_event: input.bodyEvent } : {}),
+    ...(input.bodyEvent ? { body_event: compactBodyEventForEnvelope(input.bodyEvent) } : {}),
     ...(input.autonomyContext ? { autonomy: input.autonomyContext } : {}),
     ...(input.activeObjective ? { parked_objective: input.activeObjective } : {}),
     ...(robot ? { robot } : {}),
@@ -1124,8 +1125,10 @@ export function describePendingToolActivity(
     }
     if (item.toolName === 'move_body') {
       const mode = typeof item.args.mode === 'string' ? item.args.mode : '';
-      if (mode === 'relative_turn' && typeof item.args.degrees === 'number') {
-        const deg = Math.round(item.args.degrees);
+      if (mode === 'relative_turn' && (typeof item.args.degrees === 'number' || item.args.direction === 'left' || item.args.direction === 'right')) {
+        const rawDeg = typeof item.args.degrees === 'number' && Number.isFinite(item.args.degrees) && item.args.degrees !== 0 ? item.args.degrees : 90;
+        const effectiveDeg = item.args.direction === 'right' ? -Math.abs(rawDeg) : item.args.direction === 'left' ? Math.abs(rawDeg) : rawDeg;
+        const deg = Math.round(effectiveDeg);
         parts.push(`Turning ${deg >= 0 ? 'left' : 'right'} ${Math.abs(deg)}° to scan`);
       } else if (mode === 'approach' && typeof item.args.target_label_or_id === 'string' && item.args.target_label_or_id.trim()) {
         parts.push(`Approaching ${item.args.target_label_or_id.trim()}`);

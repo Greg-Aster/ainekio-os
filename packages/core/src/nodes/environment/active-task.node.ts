@@ -94,7 +94,7 @@ function releaseDepth(state: ActiveTaskState, context: NodeExecutionContext) {
 
 function stepNeedsDepth(step: EnvironmentTaskProgram['steps'][number] | undefined): boolean {
   const goal = step?.kind === 'action' ? step.action.locomotionGoal : step?.kind === 'behavior' ? step.motion?.locomotionGoal : undefined
-  return goal?.kind === 'distance' || goal?.kind === 'visual' || ((goal?.kind === 'approach' || goal?.kind === 'follow') && goal.proximity.kind === 'metric')
+  return goal?.kind === 'distance' || goal?.kind === 'relativeTurn' || goal?.kind === 'visual' || ((goal?.kind === 'approach' || goal?.kind === 'follow') && goal.proximity.kind === 'metric')
 }
 
 // A terminal receipt settles command identity before input may reuse a program.
@@ -597,7 +597,12 @@ export const environmentActiveTaskStepNode = defineNode({
       }
     }
     const needsDepth = stepNeedsDepth(step)
-    if (needsDepth && !state.depthDemand?.ready) {
+    const nonBlockingTurnDepth = goal?.kind === 'relativeTurn'
+    if (
+      needsDepth
+      && !state.depthDemand?.ready
+      && (!nonBlockingTurnDepth || (observation?.capabilities.visual === true && !state.motionId && !state.stopReason && !state.finishRequestedAt))
+    ) {
       if (!state.depthDemand) {
         const existingConsumer = getActiveEnvironmentDepthConsumer(sessionId, execution.executionId)
         const warmPosition = (observation?.state?.locomotionMeasurement as EnvironmentLocomotionMeasurement | undefined)?.position
@@ -614,12 +619,15 @@ export const environmentActiveTaskStepNode = defineNode({
           state.depthDemand = { consumerId: existingConsumer, ready: true }
         } else {
           const consumerId = existingConsumer ?? `${execution.executionId}:${randomUUID()}`
-          state.depthDemand = { consumerId, ready: false,
-            effectId: execution.dispatch({ kind: 'coordinator_work', payload: {
-              type: 'generic', handler: 'environment.visual-read', resource: `environment-depth-acquire:${consumerId}`,
-              source: 'environment', username: context.username, maxAttempts: 1,
-              input: { sessionId, vision: { operation: 'depthDemand', consumerId, enabled: true } },
-            } }).effectId }
+          const dispatched = execution.dispatch({ kind: 'coordinator_work', payload: {
+            type: 'generic', handler: 'environment.visual-read', resource: `environment-depth-acquire:${consumerId}`,
+            ...(nonBlockingTurnDepth ? { executionScope: 'independent' as const } : {}),
+            source: 'environment', username: context.username, maxAttempts: 1,
+            input: { sessionId, vision: { operation: 'depthDemand', consumerId, enabled: true } },
+          } })
+          state.depthDemand = nonBlockingTurnDepth
+            ? { consumerId, ready: true }
+            : { consumerId, ready: false, effectId: dispatched.effectId }
         }
       }
       if (!state.depthDemand.ready) {

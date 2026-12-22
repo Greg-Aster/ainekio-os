@@ -32,10 +32,23 @@ import {
 import {
   filterPlausiblePassiveDetections,
   isTrackPresentInCurrentView,
+} from './embodied-tool-wait.node.js';
+import {
+  authorizeDelegation,
+  findMatchingPerceptionObject,
+  instructionExplicitlyRequestsServoRelease,
+  isOwnerOnlyBackgroundAgent,
+  isSectorMarkedBlockedInObservation,
+  normalizeMoveSpeedPercent,
   projectSpatialCuriosityWithLoopState,
+  resolveCurrentHeadingSectorForMove,
   type EmbodiedDispatchStateWithObstructions,
   type EmbodiedLoopStateWithObstructions,
-} from './embodied-tool-wait.node.js';
+} from './embodied-loop-helpers.js';
+export {
+  findMatchingPerceptionObject,
+  instructionExplicitlyRequestsServoRelease,
+};
 import { normalizeSpeechText } from '../../tts/text-normalizer.js';
 import { getSpeechOutputSettings } from '../../tts/robot-speech.js';
 import {
@@ -56,7 +69,12 @@ import type {
   EnvironmentObservation,
   EnvironmentVisualFrame,
 } from '../../environment-interface/types.js';
-import { summarizeDepthSpatialClearance, type EnvironmentTaskProgram } from '../../environment-interface/active-task.js';
+import {
+  PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES,
+  evaluatePreDispatchTranslationObstacle,
+  summarizeDepthSpatialClearance,
+  type EnvironmentTaskProgram,
+} from '../../environment-interface/active-task.js';
 import type { EnvironmentTaskDecision } from '../../environment-interface/task-selection.js';
 import { getAgentCatalogSnapshot } from '../../agent-catalog.js';
 import { evaluateAutonomyGovernorGate, isAutonomyAgentInFlight } from '../../active-operator/governor.js';
@@ -69,10 +87,8 @@ import { getQueueManager } from '../../queue/unified-queue-manager.js';
 import { loadGraphForMode } from '../../graph-streaming.js';
 import { readRobotAutonomyActivity } from '../robot-operator/autonomy-activity-history.node.js';
 import { buildBigBrotherChildGraphContext } from '../utility/big-brother-tools.node.js';
-import { getUserContext } from '../../context.js';
 import { resolveBigBrotherDelegationModel } from '../../model-resolver.js';
 import { loadTrustLevel } from '../../skills.js';
-import { getUserByUsername, listUsers } from '../../users.js';
 import type { ProviderMessage, ProviderTimings, ProviderToolCall } from '../../providers/types.js';
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -91,70 +107,6 @@ function copySafeFrameMap<T>(source: Record<string, T> | undefined): Record<stri
     }
   }
   return out;
-}
-
-const OWNER_ONLY_BACKGROUND_AGENT_IDS = new Set([
-  'profile-sync',
-  'curator',
-  'sleep',
-  'sleep-workflow',
-  'workflow.sleep',
-]);
-
-function isOwnerOnlyBackgroundAgent(agentId: string, risk?: string): boolean {
-  if (risk && risk !== 'standard') return true;
-  if (OWNER_ONLY_BACKGROUND_AGENT_IDS.has(agentId)) return true;
-  if (agentId.startsWith('environment-training-')) return true;
-  return false;
-}
-
-function authorizeDelegation(
-  username: string,
-  options: { requireOwner: boolean; actionLabel: string },
-): { authorized: true } | { authorized: false; error: string } {
-  const normalized = username.trim();
-  const normalizedLower = normalized.toLowerCase();
-  const alsUser = getUserContext();
-  const alsActive = Boolean(alsUser && alsUser.username && alsUser.username.toLowerCase() !== 'anonymous');
-  const registeredUser = normalized ? getUserByUsername(normalized) : null;
-
-  if (!normalized || normalizedLower === 'guest' || normalizedLower === 'anonymous') {
-    return {
-      authorized: false,
-      error: options.requireOwner
-        ? `${options.actionLabel} requires owner role`
-        : `${options.actionLabel} requires an authenticated non-guest user`,
-    };
-  }
-  if (alsActive && alsUser!.username !== normalized) {
-    return {
-      authorized: false,
-      error: `${options.actionLabel} cannot cross authenticated user boundaries`,
-    };
-  }
-  const isGuest = registeredUser?.role === 'guest'
-    || (alsActive && (alsUser!.role === 'guest' || alsUser!.username.toLowerCase() === 'guest'));
-  if (isGuest) {
-    return {
-      authorized: false,
-      error: options.requireOwner
-        ? `${options.actionLabel} requires owner role`
-        : `${options.actionLabel} requires an authenticated non-guest user`,
-    };
-  }
-  if (!options.requireOwner) {
-    return { authorized: true };
-  }
-  const ownerAuthorized = (
-    (!alsActive || alsUser!.role === 'owner')
-    && (registeredUser
-      ? registeredUser.role === 'owner'
-      : (listUsers().length === 0 && alsActive && alsUser!.username === normalized && alsUser!.role === 'owner'))
-  );
-  if (!ownerAuthorized) {
-    return { authorized: false, error: `${options.actionLabel} requires owner role` };
-  }
-  return { authorized: true };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -357,93 +309,6 @@ function normalizeMoveDirection(direction: unknown): 'forward' | 'back' | 'left'
   return 'forward';
 }
 
-export function instructionExplicitlyRequestsServoRelease(
-  origin: EmbodiedTurnOrigin,
-  instruction: string,
-): boolean {
-  if (origin !== 'human') return false;
-  const trimmed = typeof instruction === 'string' ? instruction.trim() : '';
-  if (!trimmed) return false;
-  return /\b(?:relax|release|limp|disarm|unlock|power\s*(?:off|down)|turn\s*off|shut\s*off|disable|cut|free)\b[\s\S]{0,40}\b(?:servos?|motors?|joints?|actuators?|pwm|outputs?|legs?)\b/i.test(trimmed)
-    || /\b(?:servos?|motors?|joints?|actuators?|pwm)\b[\s\S]{0,30}\b(?:off|limp|relaxed|released|free|unlocked|disarmed)\b/i.test(trimmed)
-    || /\bgo\s+limp\b/i.test(trimmed);
-}
-
-const INDOOR_COCO_TOKEN_ALIASES: Record<string, string> = {
-  mug: 'cup',
-  sofa: 'couch',
-  tv: 'tvmonitor',
-  television: 'tvmonitor',
-  monitor: 'tvmonitor',
-  phone: 'cell phone',
-  cellphone: 'cell phone',
-  smartphone: 'cell phone',
-  plant: 'potted plant',
-  houseplant: 'potted plant',
-  table: 'dining table',
-  desk: 'dining table',
-};
-
-function tokenizeDetectionText(text: string): string[] {
-  return text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-}
-
-function containsTokenSequence(haystack: string[], needle: string[]): boolean {
-  if (needle.length === 0 || needle.length > haystack.length) return false;
-  for (let i = 0; i <= haystack.length - needle.length; i += 1) {
-    let matched = true;
-    for (let j = 0; j < needle.length; j += 1) {
-      if (haystack[i + j] !== needle[j]) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) return true;
-  }
-  return false;
-}
-
-export function findMatchingPerceptionObject(
-  objects: NonNullable<ReturnType<typeof getEnvironmentPerception>>['objects'] | undefined,
-  target: string,
-) {
-  if (!Array.isArray(objects) || objects.length === 0) return undefined;
-  const trimmed = target.trim();
-  if (!trimmed) return undefined;
-  const lowerTarget = trimmed.toLowerCase();
-
-  const exactMatches = objects.filter(obj =>
-    obj.trackId === trimmed
-    || obj.label.toLowerCase() === lowerTarget
-    || (obj.identity && 'name' in obj.identity && typeof obj.identity.name === 'string' && obj.identity.name.toLowerCase() === lowerTarget),
-  );
-  if (exactMatches.length > 0) {
-    const withBox = exactMatches.filter(obj => Boolean(obj.box));
-    const pool = withBox.length > 0 ? withBox : exactMatches;
-    return pool.reduce((best, candidate) => ((candidate.score ?? -Infinity) > (best.score ?? -Infinity) ? candidate : best));
-  }
-
-  const rawTargetTokens = tokenizeDetectionText(trimmed);
-  if (rawTargetTokens.length === 0) return undefined;
-  const normalizedTargetTokens = rawTargetTokens.flatMap(token => {
-    const alias = INDOOR_COCO_TOKEN_ALIASES[token];
-    return alias ? tokenizeDetectionText(alias) : [token];
-  });
-
-  const tokenMatches = objects.filter(obj => {
-    if (!obj.box) return false;
-    const labelLower = obj.label.trim().toLowerCase();
-    if (!labelLower) return false;
-    const rawLabelTokens = tokenizeDetectionText(labelLower);
-    const aliasLabel = INDOOR_COCO_TOKEN_ALIASES[labelLower];
-    const normalizedLabelTokens = aliasLabel ? tokenizeDetectionText(aliasLabel) : rawLabelTokens;
-    return containsTokenSequence(rawTargetTokens, rawLabelTokens)
-      || containsTokenSequence(normalizedTargetTokens, normalizedLabelTokens);
-  });
-  if (tokenMatches.length === 0) return undefined;
-  return tokenMatches.reduce((best, candidate) => ((candidate.score ?? -Infinity) > (best.score ?? -Infinity) ? candidate : best));
-}
-
 function selectApproachVisualFrame(
   observation: EnvironmentObservation | null,
   sessionId: string,
@@ -477,15 +342,20 @@ function buildMoveActiveTaskProgram(
   error?: string;
 } {
   const mode = typeof args.mode === 'string' ? args.mode : '';
-  const speed = typeof args.speed === 'number' && Number.isFinite(args.speed)
-    ? Math.max(10, Math.min(200, args.speed))
-    : undefined;
+  const speed = normalizeMoveSpeedPercent(args.speed);
 
   if (mode === 'relative_turn') {
     const rawDegrees = typeof args.degrees === 'number' && Number.isFinite(args.degrees) ? args.degrees : 0;
+    const dirOverride = args.direction === 'right'
+      ? 'right'
+      : (args.direction === 'left' ? 'left' : undefined);
     const degrees = rawDegrees !== 0
-      ? rawDegrees
-      : args.direction === 'right' ? -90 : 90;
+      ? (dirOverride === 'right'
+          ? -Math.abs(rawDegrees)
+          : dirOverride === 'left'
+            ? Math.abs(rawDegrees)
+            : rawDegrees)
+      : (dirOverride === 'right' ? -90 : 90);
     const direction: 'left' | 'right' = degrees >= 0 ? 'left' : 'right';
     const absDeg = Math.abs(degrees);
     const scaledTolerance = Math.min(8, Math.max(1.5, Number((absDeg * 0.35).toFixed(2))));
@@ -716,6 +586,7 @@ function buildImmediateSenseSnapshot(
   pointQueries?: ImagePointQuery[],
   inspectedTrackIds?: readonly string[],
   obstructedSectors?: readonly number[],
+  includeCuriosity = false,
 ): Record<string, unknown> {
   const latestObs = (sessionId ? getLatestEnvironmentObservation(sessionId) : null) ?? observation;
   const perception = sessionId ? getEnvironmentPerception(sessionId) : null;
@@ -752,9 +623,9 @@ function buildImmediateSenseSnapshot(
     ...(cameraOffline ? { camera_ready: false } : {}),
     ...(perception?.observedAt ? { observed_at: perception.observedAt } : {}),
     ...(yaw !== undefined ? { yaw_deg: yaw } : {}),
-    ...(typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
+    ...(includeCuriosity && typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
     detections,
-    ...(curiosity ? { curiosity } : {}),
+    ...(includeCuriosity && curiosity ? { curiosity } : {}),
     ...(depthClearanceM !== undefined ? { depth_clearance_m: depthClearanceM } : {}),
     ...(projectedPoints ? { projected_points: projectedPoints } : {}),
   };
@@ -1137,6 +1008,7 @@ export const embodiedToolDispatchNode = defineNode({
       if (toolName === 'sense_environment') {
         const wantsInspectFrame = args.inspect_frame === true;
         const wantsPhoto = args.capture_photo === true;
+        const includeCuriosity = args.curiosity_sectors === true || origin === 'autonomy';
         if (
           args.points !== undefined
           && (
@@ -1153,7 +1025,7 @@ export const embodiedToolDispatchNode = defineNode({
             duplicateMeta,
             kind: 'immediate',
             immediateResult: {
-              ...buildImmediateSenseSnapshot(sessionId, observation, undefined, baseState.inspectedTrackIds, baseState.obstructedSectors),
+              ...buildImmediateSenseSnapshot(sessionId, observation, undefined, baseState.inspectedTrackIds, baseState.obstructedSectors, includeCuriosity),
               status: 'invalid_arguments',
               reason: 'invalid_arguments',
               error: 'sense_environment points must be 1..16 { label, point: [x, y] } entries with coordinates in [0, 1000]',
@@ -1170,7 +1042,7 @@ export const embodiedToolDispatchNode = defineNode({
           pendingItems.push({
             toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
             immediateResult: {
-              ...buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors),
+              ...buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors, includeCuriosity),
               status: 'camera_offline', frame_id: null, camera_ready: false, visual_unavailable: true,
               reason: 'camera_offline', error: 'Robot camera is offline (camera_ready: false)',
             },
@@ -1182,7 +1054,6 @@ export const embodiedToolDispatchNode = defineNode({
         ));
         const wantsDepth = awaitDepth || (Boolean(capabilities?.visual) && wantsInspectFrame);
         const markTrackId = typeof args.mark_inspected_track_id === 'string' ? args.mark_inspected_track_id.trim() : '';
-        const includeCuriosity = true;
         const currentPerception = sessionId ? getEnvironmentPerception(sessionId) : null;
         const perceptionStaleAfterMotion = Boolean(
           prior?.lastMotionCompletedAt
@@ -1238,7 +1109,7 @@ export const embodiedToolDispatchNode = defineNode({
             args,
             duplicateMeta,
             kind: 'immediate',
-            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors),
+            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors, includeCuriosity),
           });
           continue;
         }
@@ -1420,7 +1291,7 @@ export const embodiedToolDispatchNode = defineNode({
             args,
             duplicateMeta,
             kind: 'immediate',
-            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors),
+            immediateResult: buildImmediateSenseSnapshot(sessionId, observation, pointQueries, baseState.inspectedTrackIds, baseState.obstructedSectors, includeCuriosity),
           });
           continue;
         }
@@ -1515,6 +1386,70 @@ export const embodiedToolDispatchNode = defineNode({
             requestedAction: { id: prepared.input.id, type: 'stop', detach },
           });
           continue;
+        }
+
+        const latestMoveObservation = (sessionId ? getLatestEnvironmentObservation(sessionId) : null) ?? observation;
+        if (mode === 'walk' || mode === 'approach') {
+          const walkDir = mode === 'approach' ? 'forward' : normalizeMoveDirection(args.direction);
+          const obsMeasurement = isRecord(latestMoveObservation?.state) && isRecord(latestMoveObservation!.state.locomotionMeasurement)
+            ? latestMoveObservation!.state.locomotionMeasurement
+            : null;
+          if (walkDir === 'forward') {
+            const forwardBlock = evaluatePreDispatchTranslationObstacle(obsMeasurement, 'forward');
+            if (forwardBlock) {
+              pendingItems.push({
+                toolCallId: callId,
+                toolName,
+                canonicalKey,
+                args,
+                duplicateMeta,
+                kind: 'immediate',
+                immediateResult: {
+                  status: 'obstacle_blocked',
+                  reason: forwardBlock.reason,
+                  clearance_m: forwardBlock.clearanceMetres,
+                  min_required_clearance_m: PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES,
+                  ...(forwardBlock.bearingDeg !== undefined ? { obstacle_bearing_deg: forwardBlock.bearingDeg } : {}),
+                  ...(forwardBlock.openTurnDirection ? { suggested_turn: forwardBlock.openTurnDirection } : {}),
+                  error: forwardBlock.error,
+                },
+              });
+              continue;
+            }
+          } else if (walkDir === 'back') {
+            const rearBlock = evaluatePreDispatchTranslationObstacle(obsMeasurement, 'back');
+            const headingSector = resolveCurrentHeadingSectorForMove(latestMoveObservation);
+            const rearSector = headingSector !== null ? (headingSector + 4) % 8 : null;
+            const rearSectorObstructed = rearSector !== null
+              && isSectorMarkedBlockedInObservation(latestMoveObservation, rearSector, baseState.obstructedSectors);
+            if (rearBlock || rearSectorObstructed) {
+              pendingItems.push({
+                toolCallId: callId,
+                toolName,
+                canonicalKey,
+                args,
+                duplicateMeta,
+                kind: 'immediate',
+                immediateResult: rearBlock
+                  ? {
+                      status: 'obstacle_blocked',
+                      reason: rearBlock.reason,
+                      rear_clearance_m: rearBlock.clearanceMetres,
+                      min_required_clearance_m: PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES,
+                      ...(rearBlock.bearingDeg !== undefined ? { obstacle_bearing_deg: rearBlock.bearingDeg } : {}),
+                      ...(rearSector !== null && rearSectorObstructed ? { obstructed_rear_sector: rearSector } : {}),
+                      error: rearBlock.error,
+                    }
+                  : {
+                      status: 'obstacle_blocked',
+                      reason: 'rear_sector_obstructed',
+                      obstructed_rear_sector: rearSector,
+                      error: `Rear sector ${rearSector} is already marked obstructed from a prior stall; rotate in place instead of backing up blindly.`,
+                    },
+              });
+              continue;
+            }
+          }
         }
 
         const retainedLastFrame = lastFrameId && typeof context.graphExecution?.frame === 'function'

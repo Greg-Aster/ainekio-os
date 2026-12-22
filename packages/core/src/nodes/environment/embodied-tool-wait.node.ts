@@ -184,184 +184,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-export type EmbodiedLoopStateWithObstructions = EmbodiedToolLoopState & {
-  obstructedSectors?: number[];
-  walkOdometryDropCount?: number;
+import {
+  applyObstructedSectorsToSpatialCuriosity,
+  normalizeSectorList,
+  projectSpatialCuriosityWithLoopState,
+  sectorFromHeadingDeg,
+  type EmbodiedDispatchStateWithObstructions,
+  type EmbodiedLoopStateWithObstructions,
+} from './embodied-loop-helpers.js';
+export {
+  applyObstructedSectorsToSpatialCuriosity,
+  projectSpatialCuriosityWithLoopState,
+  type EmbodiedDispatchStateWithObstructions,
+  type EmbodiedLoopStateWithObstructions,
 };
-
-export type EmbodiedDispatchStateWithObstructions = Omit<
-  EmbodiedToolDispatchState,
-  'escalateToLoop' | 'oneShotMode' | 'oneShotTaskDecision' | 'oneShotActionSummary'
-> & {
-  obstructedSectors?: number[];
-  walkOdometryDropCount?: number;
-};
-
-function normalizeSectorList(sectors: readonly number[] | undefined): number[] {
-  if (!Array.isArray(sectors) || sectors.length === 0) return [];
-  const out = new Set<number>();
-  for (const s of sectors) {
-    if (typeof s === 'number' && Number.isInteger(s) && s >= 0 && s <= 7) {
-      out.add(s);
-    }
-  }
-  return [...out].sort((a, b) => a - b);
-}
-
-function extractSectorNumber(entry: unknown): number | null {
-  if (typeof entry === 'number' && Number.isInteger(entry) && entry >= 0 && entry <= 7) return entry;
-  if (isRecord(entry) && typeof entry.sector === 'number' && Number.isInteger(entry.sector) && entry.sector >= 0 && entry.sector <= 7) {
-    return entry.sector;
-  }
-  return null;
-}
-
-function sectorFromHeadingDeg(deg: number): number {
-  const normalized = ((deg % 360) + 360) % 360;
-  return Math.round(normalized / 45) % 8;
-}
-
-/**
- * Pure helper projecting loop-tracked obstructed sectors onto raw or compact
- * SpatialCuriosity snapshots and ordering `unvisited_turns` away from blocked
- * adjacent turn arcs.
- */
-export function applyObstructedSectorsToSpatialCuriosity(
-  spatialCuriosity: unknown,
-  obstructedSectors: readonly number[],
-  stalledTurnSign?: 'left' | 'right',
-): unknown {
-  if (!isRecord(spatialCuriosity)) return spatialCuriosity;
-  const normalizedObstructed = normalizeSectorList(obstructedSectors);
-  const existingBlockedNums = Array.isArray(spatialCuriosity.blocked)
-    ? normalizeSectorList(spatialCuriosity.blocked as number[])
-    : [];
-  const existingBlockedSectorNums = Array.isArray(spatialCuriosity.blockedSectors)
-    ? normalizeSectorList(
-        spatialCuriosity.blockedSectors
-          .map(extractSectorNumber)
-          .filter((s): s is number => s !== null),
-      )
-    : [];
-  const allBlockedSet = new Set<number>([...existingBlockedNums, ...existingBlockedSectorNums, ...normalizedObstructed]);
-  if (allBlockedSet.size === 0 && !stalledTurnSign) return spatialCuriosity;
-
-  const obstructedSet = new Set<number>(normalizedObstructed);
-  const next: Record<string, unknown> = { ...spatialCuriosity };
-
-  if (Array.isArray(spatialCuriosity.sectors) && obstructedSet.size > 0) {
-    const seen = new Set<number>();
-    const updatedSectors = spatialCuriosity.sectors.map(entry => {
-      if (!isRecord(entry)) return entry;
-      const sec = extractSectorNumber(entry.sector);
-      if (sec === null) return entry;
-      seen.add(sec);
-      if (!obstructedSet.has(sec)) return entry;
-      const prevFloor = typeof entry.freeFloorMeters === 'number' && Number.isFinite(entry.freeFloorMeters)
-        ? entry.freeFloorMeters
-        : 0.25;
-      return {
-        ...entry,
-        freeFloorMeters: Math.min(prevFloor, 0.25),
-      };
-    });
-    for (const sec of normalizedObstructed) {
-      if (!seen.has(sec)) {
-        updatedSectors.push({ sector: sec, freeFloorMeters: 0.25 });
-      }
-    }
-    next.sectors = updatedSectors;
-  }
-
-  if (obstructedSet.size > 0) {
-    if (Array.isArray(spatialCuriosity.blockedSectors)) {
-      const usesObjectEntries = spatialCuriosity.blockedSectors.some(entry => isRecord(entry))
-        || (Array.isArray(spatialCuriosity.openSectors) && spatialCuriosity.openSectors.some(entry => isRecord(entry)));
-      const mergedBlocked = [...allBlockedSet].sort((a, b) => a - b);
-      if (usesObjectEntries) {
-        const bySector = new Map<number, Record<string, unknown>>();
-        for (const entry of spatialCuriosity.blockedSectors) {
-          if (isRecord(entry)) {
-            const sec = extractSectorNumber(entry.sector);
-            if (sec !== null) bySector.set(sec, entry);
-          }
-        }
-        next.blockedSectors = mergedBlocked.map(sec => {
-          const prev = bySector.get(sec);
-          const prevFloor = typeof prev?.freeFloorMeters === 'number' && Number.isFinite(prev.freeFloorMeters)
-            ? prev.freeFloorMeters
-            : 0.25;
-          return {
-            ...(prev ?? {}),
-            sector: sec,
-            freeFloorMeters: Math.min(prevFloor, 0.25),
-          };
-        });
-      } else {
-        next.blockedSectors = mergedBlocked;
-      }
-    }
-    if (Array.isArray(spatialCuriosity.openSectors)) {
-      next.openSectors = spatialCuriosity.openSectors.filter(entry => {
-        const sec = extractSectorNumber(entry);
-        return sec === null || !obstructedSet.has(sec);
-      });
-    }
-    next.blocked = [...allBlockedSet].sort((a, b) => a - b);
-    if (Array.isArray(spatialCuriosity.open)) {
-      next.open = spatialCuriosity.open.filter(entry => {
-        const sec = extractSectorNumber(entry);
-        return sec === null || !obstructedSet.has(sec);
-      });
-    }
-  }
-
-  if (Array.isArray(spatialCuriosity.unvisited_turns) && spatialCuriosity.unvisited_turns.length > 1) {
-    const currentSector = typeof spatialCuriosity.sector === 'number' && Number.isInteger(spatialCuriosity.sector)
-      ? ((spatialCuriosity.sector % 8) + 8) % 8
-      : (typeof spatialCuriosity.currentSector === 'number' && Number.isInteger(spatialCuriosity.currentSector)
-        ? ((spatialCuriosity.currentSector % 8) + 8) % 8
-        : null);
-    if (currentSector !== null) {
-      const turnPenalty = (entry: unknown): number => {
-        if (!isRecord(entry) || typeof entry.turn_deg !== 'number' || !Number.isFinite(entry.turn_deg)) return 0;
-        const turnDeg = entry.turn_deg;
-        const adjacentSector = turnDeg > 0
-          ? (currentSector + 1) % 8
-          : turnDeg < 0
-            ? (currentSector + 7) % 8
-            : currentSector;
-        const entersBlockedAdjacent = (turnDeg !== 0 && allBlockedSet.has(adjacentSector))
-          || (stalledTurnSign === 'left' && turnDeg > 0)
-          || (stalledTurnSign === 'right' && turnDeg < 0);
-        if (entersBlockedAdjacent) return 2;
-        const targetSector = extractSectorNumber(entry.sector);
-        if (targetSector !== null && allBlockedSet.has(targetSector)) return 1;
-        return 0;
-      };
-      next.unvisited_turns = [...spatialCuriosity.unvisited_turns].sort((a, b) => turnPenalty(a) - turnPenalty(b));
-    }
-  }
-
-  return next;
-}
-
-export function projectSpatialCuriosityWithLoopState(
-  rawSpatialCuriosity: unknown,
-  inspectedTrackIds?: readonly string[],
-  obstructedSectors?: readonly number[],
-  stalledTurnSign?: 'left' | 'right',
-): Record<string, unknown> | undefined {
-  const withInspected = inspectedTrackIds && inspectedTrackIds.length > 0
-    ? applyInspectedTracksToSpatialCuriosity(rawSpatialCuriosity, inspectedTrackIds)
-    : rawSpatialCuriosity;
-  const withObstructed = obstructedSectors && obstructedSectors.length > 0
-    ? applyObstructedSectorsToSpatialCuriosity(withInspected, obstructedSectors, stalledTurnSign)
-    : withInspected;
-  const compacted = compactSpatialCuriosity(withObstructed);
-  if (!compacted) return undefined;
-  return applyObstructedSectorsToSpatialCuriosity(compacted, obstructedSectors ?? [], stalledTurnSign) as Record<string, unknown>;
-}
 
 function extractMessageText(content: ProviderMessage['content']): string {
   if (typeof content === 'string') return content;
@@ -527,6 +363,60 @@ export function countConsecutiveWalkOdometryDrops(
           .filter((part): part is string => typeof part === 'string' && part.length > 0)
           .join(' ');
         if (isWalkOdometryDropError(errText)) {
+          count += 1;
+        }
+      }
+    }
+  }
+
+  return count;
+}
+
+const LOCOMOTION_STALL_OR_BLOCK_ERROR_RE = /Locomotion progress stalled|Turn paused:|Forward path blocked|Rear path blocked|Rear sector \d+ is already marked obstructed/i;
+
+export function countConsecutiveLocomotionStalls(
+  messages: readonly ProviderMessage[],
+): number {
+  const moveCallIds = new Set<string>();
+  let count = 0;
+
+  for (const msg of messages) {
+    if (isGoalReplacementUserMessage(msg)) {
+      count = 0;
+      continue;
+    }
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        if (tc?.function?.name !== 'move_body' || typeof tc.id !== 'string' || !tc.id) continue;
+        const args = parseToolCallArgs(tc.function.arguments);
+        if (args.mode !== 'stop') {
+          moveCallIds.add(tc.id);
+        }
+      }
+      continue;
+    }
+    if (msg.role !== 'tool') continue;
+    const parsed = parseToolMessageJson(msg.content);
+    if (!parsed) continue;
+    if (
+      typeof parsed.consecutive_locomotion_stalls === 'number'
+      && Number.isFinite(parsed.consecutive_locomotion_stalls)
+      && parsed.consecutive_locomotion_stalls >= 0
+    ) {
+      count = Math.floor(parsed.consecutive_locomotion_stalls);
+      continue;
+    }
+    if (typeof msg.tool_call_id === 'string' && moveCallIds.has(msg.tool_call_id)) {
+      const status = typeof parsed.status === 'string' ? parsed.status : '';
+      if (status === 'ok' || status === 'completed') {
+        count = 0;
+      } else if (status === 'obstacle_blocked') {
+        count += 1;
+      } else {
+        const errText = [parsed.error, parsed.message, parsed.reason]
+          .filter((part): part is string => typeof part === 'string' && part.length > 0)
+          .join(' ');
+        if (LOCOMOTION_STALL_OR_BLOCK_ERROR_RE.test(errText)) {
           count += 1;
         }
       }
@@ -748,6 +638,7 @@ function summarizeActiveTaskDelta(
   inspectedTrackIds?: readonly string[],
   obstructedSectors?: readonly number[],
   stalledTurnSign?: 'left' | 'right',
+  includeCuriosity = false,
 ): { delta: Record<string, unknown>; feedback?: EnvironmentFeedback; observation?: EnvironmentObservation; motionCompletedAt: string } {
   const obs = state.observation ?? (sessionId ? getLatestEnvironmentObservation(sessionId) ?? undefined : undefined);
   const obsState = isRecord(obs?.state) ? obs.state : {};
@@ -826,12 +717,12 @@ function summarizeActiveTaskDelta(
     ...(wrappedYaw !== undefined ? { yaw_deg: wrappedYaw } : {}),
     ...(distanceM !== undefined ? { distance_m: distanceM } : {}),
     ...(clearanceM !== undefined ? { clearance_m: clearanceM } : {}),
-    ...(typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
+    ...(includeCuriosity && typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
     ...(stallMask !== undefined ? { stall_mask: stallMask } : {}),
     ...(batteryV !== undefined ? { battery_v: batteryV } : {}),
     ...(perception ? { visible_hits: visibleHits } : {}),
     ...(perception?.observedAt ? { perception_observed_at: perception.observedAt, perception_fresh_after_motion: perceptionFreshAfterMotion } : {}),
-    ...(curiosity ? { curiosity } : {}),
+    ...(includeCuriosity && curiosity ? { curiosity } : {}),
     ...(state.failure?.message ? { error: state.failure.message } : {}),
     ...(state.identificationError ? { error: state.identificationError } : {}),
     ...(feedback?.message && !state.failure?.message ? { message: feedback.message } : {}),
@@ -856,6 +747,7 @@ function summarizeSenseDelta(
     missingCapturedFrame?: boolean;
     fallbackObservation?: EnvironmentObservation | null;
     rejectedStaleVisual?: { id?: string; observedAt: string; ageMs: number } | null;
+    includeCuriosity?: boolean;
   },
 ): {
   delta: Record<string, unknown>;
@@ -1082,10 +974,10 @@ function summarizeSenseDelta(
       : (staleObservedAt ? { observed_at: staleObservedAt } : {})),
     ...(staleAgeMs !== undefined ? { age_ms: staleAgeMs } : {}),
     ...(yaw !== undefined ? { yaw_deg: yaw } : {}),
-    ...(typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
+    ...(options?.includeCuriosity && typeof curiosity?.sector === 'number' ? { sector: curiosity.sector } : {}),
     detections,
     ...(newlyInspectedTrackIds.length > 0 ? { inspected: newlyInspectedTrackIds } : {}),
-    ...(curiosity ? { curiosity } : {}),
+    ...(options?.includeCuriosity && curiosity ? { curiosity } : {}),
     ...(depthClearanceM !== undefined ? { depth_clearance_m: depthClearanceM } : {}),
     ...(projectedPoints && projectedPoints.length > 0 ? { projected_points: projectedPoints } : {}),
     ...(options?.missingCapturedFrame
@@ -1572,6 +1464,12 @@ export const embodiedToolWaitNode = defineNode({
       && state.walkOdometryDropCount >= 0
       ? Math.floor(state.walkOdometryDropCount)
       : countConsecutiveWalkOdometryDrops(messages);
+    let consecutiveLocomotionStalls = typeof state.consecutiveLocomotionStalls === 'number'
+      && Number.isFinite(state.consecutiveLocomotionStalls)
+      && state.consecutiveLocomotionStalls >= 0
+      ? Math.floor(state.consecutiveLocomotionStalls)
+      : countConsecutiveLocomotionStalls(messages);
+    const includeTurnCuriosity = state.origin === 'autonomy';
 
     // Run any pending robot-active-task locomotion programs via callGraph('robot-active-task')
     for (const item of state.pendingItems) {
@@ -1635,6 +1533,8 @@ export const embodiedToolWaitNode = defineNode({
         motionMode || undefined,
         [...loopInspectedTrackIds],
         [...loopObstructedSectors],
+        undefined,
+        includeTurnCuriosity,
       );
       const stallErrorText = typeof summary.delta.error === 'string'
         ? summary.delta.error
@@ -1653,16 +1553,37 @@ export const embodiedToolWaitNode = defineNode({
                 : null)));
         let snaggedSector: number | null = null;
         let stalledTurnDirection: 'left' | 'right' | undefined;
-        if (currentSector !== null) {
-          if (motionMode === 'relative_turn') {
-            const rawCmdDeg = typeof item.args?.degrees === 'number' && Number.isFinite(item.args.degrees) && item.args.degrees !== 0
-              ? item.args.degrees
-              : (firstGoal?.kind === 'relativeTurn'
-                ? firstGoal.degrees
-                : (item.args?.direction === 'right' ? -90 : Number(item.args?.degrees ?? 0)));
-            stalledTurnDirection = rawCmdDeg >= 0 ? 'left' : 'right';
-            snaggedSector = (currentSector + (rawCmdDeg >= 0 ? 1 : 7)) % 8;
-          } else if (motionMode === 'walk') {
+        if (motionMode === 'relative_turn') {
+          const rawCmdDeg = firstGoal?.kind === 'relativeTurn'
+            ? firstGoal.degrees
+            : (item.args?.direction === 'right'
+                ? -Math.abs(Number(item.args?.degrees ?? 90) || 90)
+                : item.args?.direction === 'left'
+                  ? Math.abs(Number(item.args?.degrees ?? 90) || 90)
+                  : Number(item.args?.degrees ?? 0));
+          stalledTurnDirection = rawCmdDeg >= 0 ? 'left' : 'right';
+          summary.delta.stalled_turn_direction = stalledTurnDirection;
+          if (includeTurnCuriosity) {
+            const updatedCuriosity = rawCuriosityForStall
+              ? projectSpatialCuriosityWithLoopState(
+                  rawCuriosityForStall,
+                  [...loopInspectedTrackIds],
+                  [...loopObstructedSectors],
+                  stalledTurnDirection,
+                )
+              : (isRecord(summary.delta.curiosity)
+                ? applyObstructedSectorsToSpatialCuriosity(
+                    summary.delta.curiosity,
+                    [...loopObstructedSectors],
+                    stalledTurnDirection,
+                  ) as Record<string, unknown>
+                : undefined);
+            if (updatedCuriosity) {
+              summary.delta.curiosity = updatedCuriosity;
+            }
+          }
+        } else if (currentSector !== null) {
+          if (motionMode === 'walk') {
             const dir = typeof item.args?.direction === 'string' ? item.args.direction : 'forward';
             if (dir === 'back' || dir === 'backward') {
               snaggedSector = (currentSector + 4) % 8;
@@ -1702,27 +1623,38 @@ export const embodiedToolWaitNode = defineNode({
               },
             });
           }
-          const updatedCuriosity = rawCuriosityForStall
-            ? projectSpatialCuriosityWithLoopState(
-                rawCuriosityForStall,
-                [...loopInspectedTrackIds],
-                [...loopObstructedSectors],
-                stalledTurnDirection,
-              )
-            : (isRecord(summary.delta.curiosity)
-              ? applyObstructedSectorsToSpatialCuriosity(
-                  summary.delta.curiosity,
+          if (includeTurnCuriosity) {
+            const updatedCuriosity = rawCuriosityForStall
+              ? projectSpatialCuriosityWithLoopState(
+                  rawCuriosityForStall,
+                  [...loopInspectedTrackIds],
                   [...loopObstructedSectors],
                   stalledTurnDirection,
-                ) as Record<string, unknown>
-              : undefined);
-          if (updatedCuriosity) {
-            summary.delta.curiosity = updatedCuriosity;
+                )
+              : (isRecord(summary.delta.curiosity)
+                ? applyObstructedSectorsToSpatialCuriosity(
+                    summary.delta.curiosity,
+                    [...loopObstructedSectors],
+                    stalledTurnDirection,
+                  ) as Record<string, unknown>
+                : undefined);
+            if (updatedCuriosity) {
+              summary.delta.curiosity = updatedCuriosity;
+            }
           }
           summary.delta.obstructed_sector = snaggedSector;
-          if (motionMode === 'relative_turn' && stalledTurnDirection) {
-            summary.delta.stalled_turn_direction = stalledTurnDirection;
-          }
+        }
+      }
+      if (item.toolName === 'move_body' && motionMode !== 'stop') {
+        const moveStatus = String(summary.delta.status ?? '');
+        const moveErrText = [summary.delta.error, summary.delta.message, summary.delta.reason]
+          .filter((part): part is string => typeof part === 'string' && part.length > 0)
+          .join(' ');
+        if (moveStatus === 'ok' || moveStatus === 'completed') {
+          consecutiveLocomotionStalls = 0;
+        } else if (LOCOMOTION_STALL_OR_BLOCK_ERROR_RE.test(moveErrText)) {
+          consecutiveLocomotionStalls += 1;
+          summary.delta.consecutive_locomotion_stalls = consecutiveLocomotionStalls;
         }
       }
       if (item.toolName === 'move_body' && motionMode === 'walk') {
@@ -1958,6 +1890,10 @@ export const embodiedToolWaitNode = defineNode({
 
       if (item.kind === 'immediate' || item.kind === 'terminal' || item.kind === 'background_agent' || item.kind === 'big_brother_tool') {
         const delta = { ...(item.immediateResult ?? { status: 'ok' }) };
+        if (item.toolName === 'move_body' && delta.status === 'obstacle_blocked') {
+          consecutiveLocomotionStalls += 1;
+          delta.consecutive_locomotion_stalls = consecutiveLocomotionStalls;
+        }
         if (item.immediateFrame?.id) {
           lastFrameId = item.immediateFrame.id;
         }
@@ -2083,6 +2019,7 @@ export const embodiedToolWaitNode = defineNode({
             missingCapturedFrame,
             fallbackObservation: latestObservation,
             rejectedStaleVisual,
+            includeCuriosity: item.includeCuriosity === true || item.args.curiosity_sectors === true || state.origin === 'autonomy',
           },
         );
         const delta = senseSummary.delta;
@@ -2531,6 +2468,7 @@ export const embodiedToolWaitNode = defineNode({
         inspectedTrackIds: [...loopInspectedTrackIds],
         obstructedSectors: [...loopObstructedSectors].sort((a, b) => a - b),
         walkOdometryDropCount,
+        consecutiveLocomotionStalls,
         priorStepWasSoloConversationSpeech: soloConversationSpeechStep,
         ...(state.lastConversationUtteranceId ? { lastConversationUtteranceId: state.lastConversationUtteranceId } : {}),
       };

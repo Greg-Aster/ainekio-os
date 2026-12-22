@@ -781,11 +781,11 @@ test('P1B: egocentricObstacleRing blind-spot protection halts forward, reverse, 
   assert.equal(backEval.turn, 0)
   assert.match(backEval.reason!, /Rear path blocked.*0\.24m.*bearing=180°.*inCurrentFov=false/)
 
-  // 3. Left relativeTurn: leg-sweep hazard at +60° @ 0.17m pauses left turn, while turning RIGHT away from it is permitted
+  // 3. Left relativeTurn: pure-turn leg-sweep hazard (±55°..±125° < 0.15m) at +60° @ 0.13m pauses left turn, while turning RIGHT away from it is permitted
   const leftTurnGoal = normalizeLocomotionGoal({ kind: 'relativeTurn', degrees: 60, tolerance: 3 })
   const rightTurnGoal = normalizeLocomotionGoal({ kind: 'relativeTurn', degrees: -60, tolerance: 3 })
   const yawStart = { yaw: { ...evidence, source: 'imu', degrees: 0, uncertaintyDegrees: null } }
-  const leftFlankRing = makeRing([{ centerBearingDeg: 60, distanceMetres: 0.17, ageSeconds: 1.5, inCurrentFov: false }])
+  const leftFlankRing = makeRing([{ centerBearingDeg: 60, distanceMetres: 0.13, ageSeconds: 1.5, inCurrentFov: false }])
   const leftTurnOnPos = evaluateLocomotionGoal(
     leftTurnGoal,
     { ...yawStart, position: { ...start.position!, egocentricObstacleRing: leftFlankRing } as any },
@@ -794,7 +794,7 @@ test('P1B: egocentricObstacleRing blind-spot protection halts forward, reverse, 
   assert.equal(leftTurnOnPos.reached, false)
   assert.equal(leftTurnOnPos.forward, 0)
   assert.equal(leftTurnOnPos.turn, 0)
-  assert.match(leftTurnOnPos.reason!, /left flank.*0\.17m.*bearing=\+60°.*inCurrentFov=false/)
+  assert.match(leftTurnOnPos.reason!, /left flank.*0\.13m.*bearing=\+60°.*inCurrentFov=false/)
 
   // Also supports top-level measurement.egocentricObstacleRing
   const leftTurnTopLevel = evaluateLocomotionGoal(
@@ -803,7 +803,7 @@ test('P1B: egocentricObstacleRing blind-spot protection halts forward, reverse, 
     yawStart,
   )
   assert.equal(leftTurnTopLevel.turn, 0)
-  assert.match(leftTurnTopLevel.reason!, /left flank.*0\.17m.*bearing=\+60°.*inCurrentFov=false/)
+  assert.match(leftTurnTopLevel.reason!, /left flank.*0\.13m.*bearing=\+60°.*inCurrentFov=false/)
 
   // Turning right (away from +60° obstacle) remains allowed
   const rightTurnAway = evaluateLocomotionGoal(
@@ -815,8 +815,8 @@ test('P1B: egocentricObstacleRing blind-spot protection halts forward, reverse, 
   assert.equal(rightTurnAway.reason, undefined)
   assert.ok(rightTurnAway.turn! < 0)
 
-  // Obstacle at +60° @ 0.24m (>= 0.20m leg-sweep threshold) does not pause an in-place turn
-  const safeFlankRing = makeRing([{ centerBearingDeg: 60, distanceMetres: 0.24, ageSeconds: 1.0, inCurrentFov: false }])
+  // Obstacle at +60° @ 0.17m (>= 0.15m pure-turn leg-sweep threshold) or forward-corner wall at -45° @ 0.14m (outside ±55°..±125°) does NOT trap an in-place turn
+  const safeFlankRing = makeRing([{ centerBearingDeg: 60, distanceMetres: 0.17, ageSeconds: 1.0, inCurrentFov: false }])
   const safeLeftTurn = evaluateLocomotionGoal(
     leftTurnGoal,
     { ...yawStart, egocentricObstacleRing: safeFlankRing } as any,
@@ -825,20 +825,29 @@ test('P1B: egocentricObstacleRing blind-spot protection halts forward, reverse, 
   assert.equal(safeLeftTurn.reason, undefined)
   assert.ok(safeLeftTurn.turn! > 0)
 
-  // Right relativeTurn pauses on -60° (and 300° wrapped -> -60°) leg-sweep hazard < 0.20m
-  const rightFlankRing = makeRing([{ centerBearingDeg: -60, distanceMetres: 0.16, ageSeconds: null, inCurrentFov: true }])
+  const cornerEscapeRing = makeRing([{ centerBearingDeg: -45, distanceMetres: 0.14, ageSeconds: 0.4, inCurrentFov: true }])
+  const cornerEscapeTurn = evaluateLocomotionGoal(
+    rightTurnGoal,
+    { ...yawStart, egocentricObstacleRing: cornerEscapeRing } as any,
+    yawStart,
+  )
+  assert.equal(cornerEscapeTurn.reason, undefined)
+  assert.ok(cornerEscapeTurn.turn! < 0)
+
+  // Right relativeTurn pauses on -60° (and 300° wrapped -> -60°) leg-sweep hazard < 0.15m
+  const rightFlankRing = makeRing([{ centerBearingDeg: -60, distanceMetres: 0.12, ageSeconds: null, inCurrentFov: true }])
   const rightTurnPaused = evaluateLocomotionGoal(
     rightTurnGoal,
     { ...yawStart, egocentricObstacleRing: rightFlankRing } as any,
     yawStart,
   )
   assert.equal(rightTurnPaused.turn, 0)
-  assert.match(rightTurnPaused.reason!, /right flank.*0\.16m.*bearing=-60°.*inCurrentFov=true/)
+  assert.match(rightTurnPaused.reason!, /right flank.*0\.12m.*bearing=-60°.*inCurrentFov=true/)
 
   const wrappedRightRing = {
     schema: 'ainekio-egocentric-ring-v1',
     available: true,
-    sectors: [{ sector: 10, centerBearingDeg: 300, distanceMetres: 0.18, ageSeconds: 0.8, inCurrentFov: false }],
+    sectors: [{ sector: 10, centerBearingDeg: 300, distanceMetres: 0.14, ageSeconds: 0.8, inCurrentFov: false }],
   }
   const wrappedRightHazard = summarizeEgocentricRingHazard(wrappedRightRing, 'turn_right')!
   assert.equal(wrappedRightHazard.arc, 'right_flank')

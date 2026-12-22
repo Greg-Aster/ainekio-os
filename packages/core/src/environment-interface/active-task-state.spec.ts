@@ -3098,18 +3098,19 @@ test('P1B: dense cellMinValues thin chair leg and egocentricObstacleRing blind-s
     assert.equal(rearState.objectiveComplete, false)
     assert.match(String(rearState.identificationError), /Rear path blocked.*0\.24m.*bearing=180°.*inCurrentFov=false/)
 
-    // 5. Active Task integration: egocentricObstacleRing left-flank leg-sweep hazard (+60° @ 0.17m, inCurrentFov=false) halts left relativeTurn in standing hold
+    // 5. Active Task integration: egocentricObstacleRing left-flank leg-sweep hazard (+60° @ 0.13m, inCurrentFov=false) halts left relativeTurn in standing hold
     t.mock.timers.setTime(baseMs + 450)
     const leftTurnAction = {
       ...motion,
       direction: 'left' as const,
       locomotionGoal: { kind: 'relativeTurn' as const, degrees: 60, tolerance: 3 },
     }
+    const pureTurnFlankRing = makeRing([{ centerBearingDeg: 60, distanceMetres: 0.13, ageSeconds: 1.2, inCurrentFov: false }])
     const flankPos = {
       ...basePos,
       frameCounter: 6,
       observedAt: new Date(baseMs + 450).toISOString(),
-      egocentricObstacleRing: flankRing,
+      egocentricObstacleRing: pureTurnFlankRing,
     }
     const fTurn = fixture({ steps: [{ kind: 'action', action: leftTurnAction }] })
     recordEnvironmentObservation({
@@ -3136,8 +3137,8 @@ test('P1B: dense cellMinValues thin chair leg and egocentricObstacleRing blind-s
     turnState = await fTurn.receive(turnState, 'motion', 'completed')
     assert.equal(turnState.done, true)
     assert.equal(turnState.objectiveComplete, false)
-    assert.match(String(turnState.identificationError), /Turn paused: left flank.*0\.17m.*bearing=\+60°.*inCurrentFov=false/)
-    assert.ok(turnState.evidence.some(entry => entry.includes('egocentricRingHazard') && entry.includes('0.17')))
+    assert.match(String(turnState.identificationError), /Turn paused: left flank.*0\.13m.*bearing=\+60°.*inCurrentFov=false/)
+    assert.ok(turnState.evidence.some(entry => entry.includes('egocentricRingHazard') && entry.includes('0.13')))
   } finally {
     store.close()
     t.mock.timers.reset()

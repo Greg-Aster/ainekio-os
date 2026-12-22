@@ -2347,67 +2347,21 @@ test('C10: robot-autonomy-controller mutes tts-thinking-out, inspect_frame retai
   assert.ok(stallToolMsg)
   const stallDelta = JSON.parse(stallToolMsg.content)
   assert.equal(stallDelta.stalled_turn_direction, 'left')
-  assert.equal(stallDelta.obstructed_sector, 7)
-  assert.deepEqual(stallDelta.curiosity?.blocked, [7])
+  assert.equal(stallDelta.consecutive_locomotion_stalls, 1)
+  assert.equal(stallDelta.obstructed_sector, undefined, 'Pure relative_turn stall must NOT synthesize or poison neighbor obstructed_sector')
+  assert.deepEqual(stallDelta.curiosity?.blocked, [])
   assert.ok(Array.isArray(stallDelta.curiosity?.unvisited_turns) && stallDelta.curiosity.unvisited_turns.length >= 2)
   assert.equal(
     stallDelta.curiosity.unvisited_turns[0].turn_deg < 0,
     true,
-    'unvisited_turns[0] must recommend turning RIGHT (negative degrees) away from blocked sector 7',
+    'unvisited_turns[0] still recommends turning RIGHT (negative degrees) away from stalled_turn_direction left',
   )
   assert.equal(stallDelta.curiosity.unvisited_turns[0].sector, 5)
-  assert.deepEqual((stalledTurnWait.loopState as any)?.obstructedSectors, [7])
+  assert.deepEqual((stalledTurnWait.loopState as any)?.obstructedSectors, [])
+  assert.equal((stalledTurnWait.loopState as any)?.consecutiveLocomotionStalls, 1)
 
   const markObstructedDispatch = stallDispatches.find(d => d.payload?.input?.vision?.operation === 'markObstructed')
-  assert.ok(markObstructedDispatch, 'Must dispatch fire-and-forget markObstructed to Body Control')
-  assert.equal(markObstructedDispatch.payload.executionScope, 'independent')
-  assert.equal(markObstructedDispatch.payload.input.vision.sector, 7)
-  assert.equal(markObstructedDispatch.payload.input.vision.headingDeg, 315)
-
-  // Subsequent immediate sense_environment carrying loopState still reflects blocked sector 7 & sorted unvisited_turns
-  const postStallIso = new Date().toISOString()
-  const postStallExpiresIso = new Date(Date.now() + 20_000).toISOString()
-  const obsWithFreshPerceptionAfterStall = {
-    ...stalledTurnObs,
-    timestamp: postStallIso,
-    state: {
-      ...stalledTurnObs.state,
-      perception: {
-        version: 1,
-        gatewayInstance: 'gw-c10',
-        robotId: 'ainekio-v2',
-        epoch: 2,
-        frameCounter: 330,
-        timeBasis: 'gateway_receipt',
-        observedAt: postStallIso,
-        expiresAt: postStallExpiresIso,
-        backend: 'rtdetrv2',
-        model: 'rtdetr',
-        summary: '',
-        uncertainties: [],
-        objects: [],
-      },
-    },
-  }
-  recordEnvironmentObservation(obsWithFreshPerceptionAfterStall)
-  const nextSenseDisp = await embodiedToolDispatchNode.execute(
-    {
-      loopState: stalledTurnWait.loopState,
-      toolCalls: [{
-        id: 'tc-sense-after-stall',
-        type: 'function',
-        function: { name: 'sense_environment', arguments: JSON.stringify({}) },
-      }],
-      origin: 'autonomy',
-      sessionId,
-      observation: obsWithFreshPerceptionAfterStall,
-    },
-    { username: 'c10-user', sessionId, graphExecution: execWithFrameStore } as any,
-    {},
-  )
-  const nextSenseImm = nextSenseDisp.dispatchState.pendingItems[0]?.immediateResult as any
-  assert.deepEqual(nextSenseImm?.curiosity?.blocked, [7])
-  assert.equal(nextSenseImm?.curiosity?.unvisited_turns?.[0]?.sector, 5)
+  assert.equal(markObstructedDispatch, undefined, 'Pure relative_turn stall must not dispatch synthetic markObstructed to Body Control')
 
   // 5. Stalled forward walk marks currentSector (6) obstructed without stalled_turn_direction
   const walkStallDispatches: any[] = []
@@ -4662,6 +4616,207 @@ test('embodied_tool_wait validates freshPerception visual TTL at receipt arrival
     assert.equal(parsed.frame_id, frameId)
     assert.equal(parsed.visual_unavailable, undefined, 'Fresh JPEG at receipt time must not expire during parallel MoGe-2 cold load')
     assert.equal(retainedFrames.get(frameId)?.dataUrl, validTinyJpeg)
+  } finally {
+    unsubscribe()
+  }
+})
+
+test('Slice 2 floor-incident repairs: relative_turn direction/speed normalization, <0.35m pre-dispatch refusal, and SpatialCuriosity human scoping', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const { buildToolLoopInitialUserMessage } = await import('../../environment-interface/tool-loop.js')
+  const {
+    recordEnvironmentObservation,
+    setEnvironmentBridgeEnabled,
+    subscribeEnvironmentActions,
+  } = await import('../../environment-interface/store.js')
+  const sessionId = 'slice2-floor-repairs'
+  const nowIso = new Date().toISOString()
+  const expIso = new Date(Date.now() + 15_000).toISOString()
+  setEnvironmentBridgeEnabled(true)
+  const unsubscribe = subscribeEnvironmentActions(sessionId, () => {})
+  try {
+    const blockedObs = {
+      sessionId,
+      environmentId: 'env-slice2',
+      adapter: 'ainekio-gateway',
+      timestamp: nowIso,
+      capabilities: {
+        actions: ['move', 'stop', 'requestMotion', 'faceExpression', 'captureImage'],
+        visual: true,
+        movement: true,
+        locomotion: { commands: ['walk'], goalKinds: ['distance', 'relativeTurn', 'approach'] },
+      },
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, cameraReady: true, motionAvailable: true, robotId: 'ainekio-p4' },
+        spatialCuriosity: {
+          currentSector: 1,
+          headingDeg: 45,
+          sectors: Array.from({ length: 8 }, (_, idx) => ({
+            sector: idx,
+            headingDeg: idx * 45,
+            observed: idx === 1,
+            freeFloorMeters: idx === 5 ? 0.2 : 1.2,
+          })),
+          blockedSectors: [{ sector: 5, freeFloorMeters: 0.2 }],
+          openSectors: [{ sector: 1, freeFloorMeters: 1.2 }],
+        },
+        locomotionMeasurement: {
+          yaw: { available: true, degrees: 45, observedAt: nowIso },
+          position: {
+            available: true,
+            frameCurrent: true,
+            observedAt: nowIso,
+            expiresAt: expIso,
+            xMetres: 0,
+            yMetres: 0,
+            headingDegrees: 45,
+            depthSpatial: {
+              schema: 'ainekio-depth-grid-v1',
+              available: true,
+              rows: 8,
+              columns: 8,
+              values: new Array(64).fill(0.22),
+              valid: new Array(64).fill(true),
+            },
+            egocentricObstacleRing: {
+              schema: 'ainekio-egocentric-ring-v1',
+              available: true,
+              sectors: [
+                { sector: 0, centerBearingDeg: 0, distanceMetres: 0.22, ageSeconds: 0.3, inCurrentFov: true },
+                { sector: 6, centerBearingDeg: 180, distanceMetres: 0.28, ageSeconds: 1.0, inCurrentFov: false },
+              ],
+            },
+          },
+        },
+      },
+    } as any
+    recordEnvironmentObservation(blockedObs)
+
+    // 1. Human envelope omits robot.curiosity, while autonomy envelope includes it
+    const humanEnv = JSON.parse(buildToolLoopInitialUserMessage({
+      origin: 'human',
+      speaker: 'Greg',
+      request: 'Pretend you are in a dance club',
+      observation: blockedObs,
+      timestamp: nowIso,
+    }))
+    assert.equal(humanEnv.robot.curiosity, undefined, 'Human turn must not inject SpatialCuriosity unvisited_turns')
+    const autoEnv = JSON.parse(buildToolLoopInitialUserMessage({
+      origin: 'autonomy',
+      request: 'Explore unvisited sectors',
+      observation: blockedObs,
+      timestamp: nowIso,
+    }))
+    assert.ok(autoEnv.robot.curiosity, 'Autonomy turn preserves SpatialCuriosity')
+
+    const dispatchedEffects: string[] = []
+    const mockExec = {
+      executionId: 'exec-slice2',
+      occurrenceId: 'occ-slice2',
+      events: () => dispatchedEffects.map((effectId, idx) => ({
+        eventId: `ev-slice2-${idx}`,
+        kind: 'work_result',
+        createdAt: Date.now(),
+        payload: {
+          effectId,
+          result: { state: 'completed', result: { vision: { operation: 'depthDemand', enabled: true } } },
+        },
+      })),
+      pendingEvents: () => [],
+      waitForEvent: () => { throw new Error('unexpected wait') },
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      frame: () => null,
+      dispatch: () => {
+        const effectId = `eff-slice2-${dispatchedEffects.length}`
+        dispatchedEffects.push(effectId)
+        return { effectId }
+      },
+    }
+
+    // 2. relative_turn honors direction: 'right' with positive degrees: 90 -> -90 deg, and fractional speed: 0.35 -> 35%
+    const turnDisp = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'turn right 90' }],
+        toolCalls: [{
+          id: 'tc_turn_right_90',
+          type: 'function',
+          function: {
+            name: 'move_body',
+            arguments: JSON.stringify({ mode: 'relative_turn', degrees: 90, direction: 'right', speed: 0.35 }),
+          },
+        }],
+        origin: 'human',
+        sessionId,
+        observation: blockedObs,
+      },
+      { username: 'slice2-user', sessionId, graphExecution: mockExec } as any,
+      {},
+    )
+    const turnStep = turnDisp.dispatchState.pendingItems[0]?.activeTaskProgram?.steps[0] as any
+    assert.equal(turnStep.action.direction, 'right')
+    assert.equal(turnStep.action.speed, 35)
+    assert.equal(turnStep.action.locomotionGoal.degrees, -90)
+
+    // 3. Pre-dispatch < 0.35m refusal blocks forward walk AND backward walk, attributing consecutive_locomotion_stalls
+    const blockedDisp = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'walk' }],
+        toolCalls: [
+          {
+            id: 'tc_fwd_blocked',
+            type: 'function',
+            function: { name: 'move_body', arguments: JSON.stringify({ mode: 'walk', direction: 'forward', meters: 0.5 }) },
+          },
+          {
+            id: 'tc_back_blocked',
+            type: 'function',
+            function: { name: 'move_body', arguments: JSON.stringify({ mode: 'walk', direction: 'backward', meters: 0.5 }) },
+          },
+          {
+            id: 'tc_sense_human_default',
+            type: 'function',
+            function: { name: 'sense_environment', arguments: JSON.stringify({}) },
+          },
+          {
+            id: 'tc_sense_human_explicit',
+            type: 'function',
+            function: { name: 'sense_environment', arguments: JSON.stringify({ curiosity_sectors: true }) },
+          },
+        ],
+        origin: 'human',
+        sessionId,
+        observation: blockedObs,
+      },
+      { username: 'slice2-user', sessionId, graphExecution: mockExec } as any,
+      {},
+    )
+    const blockedWait = await embodiedToolWaitNode.execute(
+      { dispatchState: blockedDisp.dispatchState },
+      { username: 'slice2-user', sessionId, graphExecution: mockExec } as any,
+      {},
+    )
+    const toolById = (id: string) => JSON.parse(
+      String((blockedWait.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === id)?.content),
+    )
+    const fwdReceipt = toolById('tc_fwd_blocked')
+    assert.equal(fwdReceipt.status, 'obstacle_blocked')
+    assert.equal(fwdReceipt.reason, 'forward_obstacle_too_close')
+    assert.equal(fwdReceipt.clearance_m, 0.22)
+    assert.equal(fwdReceipt.consecutive_locomotion_stalls, 1)
+
+    const backReceipt = toolById('tc_back_blocked')
+    assert.equal(backReceipt.status, 'obstacle_blocked')
+    assert.equal(backReceipt.reason, 'rear_obstacle_too_close')
+    assert.equal(backReceipt.rear_clearance_m, 0.28)
+    assert.equal(backReceipt.obstructed_rear_sector, 5)
+    assert.equal(backReceipt.consecutive_locomotion_stalls, 2)
+
+    assert.equal(toolById('tc_sense_human_default').curiosity, undefined, 'Human sense_environment without curiosity_sectors omits curiosity')
+    assert.ok(toolById('tc_sense_human_explicit').curiosity, 'Explicit sense_environment(curiosity_sectors: true) includes curiosity')
   } finally {
     unsubscribe()
   }

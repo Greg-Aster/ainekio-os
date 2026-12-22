@@ -2,6 +2,8 @@ import type { EnvironmentLocomotionMeasurement } from './types.js'
 
 const MIN_RING_WALK_CLEARANCE_METRES = 0.28
 const MIN_RING_TURN_SWEEP_CLEARANCE_METRES = 0.20
+const MIN_RING_PURE_TURN_SWEEP_CLEARANCE_METRES = 0.15
+export const PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES = 0.35
 const MAX_RING_SECTOR_AGE_SECONDS = 12
 const NOMINAL_FOOT_SUPPORT_GROUND_Z_METRES = -0.115
 const MIN_FLOOR_PROTRUSION_METRES = 0.030
@@ -371,6 +373,21 @@ export function summarizeEgocentricRingHazard(
 
   if (!checkFront && !checkRear && !checkLeftFlank && !checkRightFlank) return null
 
+  const isPureTurn = motionMode === 'turn_left'
+    || motionMode === 'turn_right'
+    || (
+      typeof motionMode === 'object'
+      && (!motionMode.forward || motionMode.forward === 0)
+      && typeof motionMode.turn === 'number'
+      && Number.isFinite(motionMode.turn)
+      && motionMode.turn !== 0
+    )
+  const flankMinBearingDeg = isPureTurn ? 55 : 30
+  const flankMaxBearingDeg = isPureTurn ? 125 : 120
+  const flankThresholdMetres = isPureTurn
+    ? MIN_RING_PURE_TURN_SWEEP_CLEARANCE_METRES
+    : MIN_RING_TURN_SWEEP_CLEARANCE_METRES
+
   let worst: EgocentricRingHazard | null = null
   const consider = (
     arc: EgocentricRingHazard['arc'],
@@ -429,13 +446,107 @@ export function summarizeEgocentricRingHazard(
     if (checkRear && Math.abs(bearing) >= 145) {
       consider('rear', sectorIndex, bearing, rawDist, MIN_RING_WALK_CLEARANCE_METRES, ageSeconds, inCurrentFov)
     }
-    if (checkLeftFlank && bearing >= 30 && bearing <= 120) {
-      consider('left_flank', sectorIndex, bearing, rawDist, MIN_RING_TURN_SWEEP_CLEARANCE_METRES, ageSeconds, inCurrentFov)
+    if (checkLeftFlank && bearing >= flankMinBearingDeg && bearing <= flankMaxBearingDeg) {
+      consider('left_flank', sectorIndex, bearing, rawDist, flankThresholdMetres, ageSeconds, inCurrentFov)
     }
-    if (checkRightFlank && bearing >= -120 && bearing <= -30) {
-      consider('right_flank', sectorIndex, bearing, rawDist, MIN_RING_TURN_SWEEP_CLEARANCE_METRES, ageSeconds, inCurrentFov)
+    if (checkRightFlank && bearing >= -flankMaxBearingDeg && bearing <= -flankMinBearingDeg) {
+      consider('right_flank', sectorIndex, bearing, rawDist, flankThresholdMetres, ageSeconds, inCurrentFov)
     }
   }
 
   return worst
+}
+
+export interface PreDispatchTranslationObstacleBlock {
+  arc: 'front' | 'rear'
+  clearanceMetres: number
+  thresholdMetres: number
+  bearingDeg?: number
+  openTurnDirection?: 'left' | 'right'
+  reason: 'forward_obstacle_too_close' | 'rear_obstacle_too_close'
+  error: string
+}
+
+/**
+ * Evaluates pre-dispatch `< 0.35 m` forward or rear obstacle clearance before
+ * admitting translational locomotion (`walk(forward)`, `walk(backward)`, or `approach`).
+ */
+export function evaluatePreDispatchTranslationObstacle(
+  measurementOrPosition: EnvironmentLocomotionMeasurement | EnvironmentLocomotionMeasurement['position'] | Record<string, unknown> | null | undefined,
+  direction: 'forward' | 'back',
+  now = Date.now(),
+): PreDispatchTranslationObstacleBlock | null {
+  if (!measurementOrPosition || typeof measurementOrPosition !== 'object') return null
+  const record = measurementOrPosition as Record<string, any>
+  const position = (record.position && typeof record.position === 'object'
+    ? record.position
+    : record) as EnvironmentLocomotionMeasurement['position']
+
+  let bestDist: number | null = null
+  let bestBearing: number | undefined
+  let openTurnDirection: 'left' | 'right' | undefined
+
+  if (direction === 'forward' && hasFreshDepthSpatial(position, now)) {
+    const grid = summarizeDepthSpatialClearance(position)
+    if (grid) {
+      const fwd = effectiveForwardClearanceMetres(grid)
+      if (Number.isFinite(fwd) && fwd < PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES) {
+        bestDist = fwd
+        openTurnDirection = grid.openTurnDirection
+      }
+    }
+  }
+
+  const ring = extractEgocentricObstacleRing(measurementOrPosition)
+  if (ring) {
+    for (const raw of ring.sectors) {
+      if (!raw || typeof raw !== 'object') continue
+      const rawBearing = (raw as Record<string, unknown>).centerBearingDeg
+      const rawDist = (raw as Record<string, unknown>).distanceMetres
+      const rawAge = (raw as Record<string, unknown>).ageSeconds
+      if (typeof rawBearing !== 'number' || !Number.isFinite(rawBearing)) continue
+      if (typeof rawDist !== 'number' || !Number.isFinite(rawDist) || rawDist <= 0) continue
+      if (
+        rawAge !== null
+        && rawAge !== undefined
+        && (typeof rawAge !== 'number' || !Number.isFinite(rawAge) || rawAge < 0 || rawAge > MAX_RING_SECTOR_AGE_SECONDS)
+      ) {
+        continue
+      }
+      const bearing = normalizeSignedBearingDeg(rawBearing)
+      const inArc = direction === 'forward'
+        ? (bearing >= -35 && bearing <= 35)
+        : (Math.abs(bearing) >= 135)
+      if (!inArc) continue
+      if (rawDist < PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES && (bestDist === null || rawDist < bestDist)) {
+        bestDist = rawDist
+        bestBearing = bearing
+      }
+    }
+  }
+
+  if (bestDist === null) return null
+  const rounded = Number(bestDist.toFixed(2))
+  if (direction === 'forward') {
+    const turnHint = openTurnDirection ? ` (suggestedTurn=${openTurnDirection})` : ''
+    const bearingNote = bestBearing !== undefined ? `, bearing=${formatBearingDeg(bestBearing)}` : ''
+    return {
+      arc: 'front',
+      clearanceMetres: rounded,
+      thresholdMetres: PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES,
+      ...(bestBearing !== undefined ? { bearingDeg: bestBearing } : {}),
+      ...(openTurnDirection ? { openTurnDirection } : {}),
+      reason: 'forward_obstacle_too_close',
+      error: `Forward path blocked at ${rounded.toFixed(2)}m (< ${PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES.toFixed(2)}m pre-dispatch clearance${bearingNote})${turnHint}; rotate in place toward open space instead of walking forward.`,
+    }
+  }
+  const bearingNote = bestBearing !== undefined ? ` (bearing=${formatBearingDeg(bestBearing)})` : ''
+  return {
+    arc: 'rear',
+    clearanceMetres: rounded,
+    thresholdMetres: PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES,
+    ...(bestBearing !== undefined ? { bearingDeg: bestBearing } : {}),
+    reason: 'rear_obstacle_too_close',
+    error: `Rear path blocked in egocentric obstacle ring at ${rounded.toFixed(2)}m (< ${PRE_DISPATCH_TRANSLATION_CLEARANCE_METRES.toFixed(2)}m${bearingNote}); rotate in place instead of backing up.`,
+  }
 }
