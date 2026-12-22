@@ -15,6 +15,7 @@ import { audit } from '../../audit.js';
 import { getUserContext } from '../../context.js';
 import { getUser } from '../../users.js';
 import { queueTTS, getTTSQueueState, type TTSQueueItem } from '../../tts/delivery-queue.js';
+import { registerLocalTTSUtteranceCorrelation } from '../../tts/local-playback-state.js';
 import {
   getSpeechOutputSettings,
   getRobotSpeakerSession,
@@ -22,12 +23,15 @@ import {
   renderRobotSpeech,
   type RobotSpeechDelivery,
   type SpeechOutputSettings,
+  type TTSBeatDeliveryReceipt,
   type TTSOutputDelivery,
 } from '../../tts/robot-speech.js';
 import { resolveEnvironmentSessionId, summarizeEnvironmentBridgeState } from '../../environment-interface/store.js';
+import type { CoarticulatedSpeechBeat } from '../../environment-interface/coarticulation.js';
 import type { GraphNodeExecution } from '../../durable-execution/graph-contract.js';
 
-export type { TTSOutputDelivery } from '../../tts/robot-speech.js';
+export type { TTSBeatDeliveryReceipt, TTSOutputDelivery } from '../../tts/robot-speech.js';
+export type SpeechBeatInput = CoarticulatedSpeechBeat;
 
 interface TTSOutputDependencies {
   getSettings: (username: string) => SpeechOutputSettings;
@@ -38,6 +42,9 @@ interface TTSOutputDependencies {
     requestId: string;
     sessionId?: string;
     mode?: 'conversation' | 'inner';
+    utteranceId?: string;
+    executionId?: string;
+    beatIndex?: number;
     signal?: AbortSignal;
   }) => Promise<RobotSpeechDelivery>;
   createRequestId: () => string;
@@ -57,6 +64,9 @@ export async function deliverTTSOutput(
     mode: 'conversation' | 'inner';
     source: string;
     sessionId?: string;
+    utteranceId?: string;
+    executionId?: string;
+    beatIndex?: number;
     generation?: number;
     execution?: GraphNodeExecution;
     signal?: AbortSignal;
@@ -118,11 +128,17 @@ export async function deliverTTSOutput(
           };
         }
         request.signal?.throwIfAborted();
+        const requestId = typeof request.beatIndex === 'number' && request.beatIndex > 0
+          ? `${request.execution.occurrenceId}:beat:${request.beatIndex}`
+          : request.execution.occurrenceId;
         const work = request.execution.dispatch({ kind: 'coordinator_work', payload: {
           type: 'generic', handler: 'tts.robot-speech', resource: 'robot-speech-render', executionScope: 'invocation', source: 'system',
           username: request.username, maxAttempts: 1,
-          input: { text: request.text, mode: request.mode, sessionId: effectiveSessionId, requestId: request.execution.occurrenceId,
-            generation: request.generation },
+          input: { text: request.text, mode: request.mode, sessionId: effectiveSessionId, requestId,
+            generation: request.generation,
+            ...(request.utteranceId ? { utteranceId: request.utteranceId } : {}),
+            ...(request.executionId ? { executionId: request.executionId } : {}),
+            ...(typeof request.beatIndex === 'number' ? { beatIndex: request.beatIndex } : {}) },
         } });
         return { accepted: true, deliveryId: work.effectId, route: 'robot' };
       }
@@ -132,6 +148,9 @@ export async function deliverTTSOutput(
         requestId: dependencies.createRequestId(),
         sessionId: effectiveSessionId || undefined,
         mode: request.mode,
+        ...(request.utteranceId ? { utteranceId: request.utteranceId } : {}),
+        ...(request.executionId ? { executionId: request.executionId } : {}),
+        ...(typeof request.beatIndex === 'number' ? { beatIndex: request.beatIndex } : {}),
         signal: request.signal,
       });
       return {
@@ -155,6 +174,13 @@ export async function deliverTTSOutput(
       text: request.text, mode: request.mode, source: request.source,
       generation: request.generation, createdAt: Date.now(),
     } });
+    if (request.utteranceId) {
+      registerLocalTTSUtteranceCorrelation(effect.effectId, {
+        utteranceId: request.utteranceId,
+        executionId: request.executionId,
+        beatIndex: request.beatIndex,
+      });
+    }
     return { accepted: true, deliveryId: effect.effectId, route: 'local' };
   }
   const item = dependencies.queue(
@@ -164,6 +190,13 @@ export async function deliverTTSOutput(
     request.source,
     request.generation,
   );
+  if (item?.id && request.utteranceId) {
+    registerLocalTTSUtteranceCorrelation(item.id, {
+      utteranceId: request.utteranceId,
+      executionId: request.executionId,
+      beatIndex: request.beatIndex,
+    });
+  }
   return {
     accepted: Boolean(item),
     deliveryId: item?.id || '',
@@ -198,6 +231,7 @@ export const TTSNode: NodeDefinition = defineNode({
     { name: 'innerDialogue', type: 'string', optional: true, description: 'Text to speak in inner dialogue mode' },
     { name: 'text', type: 'string', optional: true, description: 'Text to speak (defaults to conversation mode)' },
     { name: 'sessionId', type: 'string', optional: true, description: 'Robot session receiving the speech.' },
+    { name: 'speechBeats', type: 'array', optional: true, description: 'Ordered coarticulated speech beats ({ text, utteranceId, executionId, beatIndex }).' },
   ],
   outputs: [
     { name: 'queued', type: 'boolean', description: 'Whether text was accepted for TTS delivery' },
@@ -311,6 +345,7 @@ export const TTSNode: NodeDefinition = defineNode({
     const deliver = async (
       text: string,
       mode: 'conversation' | 'inner',
+      beatMeta?: { utteranceId?: string; executionId?: string; beatIndex?: number },
     ): Promise<TTSOutputDelivery> => {
       const delivery = await deliverTTSOutput({
         username,
@@ -318,6 +353,9 @@ export const TTSNode: NodeDefinition = defineNode({
         mode,
         source,
         sessionId: typeof inputs.sessionId === 'string' ? inputs.sessionId : undefined,
+        ...(beatMeta?.utteranceId ? { utteranceId: beatMeta.utteranceId } : {}),
+        ...(beatMeta?.executionId ? { executionId: beatMeta.executionId } : {}),
+        ...(typeof beatMeta?.beatIndex === 'number' ? { beatIndex: beatMeta.beatIndex } : {}),
         execution: context.graphExecution,
         signal: context.abortSignal,
         generation: typeof context.ttsGeneration === 'number'
@@ -345,6 +383,71 @@ export const TTSNode: NodeDefinition = defineNode({
       });
       return delivery;
     };
+
+    const rawBeats = Array.isArray(inputs?.speechBeats) ? inputs.speechBeats : [];
+    const parsedBeats: SpeechBeatInput[] = rawBeats
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object')
+      .map((entry, idx) => ({
+        text: typeof entry.text === 'string' ? entry.text.trim() : '',
+        utteranceId: typeof entry.utteranceId === 'string' ? entry.utteranceId.trim() : '',
+        ...(typeof entry.executionId === 'string' && entry.executionId.trim()
+          ? { executionId: entry.executionId.trim() }
+          : {}),
+        beatIndex: typeof entry.beatIndex === 'number' && Number.isInteger(entry.beatIndex)
+          ? entry.beatIndex
+          : idx,
+      }))
+      .filter(entry => Boolean(entry.text && entry.utteranceId));
+
+    if (parsedBeats.length > 0 && !innerStr?.trim()) {
+      const beatMode: 'conversation' | 'inner' = context.composeTarget === 'inner' ? 'inner' : 'conversation';
+      const beatDeliveries: TTSBeatDeliveryReceipt[] = [];
+      const spokenBeatTexts: string[] = [];
+      let primaryDeliveryId = '';
+      let primaryRoute: 'local' | 'robot' = 'local';
+      let firstRejectionReason: string | undefined;
+
+      for (const beat of parsedBeats) {
+        const delivery = await deliver(beat.text, beatMode, {
+          utteranceId: beat.utteranceId,
+          executionId: beat.executionId,
+          beatIndex: beat.beatIndex,
+        });
+        primaryRoute = delivery.route;
+        beatDeliveries.push({
+          utteranceId: beat.utteranceId,
+          deliveryId: delivery.deliveryId,
+          accepted: delivery.accepted,
+          ...(delivery.reason ? { reason: delivery.reason } : {}),
+        });
+        if (delivery.accepted) {
+          queued = true;
+          if (beatMode === 'inner') innerQueued = true;
+          else conversationQueued = true;
+          if (!primaryDeliveryId) primaryDeliveryId = delivery.deliveryId;
+          spokenBeatTexts.push(beat.text);
+        } else if (!firstRejectionReason && delivery.reason) {
+          firstRejectionReason = delivery.reason;
+        }
+      }
+
+      const joinedBeatText = spokenBeatTexts.join(' ').trim();
+      const aggregateDelivery: TTSOutputDelivery = {
+        accepted: queued,
+        deliveryId: primaryDeliveryId,
+        route: primaryRoute,
+        ...(!queued && firstRejectionReason ? { reason: firstRejectionReason } : {}),
+        beatDeliveries,
+      };
+      return {
+        queued,
+        itemId: primaryDeliveryId,
+        text: joinedBeatText,
+        conversationQueued,
+        innerQueued,
+        delivery: aggregateDelivery,
+      };
+    }
 
     // A response generated for an explicit Inner compose turn remains inner
     // dialogue even when an older graph connects it to the conversation handle.

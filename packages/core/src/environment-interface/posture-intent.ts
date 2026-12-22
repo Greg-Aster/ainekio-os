@@ -307,7 +307,7 @@ export function shouldDispatchConcurrentTerminalEmote(
       }
       if (kind === 'posture' || kind === 'freestyle_gesture') {
         const extracted = extractToolMotionIntent(args);
-        if (extracted.error || !extracted.intent) return false;
+        if (extracted.error || (!extracted.intent && !extracted.dsl)) return false;
         hasEmote = true;
         continue;
       }

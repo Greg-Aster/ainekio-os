@@ -1005,13 +1005,10 @@ export interface PendingToolDispatchItem {
   activeTaskDecision?: EnvironmentTaskDecision;
   sessionId?: string;
   requestedAction?: Record<string, unknown>;
-  /** True when dispatched concurrently with terminal conversational speech without blocking turn exit. */
+  utteranceId?: string;
   nonBlocking?: boolean;
-  /** For `sense_environment`: whether to attach the resulting JPEG as `image_url`. */
   attachImage?: boolean;
-  /** Pre-captured turn-correlated frame reused directly without dispatching another captureImage. */
   immediateFrame?: EnvironmentVisualFrame;
-  /** For `sense_environment`: whether to also include 8-sector curiosity summary. */
   includeCuriosity?: boolean;
 }
 
@@ -1076,8 +1073,8 @@ export interface EmbodiedToolLoopState {
   pendingVisualReferentFrameId?: string | null;
   /** Track IDs already visually inspected during this embodied tool loop. */
   inspectedTrackIds?: string[];
-  /** True when the immediately preceding step dispatched only `speak_aloud(mode='conversation')` with zero new sensor/world inputs in between. */
   priorStepWasSoloConversationSpeech?: boolean;
+  lastConversationUtteranceId?: string;
 }
 
 export interface EmbodiedToolDispatchState extends EmbodiedToolLoopState {

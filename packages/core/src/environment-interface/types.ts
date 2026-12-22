@@ -264,6 +264,17 @@ export type EnvironmentLocomotionGoal =
   | { kind: 'follow'; target: EnvironmentLocomotionTarget; proximity: EnvironmentLocomotionProximity; endingCondition: string }
   | { kind: 'visual'; target: string; completionCriteria: string };
 
+export interface ActionCoarticulationEnvelope {
+  utteranceId: string;
+  executionId?: string;
+  beatIndex: number;
+  afterUtteranceId?: string;
+  syncOn: 'speech_onset' | 'immediate';
+  armTimeoutMs: number;
+  sustainFaceUntilSpeechEnd: boolean;
+  hasExplicitFace?: boolean;
+}
+
 export interface EnvironmentAction {
   locomotionGoal?: EnvironmentLocomotionGoal;
   id: string;
@@ -301,6 +312,7 @@ export interface EnvironmentAction {
   target?: string;
   speechArtifactId?: string;
   speechDurationMs?: number;
+  coarticulation?: ActionCoarticulationEnvelope;
   timing?: EnvironmentActionTiming;
   metadata?: Record<string, unknown>;
 }

@@ -777,6 +777,21 @@
       }
     },
     {
+      "id": "e-dispatch-beats-tts",
+      "source": "tool-dispatch",
+      "sourceHandle": "speechBeats",
+      "target": "tts-out",
+      "targetHandle": "speechBeats",
+      "type": "default",
+      "data": {
+        "type": "array",
+        "when": {
+          "output": "hasConversationSpeech",
+          "equals": true
+        }
+      }
+    },
+    {
       "id": "e-dispatch-session-tts",
       "source": "tool-dispatch",
       "sourceHandle": "sessionId",

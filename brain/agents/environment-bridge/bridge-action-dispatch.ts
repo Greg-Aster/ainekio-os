@@ -234,12 +234,32 @@ export function createBridgeActionDispatcher(params: BridgeActionDispatcherParam
       const speechText = typeof actionMeta?.speechText === 'string'
         ? actionMeta.speechText
         : undefined;
+      const speechUtteranceId = typeof actionMeta?.speechUtteranceId === 'string'
+        ? actionMeta.speechUtteranceId
+        : undefined;
+      const speechExecutionId = typeof actionMeta?.speechExecutionId === 'string'
+        ? actionMeta.speechExecutionId
+        : undefined;
+      const speechBeatIndex = typeof actionMeta?.speechBeatIndex === 'number' && Number.isInteger(actionMeta.speechBeatIndex)
+        ? actionMeta.speechBeatIndex
+        : undefined;
+      const speechChunkIndex = typeof actionMeta?.speechChunkIndex === 'number' && Number.isInteger(actionMeta.speechChunkIndex)
+        ? actionMeta.speechChunkIndex
+        : undefined;
+      const speechChunkCount = typeof actionMeta?.speechChunkCount === 'number' && Number.isInteger(actionMeta.speechChunkCount)
+        ? actionMeta.speechChunkCount
+        : undefined;
       const packet = encodeRobotSpeechMessage({
         sessionId: params.getSessionId() || String(action.sessionId || ''),
         actionId,
         durationMs,
         artifact,
         ...(speechText ? { text: speechText } : {}),
+        ...(speechUtteranceId ? { utteranceId: speechUtteranceId } : {}),
+        ...(speechExecutionId ? { executionId: speechExecutionId } : {}),
+        ...(speechBeatIndex !== undefined ? { beatIndex: speechBeatIndex } : {}),
+        ...(speechChunkIndex !== undefined ? { chunkIndex: speechChunkIndex } : {}),
+        ...(speechChunkCount !== undefined ? { chunkCount: speechChunkCount } : {}),
       });
       if (params.websocket.readyState !== WebSocket.OPEN) {
         throw new Error('Environment adapter socket is not open');

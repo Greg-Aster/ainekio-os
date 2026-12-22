@@ -1278,6 +1278,8 @@ async function* streamEnvironmentActions(
         source: change.source,
         timestamp: change.timestamp,
         ...(change.durationMs !== undefined ? { durationMs: change.durationMs } : {}),
+        ...(change.utteranceId ? { utteranceId: change.utteranceId } : {}),
+        ...(change.executionId ? { executionId: change.executionId } : {}),
       });
     } catch {
       // Ignore locked profile read races on live playback notification.
@@ -1303,6 +1305,8 @@ async function* streamEnvironmentActions(
               active: true,
               source: 'browser-tts',
               timestamp: new Date(playback.startedAtMs ?? Date.now()).toISOString(),
+              ...(playback.utteranceId ? { utteranceId: playback.utteranceId } : {}),
+              ...(playback.executionId ? { executionId: playback.executionId } : {}),
             });
           }
         }

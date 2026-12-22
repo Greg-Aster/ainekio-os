@@ -12,6 +12,11 @@ export function encodeRobotSpeechMessage(params: {
   durationMs: number;
   artifact: RobotSpeechArtifact;
   text?: string;
+  utteranceId?: string;
+  executionId?: string;
+  beatIndex?: number;
+  chunkIndex?: number;
+  chunkCount?: number;
 }): Buffer {
   if (!params.sessionId.trim() || !params.actionId.trim()) {
     throw new Error('Robot speech transport requires session and action IDs');
@@ -34,6 +39,21 @@ export function encodeRobotSpeechMessage(params: {
     frameBytes: robotSpeechAudioLimits.frameBytes,
     durationMs: Math.round(params.durationMs),
     pcmBytes: params.artifact.pcm.length,
+    ...(typeof params.utteranceId === 'string' && params.utteranceId.trim()
+      ? { utteranceId: params.utteranceId.trim() }
+      : {}),
+    ...(typeof params.executionId === 'string' && params.executionId.trim()
+      ? { executionId: params.executionId.trim() }
+      : {}),
+    ...(typeof params.beatIndex === 'number' && Number.isInteger(params.beatIndex) && params.beatIndex >= 0
+      ? { beatIndex: params.beatIndex }
+      : {}),
+    ...(typeof params.chunkIndex === 'number' && Number.isInteger(params.chunkIndex) && params.chunkIndex >= 0
+      ? { chunkIndex: params.chunkIndex }
+      : {}),
+    ...(typeof params.chunkCount === 'number' && Number.isInteger(params.chunkCount) && params.chunkCount >= 1
+      ? { chunkCount: params.chunkCount }
+      : {}),
   };
   const baseBuffer = Buffer.from(JSON.stringify(baseMetadata), 'utf8');
   if (baseBuffer.length > MAX_METADATA_BYTES) {

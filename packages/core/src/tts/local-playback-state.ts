@@ -30,6 +30,8 @@ export interface LocalTTSPlaybackSnapshot {
   startedAtMs: number | null;
   lastEndedAtMs: number | null;
   requestId?: string;
+  utteranceId?: string;
+  executionId?: string;
   recentIntervals: LocalTTSPlaybackInterval[];
 }
 
@@ -40,6 +42,46 @@ export interface LocalTTSPlaybackTransition {
   timestamp: string;
   durationMs?: number;
   requestId?: string;
+  utteranceId?: string;
+  executionId?: string;
+}
+
+export interface LocalTTSUtteranceCorrelation {
+  utteranceId: string;
+  executionId?: string;
+  beatIndex?: number;
+}
+
+const MAX_UTTERANCE_CORRELATIONS = 256;
+const utteranceCorrelationByRequestId = new Map<string, LocalTTSUtteranceCorrelation>();
+
+export function registerLocalTTSUtteranceCorrelation(
+  requestId: string,
+  correlation: LocalTTSUtteranceCorrelation,
+): void {
+  const cleanReq = typeof requestId === 'string' ? requestId.trim() : '';
+  const cleanUtt = typeof correlation?.utteranceId === 'string' ? correlation.utteranceId.trim() : '';
+  if (!cleanReq || !cleanUtt) return;
+  utteranceCorrelationByRequestId.delete(cleanReq);
+  utteranceCorrelationByRequestId.set(cleanReq, {
+    utteranceId: cleanUtt,
+    ...(typeof correlation.executionId === 'string' && correlation.executionId.trim()
+      ? { executionId: correlation.executionId.trim() }
+      : {}),
+    ...(typeof correlation.beatIndex === 'number' ? { beatIndex: correlation.beatIndex } : {}),
+  });
+  while (utteranceCorrelationByRequestId.size > MAX_UTTERANCE_CORRELATIONS) {
+    const oldest = utteranceCorrelationByRequestId.keys().next().value;
+    if (typeof oldest !== 'string') break;
+    utteranceCorrelationByRequestId.delete(oldest);
+  }
+}
+
+export function resolveLocalTTSUtteranceCorrelation(
+  requestId: string | undefined,
+): LocalTTSUtteranceCorrelation | undefined {
+  if (typeof requestId !== 'string' || !requestId.trim()) return undefined;
+  return utteranceCorrelationByRequestId.get(requestId.trim());
 }
 
 interface UserPlaybackState {
@@ -145,24 +187,42 @@ export function reportLocalTTSPlaybackState(
 
   if (update.active) {
     const wasActive = state.active;
-    if (!wasActive || state.startedAtMs === null) {
+    const prevReqId = state.requestId;
+    const switchedRequest = Boolean(wasActive && reqId && prevReqId && reqId !== prevReqId);
+    if (switchedRequest && state.startedAtMs !== null) {
+      const prevEndedMs = Math.max(state.startedAtMs, eventMs);
+      state.recentIntervals.push({
+        startedAtMs: state.startedAtMs,
+        endedAtMs: prevEndedMs,
+        ...(prevReqId ? { requestId: prevReqId } : {}),
+      });
+      state.recentIntervals = state.recentIntervals.slice(-MAX_RECENT_INTERVALS);
+      state.startedAtMs = eventMs;
+    } else if (!wasActive || state.startedAtMs === null) {
       state.active = true;
       state.startedAtMs = eventMs;
     }
     if (reqId) state.requestId = reqId;
-    if (!wasActive) {
+    if (!wasActive || switchedRequest) {
+      const corr = resolveLocalTTSUtteranceCorrelation(state.requestId);
       emitTransition({
         username: user,
         active: true,
         source: 'browser-tts',
         timestamp: new Date(eventMs).toISOString(),
         ...(state.requestId ? { requestId: state.requestId } : {}),
+        ...(corr?.utteranceId ? { utteranceId: corr.utteranceId } : {}),
+        ...(corr?.executionId ? { executionId: corr.executionId } : {}),
       });
     }
   } else if (state.active) {
+    if (reqId && state.requestId && reqId !== state.requestId) {
+      return getLocalTTSPlaybackSnapshot(user, nowMs);
+    }
     const startedAtMs = state.startedAtMs ?? eventMs;
     const endedAtMs = Math.max(startedAtMs, eventMs);
     const closedReqId = reqId ?? state.requestId;
+    const corr = resolveLocalTTSUtteranceCorrelation(closedReqId);
     state.recentIntervals.push({
       startedAtMs,
       endedAtMs,
@@ -180,6 +240,8 @@ export function reportLocalTTSPlaybackState(
       timestamp: new Date(endedAtMs).toISOString(),
       durationMs: Math.max(0, Math.round(endedAtMs - startedAtMs)),
       ...(closedReqId ? { requestId: closedReqId } : {}),
+      ...(corr?.utteranceId ? { utteranceId: corr.utteranceId } : {}),
+      ...(corr?.executionId ? { executionId: corr.executionId } : {}),
     });
   }
 
@@ -212,11 +274,14 @@ export function getLocalTTSPlaybackSnapshot(
     return { active: false, startedAtMs: null, lastEndedAtMs: null, recentIntervals: [] };
   }
   pruneAndExpireState(state, nowMs);
+  const corr = resolveLocalTTSUtteranceCorrelation(state.requestId);
   return {
     active: state.active,
     startedAtMs: state.startedAtMs,
     lastEndedAtMs: state.lastEndedAtMs,
     ...(state.requestId ? { requestId: state.requestId } : {}),
+    ...(corr?.utteranceId ? { utteranceId: corr.utteranceId } : {}),
+    ...(corr?.executionId ? { executionId: corr.executionId } : {}),
     recentIntervals: [...state.recentIntervals],
   };
 }

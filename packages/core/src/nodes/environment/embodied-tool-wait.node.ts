@@ -1419,6 +1419,15 @@ export const embodiedToolWaitNode = defineNode({
     const ttsDeliveryId = (typeof inputs.ttsItemId === 'string' && inputs.ttsItemId)
       || (typeof delivery?.deliveryId === 'string' ? delivery.deliveryId : '');
     const ttsReason = typeof delivery?.reason === 'string' && delivery.reason ? delivery.reason : undefined;
+    const beatDeliveriesByUtteranceId = new Map<string, { deliveryId: string; accepted: boolean; reason?: string }>();
+    for (const bd of Array.isArray(delivery?.beatDeliveries) ? delivery.beatDeliveries : []) {
+      if (isRecord(bd) && typeof bd.utteranceId === 'string' && bd.utteranceId) {
+        beatDeliveriesByUtteranceId.set(bd.utteranceId, {
+          deliveryId: typeof bd.deliveryId === 'string' ? bd.deliveryId : '', accepted: bd.accepted === true,
+          ...(typeof bd.reason === 'string' && bd.reason ? { reason: bd.reason } : {}),
+        });
+      }
+    }
 
     for (const item of state.pendingItems) {
       if (item.kind === 'environment_action' && item.actionId && !item.nonBlocking) {
@@ -1909,14 +1918,18 @@ export const embodiedToolWaitNode = defineNode({
           resultsByCallId.set(item.toolCallId, { delta, status: 'recorded_inner_dialogue' });
           continue;
         }
+        const matchedBeat = item.utteranceId ? beatDeliveriesByUtteranceId.get(item.utteranceId) : undefined;
+        const itemAccepted = matchedBeat ? matchedBeat.accepted : ttsAccepted;
+        const itemDeliveryId = matchedBeat ? matchedBeat.deliveryId : ttsDeliveryId;
+        const itemReason = matchedBeat?.reason ?? ttsReason;
         if (ttsRoute === 'robot') {
-          if (!ttsAccepted) {
+          if (!itemAccepted) {
             const delta: Record<string, unknown> = {
               queued: false,
               route: 'robot',
-              delivery_id: ttsDeliveryId,
+              delivery_id: itemDeliveryId,
               status: 'rejected',
-              ...(ttsReason ? { reason: ttsReason } : {}),
+              ...(itemReason ? { reason: itemReason } : {}),
             };
             resultsByCallId.set(item.toolCallId, { delta, status: 'rejected' });
             continue;
@@ -1924,7 +1937,7 @@ export const embodiedToolWaitNode = defineNode({
           const delta: Record<string, unknown> = {
             queued: true,
             route: 'robot',
-            delivery_id: ttsDeliveryId,
+            delivery_id: itemDeliveryId,
             status: 'admitted_to_robot_speaker',
             ...(item.args.mode !== 'inner' ? { already_delivered_to_user: true } : {}),
           };
@@ -1932,12 +1945,12 @@ export const embodiedToolWaitNode = defineNode({
           continue;
         }
         const delta: Record<string, unknown> = {
-          queued: ttsAccepted,
+          queued: itemAccepted,
           route: 'local',
-          delivery_id: ttsDeliveryId,
-          status: ttsAccepted ? 'submitted_to_local_playback' : 'rejected',
-          ...(ttsAccepted && item.args.mode !== 'inner' ? { already_delivered_to_user: true } : {}),
-          ...(ttsReason ? { reason: ttsReason } : {}),
+          delivery_id: itemDeliveryId,
+          status: itemAccepted ? 'submitted_to_local_playback' : 'rejected',
+          ...(itemAccepted && item.args.mode !== 'inner' ? { already_delivered_to_user: true } : {}),
+          ...(itemReason ? { reason: itemReason } : {}),
         };
         resultsByCallId.set(item.toolCallId, { delta, status: String(delta.status) });
         continue;
@@ -2519,6 +2532,7 @@ export const embodiedToolWaitNode = defineNode({
         obstructedSectors: [...loopObstructedSectors].sort((a, b) => a - b),
         walkOdometryDropCount,
         priorStepWasSoloConversationSpeech: soloConversationSpeechStep,
+        ...(state.lastConversationUtteranceId ? { lastConversationUtteranceId: state.lastConversationUtteranceId } : {}),
       };
       if (execution) {
         emitConversationLoopActivity(context.username, {

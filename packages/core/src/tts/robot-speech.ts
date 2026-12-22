@@ -23,11 +23,19 @@ export interface SpeechOutputSettings {
   speechDisabled: boolean;
 }
 
+export interface TTSBeatDeliveryReceipt {
+  utteranceId?: string;
+  deliveryId: string;
+  accepted: boolean;
+  reason?: string;
+}
+
 export interface TTSOutputDelivery {
   accepted: boolean;
   deliveryId: string;
   route: 'local' | 'robot';
   reason?: string;
+  beatDeliveries?: TTSBeatDeliveryReceipt[];
 }
 
 /** Read existing receipts without taking a lease or delaying another channel. */
@@ -67,6 +75,9 @@ interface KokoroRobotSpeechOptions {
   speed?: number;
   langCode?: string;
   sessionId?: string;
+  utteranceId?: string;
+  executionId?: string;
+  beatIndex?: number;
 }
 
 function readVoiceConfig(username: string): Record<string, any> {
@@ -181,6 +192,9 @@ export async function* prepareRobotSpeechChunks(
     yield { action: { type: 'speak', sessionId, speechArtifactId: artifact.id,
       speechDurationMs: artifact.durationMs, metadata: { owner: 'tts-out',
         speechRequestId: options.requestId, speechChunkIndex: chunk.index, speechChunkCount: chunk.total,
+        ...(options.utteranceId ? { speechUtteranceId: options.utteranceId } : {}),
+        ...(options.executionId ? { speechExecutionId: options.executionId } : {}),
+        ...(typeof options.beatIndex === 'number' ? { speechBeatIndex: options.beatIndex } : {}),
         ...(options.mode ? { speechMode: options.mode } : {}),
         ...(count === 1 ? { speechText: text.slice(0, 2000) } : {}) } },
       index: chunk.index, totalChunks: chunk.total };

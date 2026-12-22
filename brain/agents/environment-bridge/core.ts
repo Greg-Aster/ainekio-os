@@ -371,6 +371,12 @@ async function connectOnce(
                     source: typeof speech.source === 'string' ? speech.source : 'browser-tts',
                     timestamp: typeof speech.timestamp === 'string' ? speech.timestamp : new Date().toISOString(),
                     ...(typeof speech.durationMs === 'number' ? { durationMs: speech.durationMs } : {}),
+                    ...(typeof speech.utteranceId === 'string' && speech.utteranceId.trim()
+                      ? { utteranceId: speech.utteranceId.trim() }
+                      : {}),
+                    ...(typeof speech.executionId === 'string' && speech.executionId.trim()
+                      ? { executionId: speech.executionId.trim() }
+                      : {}),
                   });
                 },
               )

@@ -17,6 +17,7 @@ import type {
   EnvironmentFeedback,
 } from './types.js';
 import { environmentActionHasEnded } from './types.js';
+import { normalizeActionCoarticulation } from './coarticulation.js';
 import { describeMotionDsl, describeMotionIntent, normalizeMotionIntent } from './posture-intent.js';
 import {
   environmentActionStageDurations,
@@ -194,6 +195,10 @@ function normalizeAction(
       throw new Error(`Invalid ${axis}: ${String(axisVal)}`);
     }
   }
+  if (action.coarticulation !== undefined && action.type !== 'requestMotion' && action.type !== 'faceExpression') {
+    throw new Error('Environment coarticulation is only valid for requestMotion and faceExpression actions');
+  }
+  const normalizedCoarticulation = normalizeActionCoarticulation(action.coarticulation);
   const type = action.type;
   return {
     type,
@@ -210,6 +215,7 @@ function normalizeAction(
       displayToken: action.displayToken, displayIfToken: action.displayIfToken, displayTimeoutMs: action.displayTimeoutMs,
       displayBackground: action.displayBackground, displayRelease: action.displayRelease,
     } : {}),
+    ...(normalizedCoarticulation ? { coarticulation: normalizedCoarticulation } : {}),
     units,
     amount,
     durationMs,
@@ -296,9 +302,16 @@ export function pendingEnvironmentCancellations(sessionId: string): Record<strin
   return getQueueManager().getAllTasks().filter(task => task.type === 'environment_command'
     && !task.input.movementUpdate
     && task.input.sessionId === sessionId && task.cancellationRequestedAt && ['leased', 'waiting'].includes(task.state))
-    .map(task => ({ cancellationId: `${task.id}:cancel:${task.cancellationRequestedAt}`,
-      actionId: task.input.id, bodyLease: task.bodyLease, executionId: task.durable?.executionId,
-      reason: task.cancellationReason }));
+    .map(task => ({
+      cancellationId: `${task.id}:cancel:${task.cancellationRequestedAt}`,
+      actionId: task.input.id,
+      bodyLease: task.bodyLease,
+      executionId: task.durable?.executionId,
+      ...(task.durable?.executionId && /speech|interrupted|reactive|emergency|user turn|replaced|barge/i.test(task.cancellationReason ?? '')
+        ? { cancelScope: 'execution' }
+        : {}),
+      reason: task.cancellationReason,
+    }));
 }
 
 export function dispatchEnvironmentActions(sessionId: string, limit = 10, owner = `environment-adapter:${sessionId}`): EnvironmentCommandWork[] {

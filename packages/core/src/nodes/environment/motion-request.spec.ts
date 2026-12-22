@@ -459,3 +459,226 @@ test('control_posture_or_expression routes parameterized NeuralPose intents conc
   assert.equal('intent' in workDispatches4[1].payload.input, false)
   assert.equal(disp4.dispatchState.pendingItems.every((item: any) => item.kind === 'environment_action'), true)
 })
+
+test('ordered multi-beat coarticulation pairs posture/face with speechBeats, queues trailing post-speech posture, and fails open when muted', async () => {
+  const { setEnvironmentBridgeEnabled } = await import('../../environment-interface/store.js')
+  await import('../index.js')
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const { TTSNode } = await import('../output/tts.node.js')
+  const { reportLocalTTSPlaybackState, subscribeLocalTTSPlaybackState } = await import('../../tts/local-playback-state.js')
+
+  setEnvironmentBridgeEnabled(true)
+  const fullObs = {
+    environmentId: 'fixture',
+    adapter: 'ainekio-gateway',
+    sessionId: 'p4-coart',
+    timestamp: new Date().toISOString(),
+    capabilities: {
+      actions: ['requestMotion', 'move', 'stop', 'faceExpression'],
+      expressionLibrary: [{ name: 'bored' }, { name: 'talk_angry' }, { name: 'shrug' }, { name: 'wave' }],
+      visual: false,
+      movement: true,
+    },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, motionAvailable: true, speakerReady: true, robotId: 'p4' },
+    },
+  }
+
+  const dispatches: any[] = []
+  const makeExec = (executionId: string) => ({
+    executionId,
+    occurrenceId: `occ-${executionId}`,
+    events: () => dispatches
+      .filter(d => d.actionId)
+      .map((d, i) => ({
+        eventId: `ev-${i}`,
+        kind: 'physical_result',
+        actionId: d.actionId,
+        payload: { feedback: { actionId: d.actionId, type: 'completed', message: 'ok' } },
+      })),
+    pendingEvents: () => [],
+    waitForEvent: () => {
+      throw new Error('Unexpected waitForEvent')
+    },
+    task: () => null,
+    recordTask: () => {},
+    recordFrames: () => {},
+    dispatch: (intent: any) => {
+      const effectId = `eff-${dispatches.length + 1}`
+      dispatches.push({ ...intent, effectId })
+      return { effectId }
+    },
+  })
+
+  // Step 1: Beat 0 (face + sigh + speak), Beat 1 (wave + speak), Beat 2 (trailing turn-away after last speech!)
+  const exec = makeExec('exec-dmv-coart')
+  const disp = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
+      toolCalls: [
+        {
+          id: 'tc-face0',
+          type: 'function',
+          function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'face_expression', expression: 'bored' }) },
+        },
+        {
+          id: 'tc-pose0',
+          type: 'function',
+          function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'posture', preset: 'shrug' }) },
+        },
+        {
+          id: 'tc-say0',
+          type: 'function',
+          function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Look at this line...', mode: 'conversation' }) },
+        },
+        {
+          id: 'tc-pose1',
+          type: 'function',
+          function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'freestyle_gesture', preset: 'wave', expression: 'talk_angry' }) },
+        },
+        {
+          id: 'tc-say1',
+          type: 'function',
+          function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Move along!', mode: 'conversation' }) },
+        },
+        {
+          id: 'tc-trailing',
+          type: 'function',
+          function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'posture', preset: 'orient', yaw_deg: -16 }) },
+        },
+      ],
+      observation: fullObs,
+      sessionId: 'p4-coart',
+      origin: 'human',
+    },
+    { username: 'coart-user', graphExecution: exec } as any,
+    {},
+  )
+
+  assert.equal(disp.speechBeats.length, 2)
+  assert.deepEqual(disp.speechBeats, [
+    { text: 'Look at this line...', utteranceId: 'exec-dmv-coart:step:1:beat:0', executionId: 'exec-dmv-coart', beatIndex: 0 },
+    { text: 'Move along!', utteranceId: 'exec-dmv-coart:step:1:beat:1', executionId: 'exec-dmv-coart', beatIndex: 1 },
+  ])
+
+  const actionWorks = dispatches.filter(d => d.kind === 'coordinator_work' && d.actionId)
+  assert.equal(actionWorks.length, 4)
+
+  // Beat 0 faceExpression: foreground layer (displayBackground: false), 15s hardware ceiling, speech_onset arm
+  const face0Input = actionWorks[0].payload.input
+  assert.equal(face0Input.type, 'faceExpression')
+  assert.equal(face0Input.displayBackground, false)
+  assert.equal(face0Input.displayTimeoutMs, 15_000)
+  assert.deepEqual(face0Input.coarticulation, {
+    utteranceId: 'exec-dmv-coart:step:1:beat:0',
+    executionId: 'exec-dmv-coart',
+    beatIndex: 0,
+    syncOn: 'speech_onset',
+    armTimeoutMs: 900,
+    sustainFaceUntilSpeechEnd: true,
+  })
+
+  // Beat 0 posture: hasExplicitFace: true so shrug does not overwrite 'bored' face!
+  const pose0Input = actionWorks[1].payload.input
+  assert.equal(pose0Input.type, 'requestMotion')
+  assert.deepEqual(pose0Input.coarticulation, {
+    utteranceId: 'exec-dmv-coart:step:1:beat:0',
+    executionId: 'exec-dmv-coart',
+    beatIndex: 0,
+    syncOn: 'speech_onset',
+    armTimeoutMs: 900,
+    sustainFaceUntilSpeechEnd: true,
+    hasExplicitFace: true,
+  })
+
+  // Beat 1 wave: ordered after Beat 0, armed on Beat 1 speech_onset
+  const pose1Input = actionWorks[2].payload.input
+  assert.deepEqual(pose1Input.coarticulation, {
+    utteranceId: 'exec-dmv-coart:step:1:beat:1',
+    executionId: 'exec-dmv-coart',
+    beatIndex: 1,
+    afterUtteranceId: 'exec-dmv-coart:step:1:beat:0',
+    syncOn: 'speech_onset',
+    armTimeoutMs: 900,
+    sustainFaceUntilSpeechEnd: true,
+  })
+
+  // Trailing orient after last speech call: subsequent beat 2 with syncOn: 'immediate' after Beat 1 finishes!
+  const trailingInput = actionWorks[3].payload.input
+  assert.deepEqual(trailingInput.coarticulation, {
+    utteranceId: 'exec-dmv-coart:step:1:beat:2',
+    executionId: 'exec-dmv-coart',
+    beatIndex: 2,
+    afterUtteranceId: 'exec-dmv-coart:step:1:beat:1',
+    syncOn: 'immediate',
+    armTimeoutMs: 0,
+    sustainFaceUntilSpeechEnd: false,
+  })
+
+  // Visible TTSNode delivers both beats in order on local route and registers utterance correlation for Browser playback_state!
+  const ttsOut = await TTSNode.execute(
+    { conversation: disp.speechText, speechBeats: disp.speechBeats, sessionId: 'p4-coart' },
+    { username: 'coart-user', graphExecution: exec } as any,
+    { source: 'environment-mode', defaultMode: 'conversation', muted: false },
+  )
+  assert.equal(ttsOut.queued, true)
+  assert.equal(ttsOut.delivery?.beatDeliveries?.length, 2)
+  const localEffects = dispatches.filter(d => d.kind === 'local_tts')
+  assert.equal(localEffects.length, 2)
+
+  const transitions: any[] = []
+  const unsub = subscribeLocalTTSPlaybackState(tr => transitions.push(tr))
+  try {
+    reportLocalTTSPlaybackState('coart-user', { active: true, requestId: localEffects[0].effectId })
+    reportLocalTTSPlaybackState('coart-user', { active: true, requestId: localEffects[1].effectId })
+    reportLocalTTSPlaybackState('coart-user', { active: false, requestId: localEffects[0].effectId }) // stale late close ignored!
+    reportLocalTTSPlaybackState('coart-user', { active: false, requestId: localEffects[1].effectId })
+  } finally {
+    unsub()
+  }
+  assert.equal(transitions.length, 3)
+  assert.equal(transitions[0].utteranceId, 'exec-dmv-coart:step:1:beat:0')
+  assert.equal(transitions[0].active, true)
+  assert.equal(transitions[1].utteranceId, 'exec-dmv-coart:step:1:beat:1')
+  assert.equal(transitions[1].active, true)
+  assert.equal(transitions[2].utteranceId, 'exec-dmv-coart:step:1:beat:1')
+  assert.equal(transitions[2].active, false)
+
+  // Step 2: loopState carries lastConversationUtteranceId so cross-iteration gestures serialize behind prior speech!
+  const waitRes = await embodiedToolWaitNode.execute(
+    { dispatchState: disp.dispatchState, ttsDelivery: ttsOut.delivery, ttsQueued: ttsOut.queued, ttsItemId: ttsOut.itemId, observation: fullObs },
+    { username: 'coart-user', graphExecution: exec } as any,
+    {},
+  )
+  assert.equal(waitRes.loopState.lastConversationUtteranceId, 'exec-dmv-coart:step:1:beat:2')
+
+  // Muted TTS downgrades syncOn to 'immediate' with 0ms hold
+  dispatches.length = 0
+  await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '{}' }],
+      toolCalls: [
+        {
+          id: 'tc-muted-pose',
+          type: 'function',
+          function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'posture', preset: 'wave' }) },
+        },
+        {
+          id: 'tc-muted-say',
+          type: 'function',
+          function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Silent wave', mode: 'conversation' }) },
+        },
+      ],
+      observation: fullObs,
+      sessionId: 'p4-coart',
+      origin: 'human',
+    },
+    { username: 'coart-user', ttsMuted: true, graphExecution: makeExec('exec-muted') } as any,
+    {},
+  )
+  assert.equal(dispatches[0].payload.input.coarticulation.syncOn, 'immediate')
+  assert.equal(dispatches[0].payload.input.coarticulation.armTimeoutMs, 0)
+  assert.equal(dispatches[0].payload.input.coarticulation.sustainFaceUntilSpeechEnd, false)
+})

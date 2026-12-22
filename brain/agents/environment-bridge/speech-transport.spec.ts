@@ -80,3 +80,27 @@ test('robot speech transport rejects oversized base metadata', () => {
     /exceeds its size limit/,
   );
 });
+
+test('robot speech packet encodes coarticulation utteranceId, beatIndex, and chunk envelope fields', () => {
+  const pcm = Buffer.alloc(640, 9);
+  const packet = encodeRobotSpeechMessage({
+    sessionId: 'ainekio-01',
+    actionId: 'action-coart-1',
+    durationMs: 20,
+    artifact: { id: 'speech-coart-1', pcm, durationMs: 20 },
+    text: 'Move along!',
+    utteranceId: 'exec-123:step:1:beat:1',
+    executionId: 'exec-123',
+    beatIndex: 1,
+    chunkIndex: 0,
+    chunkCount: 2,
+  });
+  const metadataBytes = packet.readUInt32LE(8);
+  const metadata = JSON.parse(packet.toString('utf8', 12, 12 + metadataBytes));
+  assert.equal(metadata.utteranceId, 'exec-123:step:1:beat:1');
+  assert.equal(metadata.executionId, 'exec-123');
+  assert.equal(metadata.beatIndex, 1);
+  assert.equal(metadata.chunkIndex, 0);
+  assert.equal(metadata.chunkCount, 2);
+  assert.equal(metadata.text, 'Move along!');
+});

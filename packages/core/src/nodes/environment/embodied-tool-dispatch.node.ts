@@ -37,6 +37,11 @@ import {
   type EmbodiedLoopStateWithObstructions,
 } from './embodied-tool-wait.node.js';
 import { normalizeSpeechText } from '../../tts/text-normalizer.js';
+import { getSpeechOutputSettings } from '../../tts/robot-speech.js';
+import {
+  planEmbodiedToolStepCoarticulation,
+  type CoarticulatedSpeechBeat,
+} from '../../environment-interface/coarticulation.js';
 import {
   buildPointTargetGeometry,
   parseImagePointPair,
@@ -327,6 +332,22 @@ function safePrepareEnvironmentCommand(
   } catch (error) {
     return { ok: false, error: (error as Error).message };
   }
+}
+
+async function isConversationSpeechDeliveryEnabled(
+  username: string | undefined,
+  isInnerCompose: boolean,
+  contextTtsMuted: boolean,
+): Promise<boolean> {
+  if (isInnerCompose || contextTtsMuted) return false;
+  const cleanUser = typeof username === 'string' ? username.trim() : '';
+  if (!cleanUser || cleanUser === 'anonymous' || cleanUser === 'guest') return false;
+  try { if (getSpeechOutputSettings(cleanUser).speechDisabled) return false; } catch { return false; }
+  try {
+    const loaded = await loadGraphForMode('environment', cleanUser);
+    if (loaded.graph.nodes.find(node => node.id === 'tts-out')?.data?.properties?.muted === true) return false;
+  } catch { /* isolated unit tests without graph files stay enabled */ }
+  return true;
 }
 
 function normalizeMoveDirection(direction: unknown): 'forward' | 'back' | 'left' | 'right' {
@@ -782,6 +803,7 @@ export const embodiedToolDispatchNode = defineNode({
     { name: 'hasInnerThoughts', type: 'boolean', description: 'True when this step emitted internal reasoning or inner thoughts for Inner Dialogue Buffer.' },
     { name: 'innerEntries', type: 'array', description: 'Ordered typed inner-dialogue entries for Inner Dialogue Buffer.' },
     { name: 'speechText', type: 'string', description: 'Conversation speech emitted strictly to the visible Conversation TTS Output node (empty when silent).' },
+    { name: 'speechBeats', type: 'array', optional: true, description: 'Ordered coarticulated outward conversation speech beats for Conversation TTS Output.' },
     { name: 'innerSpeechText', type: 'string', description: 'Speakable inner thought text emitted for Inner Dialogue Buffer passthrough / Thinking Aloud TTS Output (empty when silent).' },
     { name: 'sessionId', type: 'string', description: 'Target robot session ID for TTS delivery.' },
   ],
@@ -792,7 +814,7 @@ export const embodiedToolDispatchNode = defineNode({
     const prior = isRecord(inputs.loopState) ? inputs.loopState as unknown as EmbodiedLoopStateWithObstructions : null;
     if (!prior && (inputs.origin === 'none' || (!Array.isArray(inputs.initialMessages) && !inputs.response && !Array.isArray(inputs.toolCalls)))) {
       return { dispatchState: null, hasSpeech: false, hasConversationSpeech: false, hasInnerThoughts: false,
-        innerEntries: [], speechText: '', innerSpeechText: '', sessionId: typeof inputs.sessionId === 'string' ? inputs.sessionId : '' };
+        innerEntries: [], speechText: '', speechBeats: [], innerSpeechText: '', sessionId: typeof inputs.sessionId === 'string' ? inputs.sessionId : '' };
     }
     const origin: EmbodiedTurnOrigin = prior?.origin
       ?? (inputs.origin === 'autonomy' || inputs.origin === 'body_event' ? inputs.origin : 'human');
@@ -854,6 +876,7 @@ export const embodiedToolDispatchNode = defineNode({
       inspectedTrackIds: [...(prior?.inspectedTrackIds ?? [])],
       obstructedSectors: [...(prior?.obstructedSectors ?? [])],
       priorStepWasSoloConversationSpeech: prior?.priorStepWasSoloConversationSpeech === true,
+      ...(prior?.lastConversationUtteranceId ? { lastConversationUtteranceId: prior.lastConversationUtteranceId } : {}),
     };
 
     // ------------------------------------------------------------------
@@ -903,24 +926,18 @@ export const embodiedToolDispatchNode = defineNode({
         summary: joinedSpoken || normalized || 'Completed without spoken reply.',
         ...((!routeToInner && !suppressSoloSpeechEcho && normalized) ? { speak_final: normalized } : {}),
       };
+      const plainUttId = emitSpeechText && context.graphExecution ? `${context.graphExecution.executionId}:step:${stepCount}:beat:0` : undefined;
+      const plainSpeechBeats: CoarticulatedSpeechBeat[] = emitSpeechText && plainUttId && context.graphExecution
+        ? [{ text: emitSpeechText, utteranceId: plainUttId, executionId: context.graphExecution.executionId, beatIndex: 0 }] : [];
+      const carriedUtt = plainUttId ?? prior?.lastConversationUtteranceId;
       const dispatchState: EmbodiedDispatchStateWithObstructions = {
-        ...baseState,
-        spokenConversationParts: [...spokenConversationParts],
-        pendingItems: [],
-        terminal,
-        timings,
-        lastToolCalls: [],
-        stepSpeechText: emitSpeechText,
+        ...baseState, spokenConversationParts: [...spokenConversationParts], pendingItems: [], terminal, timings, lastToolCalls: [],
+        stepSpeechText: emitSpeechText, ...(carriedUtt ? { lastConversationUtteranceId: carriedUtt } : {}),
       };
       return {
-        dispatchState,
-        hasSpeech: Boolean(emitSpeechText || inner.innerSpeechText),
-        hasConversationSpeech: Boolean(emitSpeechText),
-        hasInnerThoughts: inner.hasInnerThoughts,
-        innerEntries: inner.innerEntries,
-        speechText: emitSpeechText,
-        innerSpeechText: inner.innerSpeechText,
-        sessionId,
+        dispatchState, hasSpeech: Boolean(emitSpeechText || inner.innerSpeechText), hasConversationSpeech: Boolean(emitSpeechText),
+        hasInnerThoughts: inner.hasInnerThoughts, innerEntries: inner.innerEntries, speechText: emitSpeechText,
+        speechBeats: plainSpeechBeats, innerSpeechText: inner.innerSpeechText, sessionId,
       };
     }
 
@@ -929,21 +946,31 @@ export const embodiedToolDispatchNode = defineNode({
     const speechParts: string[] = [];
     const innerSpeechParts: string[] = [];
     let terminal: EmbodiedTerminalObjective | null = null;
-    const concurrentTerminalEmote = shouldDispatchConcurrentTerminalEmote(toolCalls, {
-      isInnerCompose,
-      assistantText,
-      origin,
-    });
+    const concurrentTerminalEmote = shouldDispatchConcurrentTerminalEmote(toolCalls, { isInnerCompose, assistantText, origin });
+    const parsedToolCalls = toolCalls.map(tc => ({
+      callId: tc.id || `call_${randomUUID().slice(0, 8)}`, toolName: tc.function.name, parsed: parseToolArgs(tc.function.arguments),
+    }));
+    const speechDeliveryEnabled = context.graphExecution
+      ? await isConversationSpeechDeliveryEnabled(context.username, isInnerCompose, (context as Record<string, unknown>).ttsMuted === true) : false;
+    const { speechBeats, coarticulationByIndex, speechUtteranceIdByIndex, lastConversationUtteranceId: runningLastUtteranceId } =
+      planEmbodiedToolStepCoarticulation({
+        executionId: context.graphExecution?.executionId, stepCount, parsedToolCalls,
+        priorSpokenConversationParts: spokenConversationParts,
+        priorStepWasSoloConversationSpeech: prior?.priorStepWasSoloConversationSpeech === true,
+        priorLastConversationUtteranceId: prior?.lastConversationUtteranceId,
+        assistantText, origin, isInnerCompose, speechDeliveryEnabled,
+      });
+    let standaloneFaceQueuedInStep = false;
 
-    for (const tc of toolCalls) {
-      const callId = tc.id || `call_${randomUUID().slice(0, 8)}`;
-      const toolName = tc.function.name;
-      const parsed = parseToolArgs(tc.function.arguments);
+    for (let tcIndex = 0; tcIndex < parsedToolCalls.length; tcIndex++) {
+      const { callId, toolName, parsed } = parsedToolCalls[tcIndex]!;
+      const plannedCoarticulation = coarticulationByIndex.get(tcIndex);
+      const plannedSpeechUtteranceId = speechUtteranceIdByIndex.get(tcIndex);
       if (parsed.error) {
         pendingItems.push({
           toolCallId: callId,
           toolName,
-          canonicalKey: canonicalToolCallKey(toolName, { raw: tc.function.arguments }),
+          canonicalKey: canonicalToolCallKey(toolName, { raw: toolCalls[tcIndex]?.function.arguments ?? '' }),
           args: {},
           kind: 'immediate',
           immediateResult: { status: 'invalid_arguments', error: parsed.error },
@@ -1009,6 +1036,7 @@ export const embodiedToolDispatchNode = defineNode({
           duplicateMeta,
           kind: 'speak_aloud',
           immediateResult,
+          ...(plannedSpeechUtteranceId ? { utteranceId: plannedSpeechUtteranceId } : {}),
         });
         continue;
       }
@@ -1624,60 +1652,35 @@ export const embodiedToolDispatchNode = defineNode({
             continue;
           }
           const actionId = randomUUID();
-          const token = createHash('sha256')
-            .update(`${context.graphExecution!.occurrenceId}:${callId}`)
-            .digest('hex')
-            .slice(0, 32);
-          const prep = safePrepareEnvironmentCommand(
-            {
-              id: actionId,
-              type: 'faceExpression',
-              sessionId,
-              expression,
-              displayToken: token,
-              displayTimeoutMs: 60_000,
-              displayBackground: concurrentTerminalEmote,
-            },
-            {
-              allowedActions: ['faceExpression'],
-              sessionId,
-              username: context.username,
-              source: origin === 'human' ? 'user' : 'autonomy',
-              correlationId: context.graphExecution!.executionId,
-              originatingInstruction: instruction,
-            },
-          );
+          const useMotionLane = Boolean(standaloneFaceQueuedInStep && plannedCoarticulation && capabilities?.actions.includes('requestMotion'));
+          const token = createHash('sha256').update(`${context.graphExecution!.occurrenceId}:${callId}`).digest('hex').slice(0, 32);
+          const prep = useMotionLane
+            ? safePrepareEnvironmentCommand(
+                { id: actionId, type: 'requestMotion', sessionId, description: `face (${expression})`, dsl: `face ${expression}`,
+                  ...(plannedCoarticulation ? { coarticulation: plannedCoarticulation } : {}) },
+                { allowedActions: ['requestMotion'], sessionId, username: context.username,
+                  source: origin === 'human' ? 'user' : 'autonomy', correlationId: context.graphExecution!.executionId, originatingInstruction: instruction },
+              )
+            : safePrepareEnvironmentCommand(
+                { id: actionId, type: 'faceExpression', sessionId, expression, displayToken: token,
+                  displayTimeoutMs: plannedCoarticulation?.sustainFaceUntilSpeechEnd ? 15_000 : 60_000, displayBackground: false,
+                  ...(plannedCoarticulation ? { coarticulation: plannedCoarticulation } : {}) },
+                { allowedActions: ['faceExpression'], sessionId, username: context.username,
+                  source: origin === 'human' ? 'user' : 'autonomy', correlationId: context.graphExecution!.executionId, originatingInstruction: instruction },
+              );
           if (!prep.ok) {
-            pendingItems.push({
-              toolCallId: callId,
-              toolName,
-              canonicalKey,
-              args,
-              duplicateMeta,
-              kind: 'immediate',
-              immediateResult: { status: 'invalid_arguments', reason: 'invalid_arguments', error: prep.error },
-            });
+            pendingItems.push({ toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'immediate',
+              immediateResult: { status: 'invalid_arguments', reason: 'invalid_arguments', error: prep.error } });
             continue;
           }
+          if (!useMotionLane) standaloneFaceQueuedInStep = true;
           const prepared = prep.prepared;
-          const eff = context.graphExecution!.dispatch({
-            kind: 'coordinator_work',
-            actionId: prepared.input.id,
-            payload: concurrentTerminalEmote ? { ...prepared, executionScope: 'independent' as const } : prepared,
-          });
-          pendingItems.push({
-            toolCallId: callId,
-            toolName,
-            canonicalKey,
-            args,
-            duplicateMeta,
-            kind: 'environment_action',
-            actionId: prepared.input.id,
-            effectId: eff.effectId,
-            sessionId,
+          const eff = context.graphExecution!.dispatch({ kind: 'coordinator_work', actionId: prepared.input.id,
+            payload: concurrentTerminalEmote ? { ...prepared, executionScope: 'independent' as const } : prepared });
+          pendingItems.push({ toolCallId: callId, toolName, canonicalKey, args, duplicateMeta, kind: 'environment_action',
+            actionId: prepared.input.id, effectId: eff.effectId, sessionId,
             requestedAction: { id: prepared.input.id, type: 'faceExpression', expression },
-            ...(concurrentTerminalEmote ? { nonBlocking: true } : {}),
-          });
+            ...(concurrentTerminalEmote ? { nonBlocking: true } : {}) });
           continue;
         }
 
@@ -1717,6 +1720,7 @@ export const embodiedToolDispatchNode = defineNode({
               description,
               ...(extracted.dsl ? { dsl: extracted.dsl } : {}),
               ...(extracted.intent ? { intent: extracted.intent } : {}),
+              ...(plannedCoarticulation ? { coarticulation: plannedCoarticulation } : {}),
             },
             {
               allowedActions: ['requestMotion'],
@@ -2175,6 +2179,7 @@ export const embodiedToolDispatchNode = defineNode({
       lastToolCalls: toolCalls,
       stepSpeechText: speechText,
       ...(stepDeliveryKey ? { stepDeliveryKey } : {}),
+      ...(runningLastUtteranceId ? { lastConversationUtteranceId: runningLastUtteranceId } : {}),
     };
 
     const inner = buildInnerThoughtOutputs(assistantThinking, innerSpeechParts, stepCount, origin, Boolean(speechText));
@@ -2185,6 +2190,7 @@ export const embodiedToolDispatchNode = defineNode({
       hasInnerThoughts: inner.hasInnerThoughts,
       innerEntries: inner.innerEntries,
       speechText,
+      speechBeats,
       innerSpeechText: inner.innerSpeechText,
       sessionId,
     };
