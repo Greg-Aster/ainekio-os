@@ -10,8 +10,168 @@ import { audit } from '../audit.js';
 import { profileDataCodec } from '../storage-client.js';
 import { getProfileStorageConfig } from '../users.js';
 import { isProfileLockedError } from '../profile-sync.js';
-import type { PersistedQueueState, QueueState, QueuedTask } from './types.js';
+import type { PersistedQueueState, QueueState, QueuedTask, TaskInput } from './types.js';
 import { WorkCommitUncertainError } from './types.js';
+
+function isPersisterRecord(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+export interface EnvironmentObservationStimulusCheck {
+  isEnvironmentObservation: boolean;
+  stimulusFree: boolean;
+  reason?: 'unmatched_action_receipt' | 'empty_environment_observation';
+  actionIds: string[];
+}
+
+/**
+ * Classify whether an `environment.observation` task lacks any real cognitive
+ * stimulus (user speech, body trigger event, visual capture, perception event,
+ * autonomous planner context, or a correlated durable/observer parent command).
+ * Locked AES-256 payloads (`__encryptedPayload`) are never classified as empty
+ * before decryption.
+ */
+export function inspectEnvironmentObservationStimulus(
+  input: Pick<TaskInput, 'type' | 'handler' | 'source' | 'input' | 'metadata'> & { __encryptedPayload?: unknown },
+  findParentCommand?: (actionId: string) => Pick<QueuedTask, 'id' | 'type' | 'durable' | 'input'> | null | undefined,
+): EnvironmentObservationStimulusCheck {
+  const resolvedHandler = input.handler ?? (input.type === 'environment_observation' ? 'environment.observation' : undefined);
+  if (input.type !== 'environment_observation' && resolvedHandler !== 'environment.observation') {
+    return { isEnvironmentObservation: false, stimulusFree: false, actionIds: [] };
+  }
+  if (typeof input.__encryptedPayload === 'string') {
+    return { isEnvironmentObservation: true, stimulusFree: false, actionIds: [] };
+  }
+  const rawInput = isPersisterRecord(input.input) ? input.input : null;
+  const observation = isPersisterRecord(rawInput?.observation) ? rawInput.observation : rawInput;
+
+  const actionIdSet = new Set<string>();
+  const rawMetaActionId = isPersisterRecord(observation?.metadata) ? observation.metadata.actionId : undefined;
+  if (typeof rawMetaActionId === 'string' && rawMetaActionId.trim()) {
+    actionIdSet.add(rawMetaActionId.trim());
+  }
+  const rawContextActionId = isPersisterRecord(rawInput?.actionContext) ? rawInput.actionContext.actionId : undefined;
+  if (typeof rawContextActionId === 'string' && rawContextActionId.trim()) {
+    actionIdSet.add(rawContextActionId.trim());
+  }
+  const feedbackList = Array.isArray(observation?.feedback) ? observation.feedback : [];
+  for (const item of feedbackList) {
+    if (isPersisterRecord(item) && typeof item.actionId === 'string' && item.actionId.trim()) {
+      actionIdSet.add(item.actionId.trim());
+    }
+  }
+  const actionIds = [...actionIdSet];
+  const hasFeedback = feedbackList.length > 0 || actionIds.length > 0;
+
+  const textList = Array.isArray(observation?.text) ? observation.text : [];
+  const hasPlayerText = textList.some(
+    event => isPersisterRecord(event)
+      && event.source === 'player'
+      && typeof event.text === 'string'
+      && event.text.trim().length > 0,
+  );
+  const hasAnyNonEmptyText = textList.some(
+    event => isPersisterRecord(event)
+      && typeof event.text === 'string'
+      && event.text.trim().length > 0,
+  );
+
+  const rawBodyEvent = isPersisterRecord(observation?.state) && isPersisterRecord(observation.state.bodyEvent)
+    ? observation.state.bodyEvent
+    : null;
+  const bodyEventKind = isPersisterRecord(rawBodyEvent?.data) && typeof rawBodyEvent.data.kind === 'string'
+    ? rawBodyEvent.data.kind.trim()
+    : '';
+  const isStateOnlyBodyEvent = Boolean(rawBodyEvent) && (
+    rawBodyEvent?.t === 'connection'
+    || (rawBodyEvent?.t === 'event' && rawBodyEvent?.name === 'boot' && !rawBodyEvent?.data)
+    || bodyEventKind === 'servo_feedback_fault'
+    || bodyEventKind === 'servo_feedback_restored'
+  );
+  const hasBodyEvent = Boolean(rawBodyEvent) && !isStateOnlyBodyEvent;
+
+  const rawPerceptionEvent = isPersisterRecord(observation?.metadata) && typeof observation.metadata.perceptionEvent === 'string'
+    ? observation.metadata.perceptionEvent.trim()
+    : '';
+  const hasPerceptionEvent = Boolean(rawPerceptionEvent)
+    && !(rawPerceptionEvent === 'body_event' && !hasBodyEvent);
+
+  const hasVisual = Boolean(observation?.visual)
+    || (Array.isArray(observation?.visuals) && observation.visuals.length > 0);
+
+  const producer = isPersisterRecord(input.metadata) ? input.metadata.producer : undefined;
+  const hasAutonomousStimulus = input.source === 'autonomy'
+    || rawInput?.triggeredBy === 'robot-autonomy-controller'
+    || producer === 'robot-autonomy-controller'
+    || (isPersisterRecord(rawInput?.robotOperatorContext) && (
+      isPersisterRecord(rawInput.robotOperatorContext.robotObserver)
+      || typeof rawInput.robotOperatorContext.stimulusAgent === 'string'
+    ))
+    || (isPersisterRecord(rawInput?.actionContext) && isPersisterRecord(rawInput.actionContext.robotObserver))
+    || (isPersisterRecord(observation?.metadata) && isPersisterRecord(observation.metadata.robotObserver));
+
+  let hasCognitionParentWork = false;
+  if (actionIds.length > 0 && findParentCommand) {
+    for (const candidateActionId of actionIds) {
+      const parent = findParentCommand(candidateActionId);
+      if (!parent) continue;
+      const parentMeta = isPersisterRecord(parent.input) && isPersisterRecord(parent.input.metadata)
+        ? parent.input.metadata
+        : null;
+      if (parent.durable || (parentMeta && isPersisterRecord(parentMeta.robotObserver))) {
+        hasCognitionParentWork = true;
+        break;
+      }
+    }
+  }
+
+  if (hasFeedback) {
+    if (!hasPlayerText && !hasBodyEvent && !hasPerceptionEvent && !hasVisual && !hasAutonomousStimulus && !hasCognitionParentWork) {
+      return {
+        isEnvironmentObservation: true,
+        stimulusFree: true,
+        reason: 'unmatched_action_receipt',
+        actionIds,
+      };
+    }
+    return { isEnvironmentObservation: true, stimulusFree: false, actionIds };
+  }
+
+  if (!hasAnyNonEmptyText && !hasBodyEvent && !hasPerceptionEvent && !hasVisual && !hasAutonomousStimulus) {
+    return {
+      isEnvironmentObservation: true,
+      stimulusFree: true,
+      reason: 'empty_environment_observation',
+      actionIds,
+    };
+  }
+
+  return { isEnvironmentObservation: true, stimulusFree: false, actionIds };
+}
+
+export function recoveredTaskCancellationReason(
+  task: QueuedTask,
+  candidates: Iterable<Pick<QueuedTask, 'id' | 'type' | 'durable' | 'input'>>,
+): string | null {
+  if (TERMINAL_STATES.has(task.state)) return null;
+  if (task.handler === 'chat.persona.stream') {
+    return 'Interactive HTTP stream closed across restart';
+  }
+  const check = inspectEnvironmentObservationStimulus(task, candidateActionId => {
+    for (const existing of candidates) {
+      if (
+        existing.type === 'environment_command'
+        && (existing.input?.id === candidateActionId || (!existing.input?.id && existing.id === candidateActionId))
+      ) {
+        return existing;
+      }
+    }
+    return null;
+  });
+  return check.stimulusFree
+    ? `Discarded stimulus-free environment.observation during recovery (${check.reason ?? 'empty'})`
+    : null;
+}
 
 const STATE_DIR = path.join(systemPaths.logs, 'run', 'queue');
 const WORK_FILE = path.join(STATE_DIR, 'work-items.sqlite');
@@ -304,11 +464,42 @@ export function loadQueueState(): PersistedQueueState | null {
     if (metadata.version !== STATE_VERSION) throw new Error(`Unsupported coordinator state version ${metadata.version}`);
     const tasks = new Map((db.prepare('SELECT id, document FROM work_items').all() as Array<{ id: string; document: string }>)
       .map(task => [task.id, decodePersistedTask(JSON.parse(task.document))]));
-    const resolve = (ids: string[]) => ids.map(id => {
-      if (!tasks.has(id)) throw new Error(`Coordinator ledger is missing work ${id}`);
-      return tasks.get(id);
+    const resolve = (ids: string[]): QueuedTask[] => ids.map(id => {
+      const found = tasks.get(id);
+      if (!found) throw new Error(`Coordinator ledger is missing work ${id}`);
+      return found;
     });
-    return { ...metadata, items: resolve(metadata.items), history: resolve(metadata.history),
+    const findParentCommand = (candidateActionId: string): QueuedTask | null => {
+      for (const candidate of tasks.values()) {
+        if (
+          candidate.type === 'environment_command'
+          && (candidate.input?.id === candidateActionId || (!candidate.input?.id && candidate.id === candidateActionId))
+        ) {
+          return candidate;
+        }
+      }
+      return null;
+    };
+    const discardedPhantomTaskIds: string[] = [];
+    const items = resolve(metadata.items).filter(task => {
+      if (TERMINAL_STATES.has(task.state)) return true;
+      const check = inspectEnvironmentObservationStimulus(task, findParentCommand);
+      if (check.stimulusFree) {
+        discardedPhantomTaskIds.push(task.id);
+        return false;
+      }
+      return true;
+    });
+    if (discardedPhantomTaskIds.length > 0) {
+      audit({
+        level: 'warn',
+        category: 'system',
+        event: 'phantom_environment_observations_discarded_on_restore',
+        actor: 'queue_persister',
+        details: { count: discardedPhantomTaskIds.length, taskIds: discardedPhantomTaskIds },
+      });
+    }
+    return { ...metadata, items, history: resolve(metadata.history),
       durableReceipts: resolve(metadata.durableReceipts) };
   }).deferred();
 }
@@ -321,10 +512,15 @@ export function readActiveQueueItems(): NonNullable<QueueState['items']> {
     FROM work_state AS state, json_each(state.document, '$.items') AS active
     LEFT JOIN work_items AS task ON task.id = active.value
     WHERE state.id = 1`).all() as Array<{ id: string; document: string | null }>;
-  return rows.map(row => {
+  const decoded = rows.map(row => {
     if (row.document === null) throw new Error(`Coordinator ledger is missing work ${row.id}`);
     return decodePersistedTask(JSON.parse(row.document));
   });
+  const findParentCommand = (candidateActionId: string): QueuedTask | null =>
+    decoded.find(candidate =>
+      candidate.type === 'environment_command'
+      && (candidate.input?.id === candidateActionId || (!candidate.input?.id && candidate.id === candidateActionId))) ?? null;
+  return decoded.filter(task => TERMINAL_STATES.has(task.state) || !inspectEnvironmentObservationStimulus(task, findParentCommand).stimulusFree);
 }
 
 export function clearQueueState(): void {

@@ -1734,3 +1734,160 @@ test('active human Environment Mode execution absorbs rapid_movement into its li
     await system.dispose();
   }
 });
+
+test('executeEnvironmentObservation drops unmatched external action receipts and empty observations without spawning a graph execution', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
+  const { createUser, getUserByUsername } = await import('../users.js');
+  const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js');
+  const { defineNode } = await import('../nodes/types.js');
+  const { executeEnvironmentObservation } = await import('./execution-engine-handlers.js');
+
+  if (!getAuthenticatedRuntimeId()) beginAuthenticatedRuntime();
+  const repoRoot = path.resolve(import.meta.dirname, '../../../..');
+  fs.mkdirSync(path.join(root, 'etc', 'cognitive-graphs'), { recursive: true });
+  if (!fs.existsSync(path.join(root, 'etc', 'queue.json'))) {
+    fs.copyFileSync(path.join(repoRoot, 'etc', 'queue.json'), path.join(root, 'etc', 'queue.json'));
+  }
+  const username = 'env-orphan-receipt-user';
+  if (!getUserByUsername(username)) {
+    createUser(username, 'fixture-password', 'standard');
+  }
+
+  let graphInvocations = 0;
+  const probeGraphName = 'orphan-receipt-probe';
+  const probeNodeId = 'test_orphan_receipt_probe_node';
+  const probeNode = defineNode({
+    id: probeNodeId,
+    name: probeNodeId,
+    category: 'utility',
+    description: 'Counts graph executions for environment.observation stimulus gating',
+    inputs: [],
+    outputs: [{ name: 'ok', type: 'boolean' }],
+    execute: async () => {
+      graphInvocations += 1;
+      return { ok: true };
+    },
+  });
+  nodeRegistry.set(probeNode.id, probeNode);
+  nodeExecutors.set(probeNode.id, probeNode.execute);
+  fs.writeFileSync(
+    path.join(root, 'etc', 'cognitive-graphs', `${probeGraphName}-mode.json`),
+    JSON.stringify({
+      version: '1.0',
+      format: 'svelte-flow',
+      name: 'Orphan Receipt Probe',
+      cognitiveMode: 'environment',
+      scheduler: {
+        version: 1,
+        activation: 'demand',
+        skippedState: 'explicit',
+        sideEffectOrder: 'serial-topological',
+        maxLoopIterations: 5,
+      },
+      nodes: [{
+        id: 'probe',
+        type: 'genericNode',
+        position: { x: 0, y: 0 },
+        data: { label: 'probe', nodeType: probeNodeId, properties: {} },
+      }],
+      edges: [],
+    }),
+  );
+
+  const manager = new UnifiedQueueManager();
+  try {
+    const unmatchedReceiptTask = manager.enqueue({
+      type: 'environment_observation',
+      handler: 'environment.observation',
+      source: 'environment',
+      username,
+      cognitiveMode: 'environment',
+      input: {
+        graph: probeGraphName,
+        actionContext: null,
+        observation: {
+          id: `obs-orphan-${randomUUID()}`,
+          environmentId: 'ainekio',
+          adapter: 'ainekio-gateway',
+          sessionId: 'ainekio-01',
+          timestamp: new Date().toISOString(),
+          metadata: { actionId: 'qual-p4-hold-stop-b4fb33' },
+          feedback: [{
+            id: 'fb-qual-stop-b4fb33',
+            timestamp: new Date().toISOString(),
+            type: 'completed',
+            message: 'stop',
+            actionId: 'qual-p4-hold-stop-b4fb33',
+          }],
+        },
+      },
+    });
+    const unmatchedRes = await executeEnvironmentObservation(
+      unmatchedReceiptTask,
+      new AbortController().signal,
+      manager,
+    );
+    assert.equal(unmatchedRes.graphExecuted, false);
+    assert.equal(unmatchedRes.ignoredReason, 'unmatched_action_receipt');
+    assert.deepEqual(unmatchedRes.actionIds, ['qual-p4-hold-stop-b4fb33']);
+    assert.equal(graphInvocations, 0, 'Unmatched external action receipt must never spawn a graph execution');
+
+    const emptyObsTask = manager.enqueue({
+      type: 'environment_observation',
+      handler: 'environment.observation',
+      source: 'environment',
+      username,
+      cognitiveMode: 'environment',
+      input: {
+        graph: probeGraphName,
+        observation: {
+          id: `obs-empty-${randomUUID()}`,
+          environmentId: 'ainekio',
+          adapter: 'ainekio-gateway',
+          sessionId: 'ainekio-01',
+          timestamp: new Date().toISOString(),
+          text: [],
+        },
+      },
+    });
+    const emptyRes = await executeEnvironmentObservation(
+      emptyObsTask,
+      new AbortController().signal,
+      manager,
+    );
+    assert.equal(emptyRes.graphExecuted, false);
+    assert.equal(emptyRes.ignoredReason, 'empty_environment_observation');
+    assert.equal(graphInvocations, 0, 'Empty environment.observation without stimulus must never spawn a graph execution');
+
+    const wakeTask = manager.enqueue({
+      type: 'environment_observation',
+      handler: 'environment.observation',
+      source: 'environment',
+      username,
+      cognitiveMode: 'environment',
+      input: {
+        graph: probeGraphName,
+        observation: {
+          id: `obs-wake-${randomUUID()}`,
+          environmentId: 'ainekio',
+          adapter: 'ainekio-gateway',
+          sessionId: 'ainekio-01',
+          timestamp: new Date().toISOString(),
+          metadata: { perceptionEvent: 'body_event' },
+          state: { bodyEvent: { name: 'body_event', event_id: 'wake-boot-1', data: { kind: 'wake', reason: 'boot' } } },
+        },
+      },
+    });
+    const wakeRes = await executeEnvironmentObservation(
+      wakeTask,
+      new AbortController().signal,
+      manager,
+    );
+    assert.equal(wakeRes.graphExecuted, true);
+    assert.equal(graphInvocations, 1, 'Genuine wake body_event observation must execute normally');
+  } finally {
+    nodeRegistry.delete(probeNode.id);
+    nodeExecutors.delete(probeNode.id);
+  }
+});

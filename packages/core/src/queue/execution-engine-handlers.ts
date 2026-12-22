@@ -17,6 +17,8 @@ import {
 import { getUserByUsername } from '../users.js';
 import { withUserContext } from '../context.js';
 import { canWriteMemory } from '../cognitive-mode.js';
+import { audit } from '../audit.js';
+import { inspectEnvironmentObservationStimulus } from './queue-persister.js';
 import type { GraphExecutionState } from '../graph-executor.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -288,6 +290,38 @@ export async function executeEnvironmentObservation(
   const graphName = robotObserver?.graph || task.input.graph;
   if (!graphName || task.username === 'system') {
     return { recorded: true, sessionId: observation.sessionId, graphExecuted: false };
+  }
+
+  const stimulusCheck = inspectEnvironmentObservationStimulus(
+    task,
+    candidateActionId => queueManager.findTask(candidate =>
+      candidate.type === 'environment_command'
+      && (candidate.input?.id === candidateActionId || (!candidate.input?.id && candidate.id === candidateActionId))),
+  );
+  if (!robotObserver && stimulusCheck.stimulusFree) {
+    console.warn(
+      `[Work Coordinator] Ignoring stimulus-free environment.observation ${task.id} (${stimulusCheck.reason ?? 'unknown'}`
+      + `${stimulusCheck.actionIds.length > 0 ? `: ${stimulusCheck.actionIds.join(', ')}` : ''})`,
+    );
+    audit({
+      level: 'warn',
+      category: 'action',
+      event: 'environment_observation_ignored_without_stimulus',
+      actor: task.username || 'system',
+      details: {
+        taskId: task.id,
+        sessionId: observation?.sessionId,
+        reason: stimulusCheck.reason,
+        actionIds: stimulusCheck.actionIds,
+      },
+    });
+    return {
+      recorded: true,
+      sessionId: observation?.sessionId,
+      graphExecuted: false,
+      ignoredReason: stimulusCheck.reason,
+      actionIds: stimulusCheck.actionIds,
+    };
   }
 
   const [{ loadGraphForMode }, { runGraph }, {

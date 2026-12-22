@@ -21,6 +21,10 @@ import {
 import { GraphConfigurationError } from '../graph-streaming.js';
 
 export class MissingWorkHandlerError extends Error {}
+export {
+  inspectEnvironmentObservationStimulus,
+  type EnvironmentObservationStimulusCheck,
+} from './queue-persister.js';
 
 export function isHumanVoiceObservationTask(
   input: Pick<TaskInput, 'type' | 'handler' | 'source' | 'input' | 'metadata'>,

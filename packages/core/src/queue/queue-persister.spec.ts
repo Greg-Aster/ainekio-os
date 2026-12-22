@@ -523,3 +523,85 @@ test('AES-256 encrypted profiles encrypt sensitive queue payloads, enforce 0o700
     clearQueueState();
   }
 });
+
+test('queue_persister and importState discard stimulus-free phantom environment.observation tasks across restarts while preserving genuine stimuli', () => {
+  clearQueueState();
+  const manager = new UnifiedQueueManager();
+  const phantomReceipt = manager.enqueue({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    source: 'environment',
+    username: 'fixture',
+    cognitiveMode: 'environment',
+    input: {
+      graph: 'environment',
+      observation: {
+        id: 'obs-qual-stop-1',
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        sessionId: 'ainekio-01',
+        timestamp: new Date().toISOString(),
+        feedback: [{
+          id: 'fb-qual-stop',
+          timestamp: new Date().toISOString(),
+          type: 'completed',
+          message: 'stop',
+          actionId: 'qual-p4-hold-stop-b4fb33',
+        }],
+      },
+      actionContext: null,
+    },
+  });
+  const phantomEmpty = manager.enqueue({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    source: 'environment',
+    username: 'fixture',
+    cognitiveMode: 'environment',
+    input: {
+      graph: 'environment',
+      observation: {
+        id: 'obs-empty-1',
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        sessionId: 'ainekio-01',
+        timestamp: new Date().toISOString(),
+        text: [{ id: 'blank-1', source: 'player', text: '   ', timestamp: new Date().toISOString() }],
+      },
+    },
+  });
+  const validWake = manager.enqueue({
+    type: 'environment_observation',
+    handler: 'environment.observation',
+    source: 'environment',
+    username: 'fixture',
+    cognitiveMode: 'environment',
+    input: {
+      graph: 'environment',
+      observation: {
+        id: 'obs-wake-1',
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        sessionId: 'ainekio-01',
+        timestamp: new Date().toISOString(),
+        metadata: { perceptionEvent: 'body_event' },
+        state: { bodyEvent: { name: 'body_event', event_id: 'wake-1', data: { kind: 'wake', reason: 'boot' } } },
+      },
+    },
+  });
+  const rawExported = manager.exportState();
+  saveQueueState({ ...rawExported, version: 2, savedAt: 'fixture' });
+
+  // Both loadQueueState and readActiveQueueItems filter out phantom observations on restore
+  const loaded = loadQueueState()!;
+  assert.deepEqual(loaded.items?.map(t => t.id), [validWake.id]);
+  assert.deepEqual(readActiveQueueItems().map(t => t.id), [validWake.id]);
+
+  // Direct importState into UnifiedQueueManager also cancels any unpruned stimulus-free observations
+  const recovered = new UnifiedQueueManager();
+  recovered.importState(rawExported);
+  assert.deepEqual(recovered.getAllTasks().map(t => t.id), [validWake.id]);
+  assert.equal(recovered.getHistory().find(t => t.id === phantomReceipt.id)?.state, 'cancelled');
+  assert.equal(recovered.getHistory().find(t => t.id === phantomEmpty.id)?.state, 'cancelled');
+  clearQueueState();
+});

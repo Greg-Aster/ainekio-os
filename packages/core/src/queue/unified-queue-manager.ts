@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { agentHandlerId } from './agent-work-catalog.js';
 import { assertProfileMemoryAvailable } from '../locks.js';
 import { canonicalJSON } from '../durable-execution/store.js';
-import { decryptLockedTask } from './queue-persister.js';
+import { decryptLockedTask, recoveredTaskCancellationReason } from './queue-persister.js';
 import { getTTSQueueState } from '../tts/delivery-queue.js';
 import { discardRobotSpeech } from '../tts/robot-audio.js';
 import {
@@ -1352,11 +1352,12 @@ export class UnifiedQueueManager {
     for (const rawTask of state.items || []) {
       const task = protectAdmission({ ...rawTask });
       task.activeGraphExecutionId = undefined;
-      if (task.handler === 'chat.persona.stream' && !TERMINAL_STATES.has(task.state)) {
+      const recoveryCancelReason = recoveredTaskCancellationReason(task, [...this.tasks.values(), ...(state.items || [])]);
+      if (recoveryCancelReason) {
         task.state = 'cancelled';
         task.startedAt = undefined;
         task.leaseOwner = undefined;
-        task.cancellationReason = 'Interactive HTTP stream closed across restart';
+        task.cancellationReason = recoveryCancelReason;
         task.completedAt = new Date().toISOString();
         this.tasks.set(task.id, task);
         this.changedTaskIds.add(task.id);
