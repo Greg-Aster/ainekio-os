@@ -85,6 +85,9 @@ export function createTTSPlaybackRequestTracker() {
       activeRequest = request;
       return request;
     },
+    currentId(): string | undefined {
+      return activeRequest?.requestId;
+    },
     owns(requestId: string): boolean {
       return Boolean(requestId) && activeRequest?.requestId === requestId;
     },
@@ -197,9 +200,10 @@ function createTTS() {
   const isStreaming = writable(false);
   const streamProgress = writable({ current: 0, total: 0 });
   let localPlaying = false;
+  let activeReportedRequestId: string | undefined;
   let externalSpeaking = false;
 
-  function reportLocalPlaybackState(active: boolean): void {
+  function reportLocalPlaybackState(active: boolean, requestId?: string): void {
     if (typeof window === 'undefined' || typeof globalThis.fetch !== 'function') return;
     try {
       void Promise.resolve(
@@ -209,6 +213,7 @@ function createTTS() {
           body: JSON.stringify({
             action: 'playback_state',
             active,
+            ...(requestId ? { requestId } : {}),
             timestamp: new Date().toISOString(),
           }),
         }),
@@ -220,10 +225,21 @@ function createTTS() {
 
   function setLocalPlaying(active: boolean): void {
     const changed = localPlaying !== active;
+    const currentReqId = playbackRequests.currentId();
+    const requestSwitched = active
+      && localPlaying
+      && Boolean(currentReqId && currentReqId !== activeReportedRequestId);
     localPlaying = active;
     isPlaying.set(localPlaying || externalSpeaking);
-    if (changed) {
-      reportLocalPlaybackState(active);
+    if (active) {
+      if (changed || requestSwitched) {
+        activeReportedRequestId = currentReqId;
+        reportLocalPlaybackState(true, currentReqId);
+      }
+    } else if (changed) {
+      const closingReqId = activeReportedRequestId ?? currentReqId;
+      activeReportedRequestId = undefined;
+      reportLocalPlaybackState(false, closingReqId);
     }
   }
 

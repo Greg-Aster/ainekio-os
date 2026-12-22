@@ -216,7 +216,7 @@ try {
   let batchHits = 0;
   let streamHits = 0;
   let settingsFetches = 0;
-  const reportedPlaybackStates: Array<{ action: string; active: boolean; timestamp: string }> = [];
+  const reportedPlaybackStates: Array<{ action: string; active: boolean; requestId?: string; timestamp: string }> = [];
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url.endsWith('/api/tts-queue-delivery')) {
@@ -298,11 +298,20 @@ try {
   };
   ttsApi.refreshVoiceSettings();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(await ttsApi.speak('Streamed Kokoro speech reports playback transitions.', { streaming: true }), 'completed');
+  assert.equal(
+    await ttsApi.speak('Streamed Kokoro speech reports playback transitions.', {
+      streaming: true,
+      requestId: 'tts-beat-corr-1',
+    }),
+    'completed',
+  );
   assert.deepEqual(
-    reportedPlaybackStates.map(entry => entry.active),
-    [true, false],
-    'streaming Web Audio playback must report active=true on first scheduled chunk and active=false on completion',
+    reportedPlaybackStates.map(entry => ({ active: entry.active, requestId: entry.requestId })),
+    [
+      { active: true, requestId: 'tts-beat-corr-1' },
+      { active: false, requestId: 'tts-beat-corr-1' },
+    ],
+    'streaming Web Audio playback must report active=true on first scheduled chunk and active=false on completion with correlated requestId',
   );
 
   // Verify speakText settles via resumeAudioContextWithTimeout when AudioContext stays suspended.
