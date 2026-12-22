@@ -229,8 +229,8 @@ export class ExecutionStore {
     return row ? this.decodeDocument(row.task) : null
   }
 
-  projectedTasks(username: string): { currentTask: import('./types.js').ExecutionObjective | null; parkedGoals: import('./types.js').ExecutionObjective[] } {
-    return projections.queryProjectedTasks(this.projectionContext(), username)
+  projectedTasks(username: string, options?: projections.ProjectedTasksOptions): { currentTask: import('./types.js').ExecutionObjective | null; parkedGoals: import('./types.js').ExecutionObjective[] } {
+    return projections.queryProjectedTasks(this.projectionContext(), username, options)
   }
 
   frame(executionId: string, frameId: string): EnvironmentVisualFrame | null {

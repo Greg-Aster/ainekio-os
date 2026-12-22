@@ -19,16 +19,92 @@ export interface StoreProjectionContext {
   dispatch: (effectId: string) => DispatchRecord
 }
 
+export const DEFAULT_MAX_PARKED_GOAL_AGE_MS = 2 * 60 * 60 * 1000
+
+export interface ProjectedTasksOptions {
+  robotId?: string | null
+  nowMs?: number
+  maxParkedAgeMs?: number
+}
+
+const TRANSIENT_NON_GOAL_OBJECTIVE_RE = /^(?:Physical body event received\b|Body startup wake event received\b|Full Auto social check-in:|Full Auto curiosity wakeup:)/i
+
+function isTransientNonGoalObjectiveText(value: unknown, hasDesireId: boolean): boolean {
+  if (hasDesireId || typeof value !== 'string') return false
+  const trimmed = value.trim()
+  return trimmed.length > 0 && TRANSIENT_NON_GOAL_OBJECTIVE_RE.test(trimmed)
+}
+
+function extractBootstrapProjectedMeta(
+  ctx: StoreProjectionContext,
+  rawBootstrap: string | null | undefined,
+): { isBodyEvent: boolean; robotId: string | null; resumedObjectiveId: string | null } {
+  if (typeof rawBootstrap !== 'string' || !rawBootstrap) {
+    return { isBodyEvent: false, robotId: null, resumedObjectiveId: null }
+  }
+  try {
+    const decoded = ctx.decodeDocument(rawBootstrap) as Record<string, any> | null
+    const context = decoded && typeof decoded.context === 'object' ? decoded.context : null
+    const inputs = decoded && typeof decoded.inputs === 'object' ? decoded.inputs : null
+    const userMsg = typeof context?.userMessage === 'string' ? context.userMessage.trim() : ''
+    const isBodyEvent = inputs?.origin === 'body_event'
+      || context?.origin === 'body_event'
+      || Boolean(context?.bodyEvent && typeof context.bodyEvent === 'object')
+      || Boolean(context?.environmentObservation?.state?.bodyEvent && !userMsg)
+    const rawRobotId = context?.environmentObservation?.state?.body?.robotId
+      ?? context?.robotOperatorContext?.robotId
+    const robotId = typeof rawRobotId === 'string' && rawRobotId.trim() ? rawRobotId.trim() : null
+    const rawResumedId = context?.resumedObjective?.objectiveId
+      ?? context?.robotOperatorContext?.resumedObjective?.objectiveId
+    const resumedObjectiveId = typeof rawResumedId === 'string' && rawResumedId.trim()
+      ? rawResumedId.trim()
+      : null
+    return { isBodyEvent, robotId, resumedObjectiveId }
+  } catch {
+    return { isBodyEvent: false, robotId: null, resumedObjectiveId: null }
+  }
+}
+
 /** Read projection only: idle and parked goals are retained without claiming current work. */
-export function queryProjectedTasks(ctx: StoreProjectionContext, username: string): { currentTask: ExecutionObjective | null; parkedGoals: ExecutionObjective[] } {
-  const rows = ctx.db.prepare(`SELECT e.execution_id, e.status,
+export function queryProjectedTasks(
+  ctx: StoreProjectionContext,
+  username: string,
+  options?: ProjectedTasksOptions,
+): { currentTask: ExecutionObjective | null; parkedGoals: ExecutionObjective[] } {
+  const rows = ctx.db.prepare(`SELECT e.execution_id, e.status, e.updated_at,
     (
       e.execution_kind IN ('reasoning_turn', 'embodied_loop')
       OR EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait')
     ) AS has_embodied_tool_wait,
-    t.task
+    t.task,
+    ee.bootstrap,
+    (
+      SELECT eo.robot_id FROM execution_observation_refs r
+      JOIN execution_observations eo USING(observation_id)
+      WHERE r.execution_id = e.execution_id AND eo.robot_id != ''
+      ORDER BY eo.interpreted_at DESC LIMIT 1
+    ) AS exec_obs_robot_id,
+    (SELECT MAX(e3.updated_at) FROM executions e3 WHERE e3.username = e.username) AS latest_exec_updated_at,
+    (
+      SELECT COALESCE(
+        NULLIF(
+          (SELECT eo2.robot_id FROM execution_observations eo2
+           WHERE eo2.username = e.username AND eo2.robot_id != ''
+           ORDER BY eo2.interpreted_at DESC, eo2.rowid DESC LIMIT 1),
+          ''
+        ),
+        (SELECT json_extract(ee2.bootstrap, '$.context.environmentObservation.state.body.robotId')
+         FROM executions e2
+         JOIN execution_entries ee2 USING(execution_id)
+         WHERE e2.username = e.username
+           AND json_valid(ee2.bootstrap) = 1
+           AND IFNULL(json_extract(ee2.bootstrap, '$.context.environmentObservation.state.body.robotId'), '') != ''
+         ORDER BY e2.updated_at DESC, e2.rowid DESC LIMIT 1)
+      )
+    ) AS active_robot_id
     FROM executions e
     JOIN execution_task t USING(execution_id)
+    LEFT JOIN execution_entries ee USING(execution_id)
     WHERE e.username = ?
       AND (
         e.status IN ('running', 'waiting', 'idle')
@@ -78,15 +154,54 @@ export function queryProjectedTasks(ctx: StoreProjectionContext, username: strin
           AND (
             e.execution_kind IN ('reasoning_turn', 'embodied_loop')
             OR EXISTS (SELECT 1 FROM execution_nodes n WHERE n.execution_id = e.execution_id AND n.node_type = 'embodied_tool_wait')
+            OR EXISTS (
+              SELECT 1 FROM executions ep
+              JOIN execution_task tp USING(execution_id)
+              WHERE ep.username = e.username
+                AND ep.execution_id != e.execution_id
+                AND (
+                  ep.status IN ('running', 'waiting', 'idle')
+                  OR (
+                    ep.status = 'completed'
+                    AND (
+                      NOT (json_valid(tp.task) = 1 AND json_type(tp.task) = 'object')
+                      OR json_extract(tp.task, '$.decision.objectiveComplete') = 0
+                    )
+                  )
+                )
+            )
           )
         )
       )
     ORDER BY e.created_at, e.rowid`)
-    .all(username) as { execution_id: string; status: ExecutionRecord['status']; has_embodied_tool_wait: number; task: string }[]
+    .all(username) as {
+      execution_id: string
+      status: ExecutionRecord['status']
+      updated_at: number
+      has_embodied_tool_wait: number
+      task: string
+      bootstrap: string | null
+      exec_obs_robot_id: string | null
+      latest_exec_updated_at: number | null
+      active_robot_id: string | null
+    }[]
 
   const latestByObjective = new Map<string, { record: typeof rows[number]; task: ExecutionObjective }>()
+  let newestDecodedTaskMs = 0
   for (const record of rows) {
     const task = { ...ctx.decodeDocument(record.task) as ExecutionObjective, executionStatus: record.status }
+    if (
+      typeof record.bootstrap === 'string'
+      && record.bootstrap.includes('resumedObjective')
+      && (!task.objectiveId || task.objectiveId.startsWith(record.execution_id))
+    ) {
+      const meta = extractBootstrapProjectedMeta(ctx, record.bootstrap)
+      if (meta.resumedObjectiveId) task.objectiveId = meta.resumedObjectiveId
+    }
+    const parsedTaskMs = typeof task.updatedAt === 'string' ? Date.parse(task.updatedAt) : Number.NaN
+    if (Number.isFinite(parsedTaskMs) && parsedTaskMs > newestDecodedTaskMs) {
+      newestDecodedTaskMs = parsedTaskMs
+    }
     const objectiveKey = typeof task.objectiveId === 'string' && task.objectiveId.trim()
       ? `obj:${task.objectiveId.trim()}`
       : `exec:${record.execution_id}`
@@ -120,9 +235,54 @@ export function queryProjectedTasks(ctx: StoreProjectionContext, username: strin
     || record.status === 'completed'
     || task.decision.continuationPolicy === 'parked'
 
+  const effectiveRobotId = options?.robotId !== undefined
+    ? (typeof options.robotId === 'string' && options.robotId.trim() ? options.robotId.trim() : null)
+    : (typeof rows[0]?.active_robot_id === 'string' && rows[0].active_robot_id.trim() ? rows[0].active_robot_id.trim() : null)
+  const maxParkedAgeMs = typeof options?.maxParkedAgeMs === 'number'
+    && Number.isFinite(options.maxParkedAgeMs)
+    && options.maxParkedAgeMs >= 0
+    ? options.maxParkedAgeMs
+    : DEFAULT_MAX_PARKED_GOAL_AGE_MS
+
+  const parkedGoals = candidates
+    .filter(isParkedCandidate)
+    .filter(({ record, task }) => {
+      const hasDesireId = Boolean(typeof task.desireId === 'string' && task.desireId.trim())
+      if (
+        isTransientNonGoalObjectiveText(task.objective, hasDesireId)
+        || isTransientNonGoalObjectiveText(task.instruction, hasDesireId)
+      ) {
+        return false
+      }
+      const meta = extractBootstrapProjectedMeta(ctx, record.bootstrap)
+      if (meta.isBodyEvent && !hasDesireId && task.source !== 'user') {
+        return false
+      }
+      const rawTaskRobotId = (task as unknown as { robotId?: unknown }).robotId
+      const candidateRobotId = (typeof rawTaskRobotId === 'string' && rawTaskRobotId.trim() ? rawTaskRobotId.trim() : null)
+        ?? (typeof record.exec_obs_robot_id === 'string' && record.exec_obs_robot_id.trim() ? record.exec_obs_robot_id.trim() : null)
+        ?? meta.robotId
+      if (effectiveRobotId && candidateRobotId && candidateRobotId !== effectiveRobotId) {
+        return false
+      }
+      const goalUpdatedMs = typeof task.updatedAt === 'string' ? Date.parse(task.updatedAt) : Number.NaN
+      if (Number.isFinite(goalUpdatedMs)) {
+        const refNowMs = typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs)
+          ? options.nowMs
+          : (Math.abs(goalUpdatedMs - record.updated_at) <= 5 * 60_000
+              ? Math.max(Date.now(), record.latest_exec_updated_at ?? 0, newestDecodedTaskMs)
+              : newestDecodedTaskMs)
+        if (refNowMs - goalUpdatedMs > maxParkedAgeMs) {
+          return false
+        }
+      }
+      return true
+    })
+    .map(({ task }) => task)
+
   return {
     currentTask: candidates.find(entry => !isParkedCandidate(entry))?.task ?? null,
-    parkedGoals: candidates.filter(isParkedCandidate).map(({ task }) => task),
+    parkedGoals,
   }
 }
 

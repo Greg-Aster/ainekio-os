@@ -509,6 +509,136 @@ test('Robot Status selects the same current task without decoding unrelated exec
   } finally { store.close(); }
 });
 
+test('projectedTasks excludes transient body_events/check-ins, scopes parkedGoals by active robotId, expires stale parkedGoals, and settles resumed objectives', () => {
+  const store = new ExecutionStore(':memory:');
+  try {
+    const baseMs = Date.parse('2026-12-22T22:30:00.000Z');
+    const addParked = (params: {
+      id: string;
+      objectiveId?: string;
+      objective: string;
+      source?: 'user' | 'autonomy';
+      desireId?: string;
+      updatedAtMs: number;
+      robotId?: string;
+      origin?: string;
+      hasBodyEvent?: boolean;
+    }) => {
+      const bootstrap = {
+        context: {
+          ...(params.origin ? { origin: params.origin } : {}),
+          environmentObservation: {
+            state: {
+              ...(params.robotId ? { body: { robotId: params.robotId } } : {}),
+              ...(params.hasBodyEvent ? { bodyEvent: { kind: 'rapid_movement' } } : {}),
+            },
+          },
+        },
+      };
+      const record = store.enter('Ainekio', definition, `adm:${params.id}`, bootstrap);
+      store.db.prepare('UPDATE executions SET status=?, created_at=?, updated_at=? WHERE execution_id=?')
+        .run('completed', params.updatedAtMs, params.updatedAtMs, record.executionId);
+      const task = {
+        objectiveId: params.objectiveId ?? `obj:${params.id}`,
+        executionId: record.executionId,
+        objective: params.objective,
+        completionCriteria: params.objective,
+        instruction: params.objective,
+        source: params.source ?? 'user',
+        ...(params.desireId ? { desireId: params.desireId } : {}),
+        decision: { outcome: 'wait', reason: 'parked', objectiveComplete: false, continuationPolicy: 'parked' },
+        selectedAction: null,
+        actionId: '',
+        actionStatus: 'wait',
+        feedback: null,
+        baselineFrame: null,
+        updatedAt: new Date(params.updatedAtMs).toISOString(),
+      };
+      store.db.prepare('INSERT INTO execution_task VALUES (?, ?, ?)').run(
+        record.executionId,
+        'cp1',
+        store.encodeDocument(record.executionId, task),
+      );
+      return { record, task };
+    };
+
+    // 1. Stale DMV goal (> 2h old)
+    addParked({
+      id: 'stale-dmv',
+      objective: 'Can you say a little bit more about what you are doing?',
+      updatedAtMs: baseMs - 4 * 60 * 60 * 1000,
+      robotId: 'ainekio-p4-e6ebe5',
+    });
+    // 2. Out-of-scope simulator goal when latest robot is physical p4
+    addParked({
+      id: 'sim-wake-goal',
+      objective: 'Explore the simulated living room.',
+      updatedAtMs: baseMs - 5 * 60 * 1000,
+      robotId: 'ainekio-v2-sim',
+    });
+    // 3. Transient body_event self-parked rows
+    addParked({
+      id: 'body-rapid',
+      objective: 'Physical body event received (rapid_movement). Consider any interrupted activity.',
+      source: 'autonomy',
+      updatedAtMs: baseMs - 2 * 60 * 1000,
+      robotId: 'ainekio-p4-e6ebe5',
+      origin: 'body_event',
+      hasBodyEvent: true,
+    });
+    // 4. Transient social check-in without desireId
+    addParked({
+      id: 'social-checkin',
+      objective: 'Full Auto social check-in: recent human turn was "Please stop".',
+      source: 'autonomy',
+      updatedAtMs: baseMs - 60 * 1000,
+      robotId: 'ainekio-p4-e6ebe5',
+      origin: 'autonomy',
+    });
+    // 5. Legitimate recent in-scope user parked goal on physical p4
+    const validGoal = addParked({
+      id: 'valid-p4-goal',
+      objectiveId: 'obj:find-slippers',
+      objective: 'Find my slippers by the couch.',
+      source: 'user',
+      updatedAtMs: baseMs,
+      robotId: 'ainekio-p4-e6ebe5',
+    });
+
+    const projectedBeforeResume = store.projectedTasks('Ainekio', { nowMs: baseMs + 10_000 });
+    assert.deepEqual(
+      projectedBeforeResume.parkedGoals.map(g => g.objectiveId),
+      ['obj:find-slippers'],
+      'Only the fresh in-scope user parkedGoal should project',
+    );
+
+    // Explicit robotId override scopes to simulator instead
+    const simProjected = store.projectedTasks('Ainekio', { robotId: 'ainekio-v2-sim', nowMs: baseMs + 10_000 });
+    assert.deepEqual(simProjected.parkedGoals.map(g => g.objectiveId), ['obj:sim-wake-goal']);
+
+    // 6. Resuming validGoal and settling (even without explicit recordTask) retires obj:find-slippers!
+    const resumedExec = store.enter('Ainekio', definition, 'adm:resume-slippers', {
+      context: {
+        environmentObservation: { state: { body: { robotId: 'ainekio-p4-e6ebe5' } } },
+        resumedObjective: {
+          objectiveId: validGoal.task.objectiveId,
+          executionId: validGoal.record.executionId,
+          objective: validGoal.task.objective,
+          completionCriteria: validGoal.task.completionCriteria,
+        },
+      },
+    });
+    const lease = store.claim(resumedExec.executionId, definition);
+    store.settle(lease, 'completed');
+    store.release(lease);
+
+    const projectedAfterResume = store.projectedTasks('Ainekio', { nowMs: baseMs + 20_000 });
+    assert.deepEqual(projectedAfterResume.parkedGoals, [], 'Settling resumed execution must retire original parkedGoal');
+  } finally {
+    store.close();
+  }
+});
+
 for (const firstDelivery of ['timed', 'untimed', 'legacy'] as const) {
   test(`camera evidence remains identical across delivery timing changes (${firstDelivery})`, async () => {
     const f = fixture()

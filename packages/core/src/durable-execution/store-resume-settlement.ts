@@ -12,6 +12,7 @@ import {
   type DispatchRecord,
   type ExecutionEvent,
   type ExecutionLease,
+  type ExecutionObjective,
   type ExecutionRecord,
   type NewExecutionEvent,
 } from './types.js'
@@ -233,6 +234,66 @@ export function settleFinishedDispatches(ctx: StoreSettlementContext, executionI
   }
 }
 
+function extractResumedObjectiveFromBootstrap(
+  ctx: StoreSettlementContext,
+  executionId: string,
+): { objectiveId: string; objective: string; completionCriteria: string } | null {
+  const row = ctx.stmt('SELECT bootstrap FROM execution_entries WHERE execution_id = ?')
+    .get(executionId) as { bootstrap?: string } | undefined
+  if (!row?.bootstrap || !row.bootstrap.includes('resumedObjective')) return null
+  try {
+    const decoded = ctx.decodeDocument(row.bootstrap) as Record<string, any> | null
+    const resumed = decoded?.context?.resumedObjective ?? decoded?.context?.robotOperatorContext?.resumedObjective
+    const objectiveId = typeof resumed?.objectiveId === 'string' ? resumed.objectiveId.trim() : ''
+    if (!objectiveId) return null
+    const objective = typeof resumed?.objective === 'string' && resumed.objective.trim()
+      ? resumed.objective.trim()
+      : 'Resumed objective'
+    const completionCriteria = typeof resumed?.completionCriteria === 'string' && resumed.completionCriteria.trim()
+      ? resumed.completionCriteria.trim()
+      : objective
+    return { objectiveId, objective, completionCriteria }
+  } catch {
+    return null
+  }
+}
+
+function settleResumedObjectiveTaskIfUnrecorded(
+  ctx: StoreSettlementContext,
+  executionId: string,
+  terminalStatus: 'completed' | 'failed' | 'cancelled',
+): void {
+  const existing = ctx.stmt('SELECT 1 FROM execution_task WHERE execution_id = ?').get(executionId)
+  if (existing) return
+  const resumed = extractResumedObjectiveFromBootstrap(ctx, executionId)
+  if (!resumed) return
+  const now = new Date().toISOString()
+  const outcome = terminalStatus === 'completed' ? 'complete' : terminalStatus === 'cancelled' ? 'cancel' : 'failed'
+  const settledTask: ExecutionObjective = {
+    objectiveId: resumed.objectiveId,
+    executionId,
+    objective: resumed.objective,
+    completionCriteria: resumed.completionCriteria,
+    instruction: resumed.objective,
+    source: 'autonomy',
+    decision: {
+      outcome,
+      reason: `Resumed objective ${terminalStatus}`,
+      objectiveComplete: terminalStatus === 'completed',
+      continuationPolicy: 'none',
+    },
+    selectedAction: null,
+    actionId: '',
+    actionStatus: outcome,
+    feedback: null,
+    baselineFrame: null,
+    updatedAt: now,
+  }
+  ctx.db.prepare(`INSERT INTO execution_task VALUES (?, ?, ?)
+    ON CONFLICT(execution_id) DO UPDATE SET checkpoint_id = excluded.checkpoint_id, task = excluded.task`)
+    .run(executionId, `settle:${terminalStatus}`, ctx.encodeDocument(executionId, settledTask))
+}
+
 /** Run status is a projection of the committed root checkpoint, not an objective decision. */
 export function settle(ctx: StoreSettlementContext, lease: ExecutionLease, status: 'completed' | 'waiting' | 'failed', waitingReason?: string): void {
   ctx.db.transaction(() => {
@@ -258,6 +319,9 @@ export function settle(ctx: StoreSettlementContext, lease: ExecutionLease, statu
     } else {
       ctx.stmt('DELETE FROM execution_waits WHERE execution_id=?').run(lease.executionId)
       clearDeferredResume(ctx, lease.executionId)
+      if (nextStatus === 'completed' || nextStatus === 'failed') {
+        settleResumedObjectiveTaskIfUnrecorded(ctx, lease.executionId, nextStatus)
+      }
     }
     ctx.noteWaitStateChange()
     settleFinishedDispatches(ctx, lease.executionId)
@@ -290,9 +354,13 @@ export function commitTransition(ctx: StoreSettlementContext, executionId: strin
   for (const event of transition.events ?? []) ctx.insertEvent(executionId, event)
   if (transition.task) {
     if (transition.task.executionId !== executionId || !transition.task.objectiveId) throw new ExecutionConflictError('Task belongs to another execution')
+    const resumed = transition.task.objectiveId.startsWith(executionId)
+      ? extractResumedObjectiveFromBootstrap(ctx, executionId)
+      : null
+    const taskToCommit = resumed ? { ...transition.task, objectiveId: resumed.objectiveId } : transition.task
     ctx.db.prepare(`INSERT INTO execution_task VALUES (?, ?, ?)
       ON CONFLICT(execution_id) DO UPDATE SET checkpoint_id = excluded.checkpoint_id, task = excluded.task`)
-      .run(executionId, checkpointId, ctx.encodeDocument(executionId, transition.task))
+      .run(executionId, checkpointId, ctx.encodeDocument(executionId, taskToCommit))
   }
   for (const supplied of transition.frames ?? []) {
     const frame = immutableEnvironmentVisualFrame(supplied)
@@ -361,6 +429,7 @@ export function settleEffectDelivery(ctx: StoreSettlementContext, executionId: s
       ctx.db.prepare("UPDATE executions SET status='completed', updated_at=? WHERE execution_id=?")
         .run(Date.now(), executionId)
       ctx.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(executionId)
+      settleResumedObjectiveTaskIfUnrecorded(ctx, executionId, 'completed')
       ctx.noteWaitStateChange()
       settleFinishedDispatches(ctx, executionId)
       return true
@@ -405,6 +474,7 @@ export function cancel(ctx: StoreSettlementContext, executionId: string, event: 
       WHERE execution_id = ?`).run(Date.now(), Date.now(), executionId)
     ctx.db.prepare('DELETE FROM execution_waits WHERE execution_id=?').run(executionId)
     clearDeferredResume(ctx, executionId)
+    settleResumedObjectiveTaskIfUnrecorded(ctx, executionId, 'cancelled')
     ctx.noteWaitStateChange()
     ctx.db.prepare(`UPDATE execution_outbox SET status = 'cancelled'
       WHERE execution_id = ? AND status IN ('pending', 'admitted')`).run(executionId)
