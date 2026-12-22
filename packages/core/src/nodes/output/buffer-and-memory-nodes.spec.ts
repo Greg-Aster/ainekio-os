@@ -410,6 +410,19 @@ test('ConversationBufferNode skips disk buffer writes for guest sessions and rea
   assert.equal(byReadOnlyEmulation.reason, 'Guest sessions are read-only')
   assert.equal(byReadOnlyEmulation.response, 'Emulated reply')
   assert.equal(loadBufferForUser(alice, 'conversation').messages.length, 0)
+
+  for (const mode of ['environment', 'dual', 'agent'] as const) {
+    const byDisallowedWrites = await ConversationBufferNode.execute(
+      { response: `Phantom replay assistant turn in ${mode}` },
+      { username: alice, cognitiveMode: mode, allowMemoryWrites: false },
+      {},
+    )
+    assert.equal(byDisallowedWrites.persisted, false, `allowMemoryWrites=false must skip disk persistence in ${mode} mode`)
+    assert.equal(byDisallowedWrites.skipped, true)
+    assert.deepEqual(byDisallowedWrites.entries, [])
+    assert.equal(byDisallowedWrites.response, `Phantom replay assistant turn in ${mode}`)
+  }
+  assert.equal(loadBufferForUser(alice, 'conversation').messages.length, 0)
 })
 
 test('ConversationBufferNode strips raw Big Brother result blobs from meta, routes terminal mode, and stamps embodied meta.body', async t => {

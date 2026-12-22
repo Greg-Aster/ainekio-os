@@ -21,8 +21,8 @@ export const environmentEventRequestNode = defineNode({
     const cleared = {
       selectedContext: null,
       autonomy: false,
-      origin: 'human',
-      isHuman: true,
+      origin: 'none',
+      isHuman: false,
       sessionId,
       userMessageEntry: undefined as unknown,
       currentMemoryId: undefined as string | undefined,
@@ -68,6 +68,8 @@ export const environmentEventRequestNode = defineNode({
       }
       return {
         ...cleared,
+        origin: 'human',
+        isHuman: true,
         message: explicitMessage,
         plannerDecision: null,
         userMessageEntry,
@@ -178,6 +180,6 @@ export const environmentEventRequestNode = defineNode({
       }
     }
 
-    return { ...cleared, message: '', isHuman: false, plannerDecision: null }
+    return { ...cleared, origin: 'none', message: '', isHuman: false, plannerDecision: null }
   },
 })

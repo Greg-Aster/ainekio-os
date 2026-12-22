@@ -1409,6 +1409,7 @@ export const embodiedToolWaitNode = defineNode({
     const capturedFramesByActionId = new Map<string, EnvironmentVisualFrame>();
     const feedbackByActionId = new Map<string, EnvironmentFeedback>();
     const workResultByEffectId = new Map<string, Record<string, unknown>>();
+    const workReceiptAtByEffectId = new Map<string, number>();
 
     const delivery = isRecord(inputs.ttsDelivery) ? inputs.ttsDelivery : null;
     const ttsRoute = typeof delivery?.route === 'string' ? delivery.route : 'local';
@@ -1481,6 +1482,7 @@ export const embodiedToolWaitNode = defineNode({
           pendingEffectIds.delete(effId);
           const workRes = isRecord(payload.result) ? payload.result : { state: 'completed' };
           workResultByEffectId.set(effId, workRes);
+          workReceiptAtByEffectId.set(effId, typeof event.createdAt === 'number' && Number.isFinite(event.createdAt) && event.createdAt > 0 ? event.createdAt : Date.now());
           if (
             workRes.state === 'completed'
             && isRecord(workRes.result)
@@ -1991,19 +1993,20 @@ export const embodiedToolWaitNode = defineNode({
             if (!workVisualFrame && isRecord(rec.result.visual)) {
               const vis = rec.result.visual as unknown as EnvironmentVisualFrame;
               const visTsMs = typeof vis.timestamp === 'string' ? Date.parse(vis.timestamp) : NaN;
+              const receiptNowMs = workReceiptAtByEffectId.get(eid) ?? wallNowMs;
               let pairedPerceptionInvalid = false;
               if (isRecord(rec.result.vision) && isRecord(rec.result.vision.perception)) {
                 try {
                   const norm = normalizeEnvironmentPerception(rec.result.vision.perception);
-                  pairedPerceptionInvalid = wallNowMs >= Date.parse(norm.expiresAt);
+                  pairedPerceptionInvalid = receiptNowMs >= Date.parse(norm.expiresAt);
                 } catch {
                   pairedPerceptionInvalid = true;
                 }
               }
-              const syntheticFutureClock = Number.isFinite(motionMs) && motionMs > wallNowMs;
+              const syntheticFutureClock = Number.isFinite(motionMs) && motionMs > receiptNowMs;
               const effectiveNowMs = syntheticFutureClock && Number.isFinite(visTsMs) && visTsMs >= motionMs - 50 && visTsMs <= motionMs + 30_000
                 ? visTsMs
-                : wallNowMs;
+                : receiptNowMs;
               const effectiveLastMotionAt = syntheticFutureClock && item.args.inspect_frame !== true
                 ? null
                 : lastMotionCompletedAt;
@@ -2019,7 +2022,7 @@ export const embodiedToolWaitNode = defineNode({
                 rejectedStaleVisual ??= {
                   ...(typeof vis.id === 'string' ? { id: vis.id } : {}),
                   observedAt: vis.timestamp,
-                  ageMs: Math.max(0, Math.round(wallNowMs - visTsMs)),
+                  ageMs: Math.max(0, Math.round(receiptNowMs - visTsMs)),
                 };
               }
             }

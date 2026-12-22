@@ -91,13 +91,6 @@ export async function executeToolLoopContextInit(
   context: NodeExecutionContext,
   properties?: Record<string, any>,
 ): Promise<Record<string, any>> {
-  const origin: EmbodiedTurnOrigin = inputs.origin === 'autonomy'
-    ? 'autonomy'
-    : inputs.origin === 'body_event'
-      ? 'body_event'
-      : 'human';
-  const enableThinking = true;
-  const reasoningEffort = 'low';
   const rawInstruction = (typeof inputs.instruction === 'string' && inputs.instruction.trim())
     || (typeof inputs.userInstruction === 'string' && inputs.userInstruction.trim())
     || (isRecord(inputs.plannerDecision) && typeof inputs.plannerDecision.instruction === 'string'
@@ -107,6 +100,43 @@ export async function executeToolLoopContextInit(
   const observation = isRecord(inputs.observation)
     ? inputs.observation as unknown as EnvironmentObservation
     : null;
+  const isUnattributedEmptyTurn = inputs.origin === 'none'
+    || inputs.origin === ''
+    || (inputs.isHuman === false && inputs.origin !== 'autonomy' && inputs.origin !== 'body_event' && !rawInstruction)
+    || (inputs.origin !== 'autonomy'
+      && inputs.origin !== 'body_event'
+      && !rawInstruction
+      && !isRecord(inputs.event)
+      && !isRecord(observation?.state?.bodyEvent));
+  if (isUnattributedEmptyTurn) {
+    return {
+      tools: [],
+      loopMessages: null,
+      messages: null,
+      supportsImages: false,
+      modelRole: 'autonomy',
+      enableThinking: false,
+      reasoningEffort: 'low',
+      frames: [],
+      message: '',
+      currentInstruction: '',
+      instructionSource: 'autonomy',
+      availableActions: observation?.capabilities.actions ?? [],
+      context: {
+        kind: 'environment_tool_loop',
+        origin: 'none',
+        skipped: true,
+        reason: 'empty_non_human_turn',
+      },
+    };
+  }
+  const origin: EmbodiedTurnOrigin = inputs.origin === 'autonomy'
+    ? 'autonomy'
+    : inputs.origin === 'body_event'
+      ? 'body_event'
+      : 'human';
+  const enableThinking = true;
+  const reasoningEffort = 'low';
   const recalled = inputs.memoryWork
     ? await resolveMemoryWork(inputs.memoryWork, context)
     : undefined;

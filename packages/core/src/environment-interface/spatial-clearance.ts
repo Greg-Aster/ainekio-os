@@ -3,6 +3,8 @@ import type { EnvironmentLocomotionMeasurement } from './types.js'
 const MIN_RING_WALK_CLEARANCE_METRES = 0.28
 const MIN_RING_TURN_SWEEP_CLEARANCE_METRES = 0.20
 const MAX_RING_SECTOR_AGE_SECONDS = 12
+const NOMINAL_FOOT_SUPPORT_GROUND_Z_METRES = -0.115
+const MIN_FLOOR_PROTRUSION_METRES = 0.030
 
 export interface DepthSpatialClearance {
   centerMetres: number
@@ -97,7 +99,51 @@ export function summarizeDepthSpatialClearance(
       && typeof px[0] === 'number' && Number.isFinite(px[0])
       && typeof px[1] === 'number' && Number.isFinite(px[1])
 
-    type ProjectedCell = { zOpt: number; xBody: number; yBody: number; zBody: number }
+    const rawAttitude = (position as Record<string, any> | undefined)?.attitude
+    const rawQuat = rawAttitude && typeof rawAttitude === 'object' && rawAttitude.available !== false
+      ? rawAttitude.orientation_wxyz
+      : null
+    let levelPoint: ((xb: number, yb: number, zb: number) => { x: number; y: number; z: number }) | null = null
+    if (
+      Array.isArray(rawQuat)
+      && rawQuat.length === 4
+      && rawQuat.every(v => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      const qNorm = Math.hypot(rawQuat[0], rawQuat[1], rawQuat[2], rawQuat[3])
+      if (qNorm > 1e-6) {
+        const w = rawQuat[0] / qNorm
+        const qx = rawQuat[1] / qNorm
+        const qy = rawQuat[2] / qNorm
+        const qz = rawQuat[3] / qNorm
+        const r00 = 1 - 2 * (qy * qy + qz * qz)
+        const r01 = 2 * (qx * qy - w * qz)
+        const r02 = 2 * (qx * qz + w * qy)
+        const r10 = 2 * (qx * qy + w * qz)
+        const r11 = 1 - 2 * (qx * qx + qz * qz)
+        const r12 = 2 * (qy * qz - w * qx)
+        const r20 = 2 * (qx * qz - w * qy)
+        const r21 = 2 * (qy * qz + w * qx)
+        const r22 = 1 - 2 * (qx * qx + qy * qy)
+        const yawRad = Math.atan2(r10, r00)
+        const cyaw = Math.cos(-yawRad)
+        const syaw = Math.sin(-yawRad)
+        levelPoint = (xb, yb, zb) => {
+          const xw = r00 * xb + r01 * yb + r02 * zb
+          const yw = r10 * xb + r11 * yb + r12 * zb
+          const zw = r20 * xb + r21 * yb + r22 * zb
+          return {
+            x: cyaw * xw - syaw * yw,
+            y: syaw * xw + cyaw * yw,
+            z: zw,
+          }
+        }
+      }
+    }
+    const camMountLevelX = levelPoint
+      ? levelPoint(rawT[0][3], rawT[1][3], rawT[2][3]).x
+      : rawT[0][3]
+
+    type ProjectedCell = { zOpt: number; fwdRange: number; xBody: number; yBody: number; zBody: number }
     const cells: Array<Array<ProjectedCell | null>> = Array.from({ length: 8 }, () => new Array<ProjectedCell | null>(8).fill(null))
     for (let r = 0; r < 8; r += 1) {
       for (let c = 0; c < 8; c += 1) {
@@ -112,19 +158,39 @@ export function summarizeDepthSpatialClearance(
         const xCam = ((u - cx) * val) / fx
         const yCam = ((v - cy) * val) / fy
         const zCam = val
-        const xBody = rawT[0][0] * xCam + rawT[0][1] * yCam + rawT[0][2] * zCam + rawT[0][3]
-        const yBody = rawT[1][0] * xCam + rawT[1][1] * yCam + rawT[1][2] * zCam + rawT[1][3]
-        const zBody = rawT[2][0] * xCam + rawT[2][1] * yCam + rawT[2][2] * zCam + rawT[2][3]
-        cells[r][c] = { zOpt: val, xBody, yBody, zBody }
+        const xb = rawT[0][0] * xCam + rawT[0][1] * yCam + rawT[0][2] * zCam + rawT[0][3]
+        const yb = rawT[1][0] * xCam + rawT[1][1] * yCam + rawT[1][2] * zCam + rawT[1][3]
+        const zb = rawT[2][0] * xCam + rawT[2][1] * yCam + rawT[2][2] * zCam + rawT[2][3]
+        const leveled = levelPoint ? levelPoint(xb, yb, zb) : { x: xb, y: yb, z: zb }
+        const fwdRange = levelPoint ? Math.max(0.01, leveled.x - camMountLevelX) : val
+        cells[r][c] = { zOpt: val, fwdRange, xBody: leveled.x, yBody: leveled.y, zBody: leveled.z }
       }
+    }
+
+    const nearProjectedRegion = (rows: number[], cols: number[]): number | null => {
+      const samples: number[] = []
+      for (const r of rows) {
+        for (const c of cols) {
+          const cell = cells[r][c]
+          if (cell && Number.isFinite(cell.fwdRange) && cell.fwdRange > 0) {
+            samples.push(cell.fwdRange)
+          }
+        }
+      }
+      if (!samples.length) return null
+      samples.sort((a, b) => a - b)
+      if (hasDensePatchMin) return samples[0]
+      if (samples.length >= 4) return samples[Math.max(1, Math.floor((samples.length - 1) * 0.125))]
+      const mid = Math.floor(samples.length / 2)
+      return samples.length % 2 === 1 ? samples[mid] : (samples[mid - 1] + samples[mid]) / 2
     }
 
     // Use rows [2, 3, 4] for upper-corridor clearance so pitched-down flat floor in row 5
     // never contaminates centerMetres, while low obstacles in rows [5, 6, 7] are evaluated
-    // via 3D floor-plane protrusion and vertical wall slope below.
-    const centerMetres = nearQuantileRegion([2, 3, 4], [2, 3, 4, 5]) ?? nearQuantileRegion([2, 3, 4, 5], [2, 3, 4, 5])
-    const leftMetres = nearQuantileRegion([2, 3, 4], [0, 1]) ?? nearQuantileRegion([2, 3, 4, 5], [0, 1])
-    const rightMetres = nearQuantileRegion([2, 3, 4], [6, 7]) ?? nearQuantileRegion([2, 3, 4, 5], [6, 7])
+    // via IMU-leveled 3D foot-support ground-plane protrusion and vertical wall slope below.
+    const centerMetres = nearProjectedRegion([2, 3, 4], [2, 3, 4, 5]) ?? nearProjectedRegion([2, 3, 4, 5], [2, 3, 4, 5])
+    const leftMetres = nearProjectedRegion([2, 3, 4], [0, 1]) ?? nearProjectedRegion([2, 3, 4, 5], [0, 1])
+    const rightMetres = nearProjectedRegion([2, 3, 4], [6, 7]) ?? nearProjectedRegion([2, 3, 4, 5], [6, 7])
     if (centerMetres === null || leftMetres === null || rightMetres === null) return null
 
     const computeRowFloorBaseline = (rowCells: Array<ProjectedCell | null>): { intercept: number; slope: number } | null => {
@@ -162,7 +228,7 @@ export function summarizeDepthSpatialClearance(
       if (r < 5 || r > 7 || c < 2 || c > 5) return
       const key = r * 8 + c
       const prev = flagged.get(key)
-      if (prev === undefined || cell.zOpt < prev) flagged.set(key, cell.zOpt)
+      if (prev === undefined || cell.fwdRange < prev) flagged.set(key, cell.fwdRange)
     }
 
     for (const r of [5, 6, 7]) {
@@ -170,7 +236,12 @@ export function summarizeDepthSpatialClearance(
       for (const c of [2, 3, 4, 5]) {
         const cell = cells[r][c]
         if (!cell) continue
-        if (baseline && cell.zBody - (baseline.intercept + baseline.slope * cell.yBody) >= 0.030) {
+        const aboveFootGroundPlane = cell.fwdRange < 0.40
+          && cell.zBody - NOMINAL_FOOT_SUPPORT_GROUND_Z_METRES >= MIN_FLOOR_PROTRUSION_METRES
+        const aboveRowBaseline = Boolean(
+          baseline && cell.zBody - (baseline.intercept + baseline.slope * cell.yBody) >= MIN_FLOOR_PROTRUSION_METRES,
+        )
+        if (aboveFootGroundPlane || aboveRowBaseline) {
           markFlagged(r, c, cell)
         }
         const upper = cells[r - 1][c]

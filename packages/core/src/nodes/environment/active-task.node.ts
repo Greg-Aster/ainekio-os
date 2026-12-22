@@ -825,7 +825,7 @@ export const environmentActiveTaskStepNode = defineNode({
       const measuredSource = goal.kind === 'distance' ? measurement.position : goal.kind === 'relativeTurn' ? measurement.yaw : measurement.target
       if (!result.reason && !recoveringTargetDropout && !recoveringStartupReference && !state.finishRequestedAt && measuredSource?.expiresAt) scheduleDeadline(Date.parse(measuredSource.expiresAt))
       const stalled = state.motionId && state.accepted && !state.finishRequestedAt && !result.reached && !result.reason && !recoveringTargetDropout && !recoveringStartupReference && !state.locomotion?.incomplete
-        ? trackLocomotionProgress(goal, result.progress, measurement, state.locomotion?.stall, nowMs)
+        ? trackLocomotionProgress(goal, result.progress, measurement, state.locomotion?.stall, nowMs, initial, requestedMotion?.gait)
         : { tracker: state.locomotion?.stall }
       state.locomotion = { initial, latest: measurement, reached: state.locomotion?.reached || result.reached,
         incomplete: state.locomotion?.incomplete ?? (state.locomotion?.reached ? undefined : (result.reason ?? stalled.stalledReason)),

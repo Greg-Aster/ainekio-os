@@ -51,6 +51,13 @@ export function normalizeLocomotionGoal(value: unknown): EnvironmentLocomotionGo
 }
 
 const MIN_FORWARD_CLEARANCE_METRES = 0.30
+const MAX_STRAIGHT_WALK_YAW_DEFLECTION_DEG = 40
+const MAX_PROGRESS_RESET_YAW_TWIST_DEG = 20
+
+function wrapSignedAngleDeg(degrees: number): number {
+  const wrapped = ((((degrees % 360) + 540) % 360) - 180)
+  return wrapped === -180 ? 180 : wrapped
+}
 
 export const IMAGE_RELATIVE_COAST_WINDOW_MS = 1_200
 export const IMAGE_RELATIVE_SCAN_HALF_WINDOW_MS = 2_600
@@ -67,6 +74,12 @@ export interface LocomotionStallTracker {
   lastSampleKey: string
   stalledSamples: number
   startedAtMs: number
+  initialHeadingDeg?: number
+  initialXMetres?: number
+  initialYMetres?: number
+  initialPosReferenceId?: string
+  initialYawDeg?: number
+  initialYawReferenceId?: string
 }
 
 export function trackLocomotionProgress(
@@ -75,18 +88,95 @@ export function trackLocomotionProgress(
   measurement: EnvironmentLocomotionMeasurement,
   previous: LocomotionStallTracker | undefined,
   nowMs = Date.now(),
+  initial?: EnvironmentLocomotionMeasurement,
+  gait?: EnvironmentAction['gait'],
 ): { tracker?: LocomotionStallTracker; stalledReason?: string } {
   let remaining: number
   let epsilon: number
   let source: Record<string, any> | undefined
+  const pos = measurement.position as Record<string, any> | undefined
+  const yaw = measurement.yaw as Record<string, any> | undefined
+  const initPos = initial?.position as Record<string, any> | undefined
+  const initYaw = initial?.yaw as Record<string, any> | undefined
+
+  const baseHeadingDeg = typeof previous?.initialHeadingDeg === 'number'
+    ? previous.initialHeadingDeg
+    : typeof initPos?.headingDegrees === 'number' && Number.isFinite(initPos.headingDegrees)
+      ? initPos.headingDegrees
+      : typeof pos?.headingDegrees === 'number' && Number.isFinite(pos.headingDegrees)
+        ? pos.headingDegrees
+        : undefined
+  const basePosRef = previous?.initialPosReferenceId
+    ?? (typeof initPos?.referenceId === 'string' ? initPos.referenceId : undefined)
+    ?? (typeof pos?.referenceId === 'string' ? pos.referenceId : undefined)
+  const baseX = typeof previous?.initialXMetres === 'number'
+    ? previous.initialXMetres
+    : typeof initPos?.xMetres === 'number' && Number.isFinite(initPos.xMetres)
+      ? initPos.xMetres
+      : typeof pos?.xMetres === 'number' && Number.isFinite(pos.xMetres)
+        ? pos.xMetres
+        : undefined
+  const baseY = typeof previous?.initialYMetres === 'number'
+    ? previous.initialYMetres
+    : typeof initPos?.yMetres === 'number' && Number.isFinite(initPos.yMetres)
+      ? initPos.yMetres
+      : typeof pos?.yMetres === 'number' && Number.isFinite(pos.yMetres)
+        ? pos.yMetres
+        : undefined
+  const baseYawDeg = typeof previous?.initialYawDeg === 'number'
+    ? previous.initialYawDeg
+    : initYaw?.available !== false && typeof initYaw?.degrees === 'number' && Number.isFinite(initYaw.degrees)
+      ? initYaw.degrees
+      : yaw?.available !== false && typeof yaw?.degrees === 'number' && Number.isFinite(yaw.degrees)
+        ? yaw.degrees
+        : undefined
+  const baseYawRef = previous?.initialYawReferenceId
+    ?? (typeof initYaw?.referenceId === 'string' ? initYaw.referenceId : undefined)
+    ?? (typeof yaw?.referenceId === 'string' ? yaw.referenceId : undefined)
+
+  let yawDeflectionDeg: number | null = null
   if (goal.kind === 'distance') {
-    remaining = Number(progress.remainingMetres)
+    const dirOffset = ({ forward: 0, back: 180, left: 90, right: -90 } as const)[goal.direction]
+    if (
+      typeof baseHeadingDeg === 'number'
+      && typeof baseX === 'number'
+      && typeof baseY === 'number'
+      && pos?.available !== false
+      && typeof pos?.xMetres === 'number' && Number.isFinite(pos.xMetres)
+      && typeof pos?.yMetres === 'number' && Number.isFinite(pos.yMetres)
+      && (!basePosRef || !pos.referenceId || pos.referenceId === basePosRef)
+    ) {
+      const cmdAngle = (baseHeadingDeg + dirOffset) * Math.PI / 180
+      const alongCommanded = (pos.xMetres - baseX) * Math.cos(cmdAngle) + (pos.yMetres - baseY) * Math.sin(cmdAngle)
+      remaining = Math.max(0, goal.metres - alongCommanded)
+    } else {
+      remaining = Number(progress.remainingMetres)
+    }
+    if (gait !== 'crab' && (goal.direction === 'forward' || goal.direction === 'back')) {
+      const imuDelta = typeof baseYawDeg === 'number'
+        && yaw?.available !== false
+        && typeof yaw?.degrees === 'number' && Number.isFinite(yaw.degrees)
+        && (!baseYawRef || !yaw.referenceId || yaw.referenceId === baseYawRef)
+        ? wrapSignedAngleDeg(yaw.degrees - baseYawDeg)
+        : null
+      const odomDelta = typeof baseHeadingDeg === 'number'
+        && pos?.available !== false
+        && typeof pos?.headingDegrees === 'number' && Number.isFinite(pos.headingDegrees)
+        && (!basePosRef || !pos.referenceId || pos.referenceId === basePosRef)
+        ? wrapSignedAngleDeg(pos.headingDegrees - baseHeadingDeg)
+        : null
+      if (imuDelta !== null && odomDelta !== null) {
+        yawDeflectionDeg = Math.abs(imuDelta) >= Math.abs(odomDelta) ? imuDelta : odomDelta
+      } else {
+        yawDeflectionDeg = imuDelta ?? odomDelta
+      }
+    }
     epsilon = 0.025
-    source = measurement.position as Record<string, any> | undefined
+    source = pos
   } else if (goal.kind === 'relativeTurn') {
     remaining = Math.abs(Number(progress.remainingDegrees))
     epsilon = 3.0
-    source = measurement.yaw as Record<string, any> | undefined
+    source = yaw
   } else if (goal.kind === 'approach') {
     remaining = goal.proximity.kind === 'metric'
       ? Math.abs(Number(progress.proximity) - goal.proximity.metres)
@@ -97,27 +187,63 @@ export function trackLocomotionProgress(
     return {}
   }
 
+  const anchorFields = {
+    ...(typeof baseHeadingDeg === 'number' ? { initialHeadingDeg: baseHeadingDeg } : {}),
+    ...(typeof baseX === 'number' ? { initialXMetres: baseX } : {}),
+    ...(typeof baseY === 'number' ? { initialYMetres: baseY } : {}),
+    ...(basePosRef ? { initialPosReferenceId: basePosRef } : {}),
+    ...(typeof baseYawDeg === 'number' ? { initialYawDeg: baseYawDeg } : {}),
+    ...(baseYawRef ? { initialYawReferenceId: baseYawRef } : {}),
+  }
+
   const sampleKey = String(source?.frameId ?? source?.frameCounter ?? source?.timestampUs ?? source?.observedAt ?? '')
-  if (!sampleKey || !Number.isFinite(remaining)) return { tracker: previous }
+  if (!sampleKey || !Number.isFinite(remaining)) {
+    if (yawDeflectionDeg !== null && Math.abs(yawDeflectionDeg) > MAX_STRAIGHT_WALK_YAW_DEFLECTION_DEG) {
+      const sign = yawDeflectionDeg >= 0 ? '+' : ''
+      return {
+        tracker: previous,
+        stalledReason: `Locomotion halted: uncommanded yaw deflection of ${sign}${yawDeflectionDeg.toFixed(1)}° exceeded ${MAX_STRAIGHT_WALK_YAW_DEFLECTION_DEG}° straight-walk limit (obstructed or externally moved)`,
+      }
+    }
+    return { tracker: previous }
+  }
   const parsedSampleMs = Date.parse(String(source?.observedAt ?? ''))
   const sampleMs = Number.isFinite(parsedSampleMs) ? parsedSampleMs : nowMs
 
+  if (yawDeflectionDeg !== null && Math.abs(yawDeflectionDeg) > MAX_STRAIGHT_WALK_YAW_DEFLECTION_DEG) {
+    const sign = yawDeflectionDeg >= 0 ? '+' : ''
+    const clearance = progress.clearance as DepthSpatialClearance | undefined
+    const clearanceNote = clearance ? `; suggestedTurn=${clearance.openTurnDirection}` : ''
+    return {
+      tracker: {
+        bestRemaining: previous ? Math.min(previous.bestRemaining, remaining) : remaining,
+        lastSampleKey: sampleKey,
+        stalledSamples: (previous?.stalledSamples ?? 0) + 1,
+        startedAtMs: previous?.startedAtMs ?? sampleMs,
+        ...anchorFields,
+      },
+      stalledReason: `Locomotion halted: uncommanded yaw deflection of ${sign}${yawDeflectionDeg.toFixed(1)}° exceeded ${MAX_STRAIGHT_WALK_YAW_DEFLECTION_DEG}° straight-walk limit (obstructed or externally moved${clearanceNote})`,
+    }
+  }
+
   if (!previous) {
-    return { tracker: { bestRemaining: remaining, lastSampleKey: sampleKey, stalledSamples: 0, startedAtMs: sampleMs } }
+    return { tracker: { bestRemaining: remaining, lastSampleKey: sampleKey, stalledSamples: 0, startedAtMs: sampleMs, ...anchorFields } }
   }
   if (sampleKey === previous.lastSampleKey) {
     return { tracker: previous }
   }
-  if (remaining <= previous.bestRemaining - epsilon) {
-    return { tracker: { bestRemaining: remaining, lastSampleKey: sampleKey, stalledSamples: 0, startedAtMs: sampleMs } }
+  const allowProgressReset = yawDeflectionDeg === null || Math.abs(yawDeflectionDeg) <= MAX_PROGRESS_RESET_YAW_TWIST_DEG
+  if (allowProgressReset && remaining <= previous.bestRemaining - epsilon) {
+    return { tracker: { bestRemaining: remaining, lastSampleKey: sampleKey, stalledSamples: 0, startedAtMs: sampleMs, ...anchorFields } }
   }
 
   const stalledSamples = previous.stalledSamples + 1
   const tracker: LocomotionStallTracker = {
-    bestRemaining: Math.min(previous.bestRemaining, remaining),
+    bestRemaining: allowProgressReset ? Math.min(previous.bestRemaining, remaining) : previous.bestRemaining,
     lastSampleKey: sampleKey,
     stalledSamples,
     startedAtMs: previous.startedAtMs,
+    ...anchorFields,
   }
   const elapsedMs = Math.max(nowMs, sampleMs) - previous.startedAtMs
   if (stalledSamples >= 4 && elapsedMs >= 3_500) {

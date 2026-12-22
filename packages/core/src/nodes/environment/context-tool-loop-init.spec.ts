@@ -148,3 +148,66 @@ test('executeToolLoopContextInit isolates rolling dialoguePrefix and recentInner
     'Prior-body experiences recalled via episodic memory must remain accessible',
   );
 });
+
+test('empty non-human turn never masquerades as origin="human" / speaker="Greg" and skips tool-loop initialization cleanly', async () => {
+  await import('../../nodes/index.js');
+  const { environmentEventRequestNode } = await import('./body-event.node.js');
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js');
+
+  const obs = {
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'ainekio-01',
+    timestamp: '2026-12-22T20:50:38.000Z',
+    capabilities: { actions: ['move', 'stop'] },
+    feedback: [{
+      id: 'fb-orphan',
+      timestamp: '2026-12-22T20:50:38.000Z',
+      type: 'completed',
+      message: 'stop',
+      actionId: 'qual-p4-hold-stop-b4fb33',
+    }],
+  };
+
+  const turnOut = await environmentEventRequestNode.execute(
+    {},
+    { username: 'Ainekio', cognitiveMode: 'environment', userMessage: '', environmentObservation: obs } as any,
+    { saveToBuffer: true },
+  );
+  assert.equal(turnOut.origin, 'none');
+  assert.equal(turnOut.isHuman, false);
+  assert.equal(turnOut.message, '');
+
+  const initOut = await executeToolLoopContextInit(
+    {
+      origin: turnOut.origin,
+      isHuman: turnOut.isHuman,
+      instruction: turnOut.message,
+      observation: obs,
+      conversationHistory: [
+        { role: 'user', content: "There's a line behind you." },
+        { role: 'assistant', content: 'Next customer at the DMV counter!' },
+      ],
+    },
+    { username: 'Ainekio', cognitiveMode: 'environment', sessionId: 'ainekio-01', currentTime: '2026-12-22T20:50:38.000Z' },
+  );
+  assert.equal(initOut.messages, null);
+  assert.equal(initOut.loopMessages, null);
+  assert.equal(initOut.context.origin, 'none');
+  assert.equal(initOut.context.skipped, true);
+
+  const dispOut = await embodiedToolDispatchNode.execute(
+    {
+      origin: turnOut.origin,
+      instruction: turnOut.message,
+      initialMessages: initOut.loopMessages,
+      sessionId: 'ainekio-01',
+      observation: obs,
+    },
+    { username: 'Ainekio', cognitiveMode: 'environment', sessionId: 'ainekio-01' } as any,
+    {},
+  );
+  assert.equal(dispOut.dispatchState, null);
+  assert.equal(dispOut.hasSpeech, false);
+  assert.equal(dispOut.hasInnerThoughts, false);
+});

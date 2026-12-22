@@ -385,15 +385,31 @@ function observationFeedbackNeedsCognition(
   }
   if (actionIds.size === 0) return true;
   const queueManager = getQueueManager();
+  const unmatchedActionIds: string[] = [];
   for (const candidateActionId of actionIds) {
     const parentWork = queueManager.findTask(task => task.type === 'environment_command'
       && (task.input.id === candidateActionId || (!task.input.id && task.id === candidateActionId)));
-    if (!parentWork) return true;
+    if (!parentWork) {
+      unmatchedActionIds.push(candidateActionId);
+      continue;
+    }
     if (parentWork.durable) return true;
     const inputMetadata = isPlainObject(parentWork.input?.metadata)
       ? parentWork.input.metadata as Record<string, unknown>
       : null;
     if (inputMetadata && isPlainObject(inputMetadata.robotObserver)) return true;
+  }
+  if (unmatchedActionIds.length > 0) {
+    console.warn(
+      `[Environment Bridge] Ignoring unmatched external action receipt(s) on session ${observation.sessionId}: ${unmatchedActionIds.join(', ')}`,
+    );
+    audit({
+      level: 'warn',
+      category: 'action',
+      event: 'unmatched_environment_action_receipt_ignored',
+      actor: 'environment-bridge',
+      details: { sessionId: observation.sessionId, actionIds: unmatchedActionIds },
+    });
   }
   return false;
 }

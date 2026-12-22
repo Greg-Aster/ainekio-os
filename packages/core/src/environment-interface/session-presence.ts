@@ -473,6 +473,20 @@ export function publishEnvironmentObservation(
   const recorded = persistEnvironmentObservation(observation);
   const bridgeObservation = recorded.observation;
   const actionContext = getEnvironmentActionContext(bridgeObservation);
+  const hasActionFeedback = Boolean(actionId || bridgeObservation.feedback?.length);
+  const hasStimulus = Boolean(
+    hasUserInput
+    || bridgeObservation.visual
+    || bridgeObservation.visuals?.length
+    || bridgeObservation.state?.bodyEvent
+    || bridgeObservation.metadata?.perceptionEvent
+    || isRecord(bridgeObservation.metadata?.robotObserver)
+    || isRecord(actionContext?.robotObserver),
+  );
+  if (hasActionFeedback && !parentWork && !hasStimulus) {
+    console.warn(`[Environment Bridge] Dropping unmatched action receipt without stimulus: ${actionId ?? bridgeObservation.id ?? bridgeObservation.sessionId}`);
+    return { summary: recorded.summary, workId: '' };
+  }
   const observerTriggerSource = isRecord(bridgeObservation.metadata?.robotObserver)
     ? bridgeObservation.metadata.robotObserver.triggerSource
     : undefined;

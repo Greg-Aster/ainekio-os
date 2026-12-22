@@ -316,3 +316,44 @@ test('cross-reconnect body_event with changed sessionId is deduplicated by (robo
   const voiceTask = getQueueManager().getTask((voiceRes.data as any).workId)
   assert.equal(voiceTask?.priority, 'critical')
 })
+
+test('unmatched external action receipts (qual-p4-hold-stop-b4fb33) remain state-only and never enqueue phantom environment.observation cognition', async () => {
+  const { publishEnvironmentObservation } = await import('../../environment-interface/store.js')
+  const manager = getQueueManager()
+  const beforeCount = manager.getAllTasks().filter(t => t.type === 'environment_observation').length
+  const ts = new Date().toISOString()
+  const orphanReceiptObs: any = {
+    id: '32525dfc-b4c1-4d2c-b6ae-d688b746b332',
+    sessionId: 'ainekio-01',
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    timestamp: ts,
+    capabilities: { actions: ['stop', 'move'] },
+    metadata: { actionId: 'qual-p4-hold-stop-b4fb33' },
+    feedback: [{
+      id: 'ainekio-result-qual-p4-hold-stop-b4fb33-completed',
+      timestamp: ts,
+      type: 'completed',
+      message: 'stop',
+      actionId: 'qual-p4-hold-stop-b4fb33',
+      data: { command: 'stop' },
+    }],
+  }
+
+  assert.equal(environmentObservationNeedsCognition(orphanReceiptObs), false)
+  const bridgeRes = await handleEnvironmentBridgeObservation({
+    body: orphanReceiptObs,
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(bridgeRes.status, 200)
+  assert.equal((bridgeRes.data as any).graphQueued, false)
+  assert.equal((bridgeRes.data as any).reason, 'state_only_observation')
+
+  const directPublish = publishEnvironmentObservation(orphanReceiptObs, { username: 'fixture', graph: 'environment' })
+  assert.equal(directPublish.workId, '')
+  assert.equal(
+    manager.getAllTasks().filter(t => t.type === 'environment_observation').length,
+    beforeCount,
+    'Unmatched external action receipt must never enqueue an environment_observation task',
+  )
+})

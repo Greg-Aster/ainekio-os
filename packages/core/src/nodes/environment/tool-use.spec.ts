@@ -411,7 +411,7 @@ for (const scenario of [
           instruction,
           userMessage: '',
           sessionId: 'fixture-body',
-          allowMemoryWrites: false,
+          allowMemoryWrites: true,
           recordPersonaMemory: false,
           robotOperatorContext: {
             plannerDecision,
@@ -4509,4 +4509,160 @@ test('DEFAULT_TOOL_LOOP_SYSTEM_PROMPT and EMBODIED_NATIVE_TOOLS clarify physical
   assert.equal(dslExtracted.intent, undefined)
   assert.equal(dslExtracted.dsl, 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4')
   assert.equal(dslExtracted.freeFormDescription, 'kneading biscuits')
+})
+
+test('embodied_tool_wait validates freshPerception visual TTL at receipt arrival (event.createdAt) so slow parallel MoGe-2 depthDemand never falsely marks a fresh JPEG visual_unavailable', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const {
+    recordEnvironmentObservation,
+    setEnvironmentBridgeEnabled,
+    subscribeEnvironmentActions,
+  } = await import('../../environment-interface/store.js')
+
+  const sessionId = 'p4-ttl-race-fix'
+  setEnvironmentBridgeEnabled(true)
+  const unsubscribe = subscribeEnvironmentActions(sessionId, () => {})
+  try {
+    // Capture occurred 15 seconds ago in wall-clock time because parallel MoGe-2 cold load took 15s,
+    // while freshPerception work_result arrived 420ms after capture (well inside the 2.5s expiresAt TTL).
+    const baseCaptureMs = Date.now() - 15_000
+    const capturedIso = new Date(baseCaptureMs).toISOString()
+    const expiresIso = new Date(baseCaptureMs + 2_500).toISOString()
+    const freshReceiptAtMs = baseCaptureMs + 420
+    const depthReceiptAtMs = baseCaptureMs + 14_500
+    const validTinyJpeg = 'data:image/jpeg;base64,/9j/2gAA/9k='
+    const frameId = 'ainekio-camera-a40fa315-ainekio-p4-e6ebe5-5-35'
+
+    const obs: any = {
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      sessionId,
+      timestamp: new Date().toISOString(),
+      capabilities: { actions: ['move', 'stop', 'captureImage'], visual: true },
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, cameraReady: true, robotId: 'ainekio-p4-e6ebe5' },
+        activeMovementUpdates: { gatewayInstance: 'a40fa315' },
+        gateway: { robots: { 'ainekio-p4-e6ebe5': { epoch: 5, connection_state: 'online' } } },
+      },
+    }
+    recordEnvironmentObservation(obs)
+
+    const retainedFrames = new Map<string, any>()
+    const dispatches: any[] = []
+    const execCtx: any = {
+      executionId: 'exec-ttl-race',
+      occurrenceId: 'occ-ttl-race',
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: (frames: any[]) => {
+        for (const f of frames) if (f?.id) retainedFrames.set(f.id, f)
+      },
+      frame: (id: string) => retainedFrames.get(id) ?? null,
+      dispatch: (intent: any) => {
+        const effectId = `eff-ttl-${dispatches.length + 1}`
+        dispatches.push({ effectId, ...intent })
+        return { effectId }
+      },
+    }
+
+    const disp = await embodiedToolDispatchNode.execute(
+      {
+        toolCalls: [{
+          id: 'tc_boot_inspect',
+          type: 'function',
+          function: { name: 'sense_environment', arguments: JSON.stringify({ inspect_frame: true, curiosity_sectors: true }) },
+        }],
+        sessionId,
+        observation: obs,
+        origin: 'body_event',
+        supportsImages: true,
+      },
+      { username: 'ttl-owner', sessionId, graphExecution: execCtx } as any,
+      {},
+    )
+    const freshDisp = dispatches.find(d => d.payload?.input?.vision?.operation === 'freshPerception')
+    const depthDisp = dispatches.find(d => d.payload?.input?.vision?.operation === 'depthDemand')
+    assert.ok(freshDisp && depthDisp)
+
+    const waitRes = await embodiedToolWaitNode.execute(
+      { dispatchState: disp.dispatchState },
+      {
+        username: 'ttl-owner',
+        sessionId,
+        graphExecution: {
+          ...execCtx,
+          pendingEvents: () => [],
+          waitForEvent: () => { throw new Error('unexpected wait') },
+          events: () => [
+            {
+              eventId: 'ev-fresh',
+              kind: 'work_result',
+              createdAt: freshReceiptAtMs,
+              payload: {
+                effectId: freshDisp.effectId,
+                result: {
+                  state: 'completed',
+                  result: {
+                    vision: {
+                      operation: 'freshPerception',
+                      frameId,
+                      perception: {
+                        version: 1,
+                        gatewayInstance: 'a40fa315',
+                        robotId: 'ainekio-p4-e6ebe5',
+                        epoch: 5,
+                        frameCounter: 35,
+                        timeBasis: 'gateway_receipt',
+                        observedAt: capturedIso,
+                        expiresAt: expiresIso,
+                        backend: 'rtdetrv2+sface',
+                        model: 'person-identity',
+                        summary: '0 people',
+                        objects: [],
+                        uncertainties: [],
+                      },
+                    },
+                    visual: {
+                      id: frameId,
+                      timestamp: capturedIso,
+                      mimeType: 'image/jpeg',
+                      dataUrl: validTinyJpeg,
+                      source: 'robot-camera',
+                    },
+                  },
+                },
+              },
+            },
+            {
+              eventId: 'ev-depth',
+              kind: 'work_result',
+              createdAt: depthReceiptAtMs,
+              payload: {
+                effectId: depthDisp.effectId,
+                result: {
+                  state: 'completed',
+                  result: { vision: { operation: 'depthDemand', enabled: true } },
+                },
+              },
+            },
+          ],
+        },
+      } as any,
+      {},
+    )
+
+    const toolMsg = (waitRes.messages as any[]).find(m => m.role === 'tool' && m.tool_call_id === 'tc_boot_inspect')
+    assert.ok(toolMsg)
+    const textBlock = Array.isArray(toolMsg.content)
+      ? toolMsg.content.find((part: any) => part.type === 'text')?.text
+      : toolMsg.content
+    const parsed = JSON.parse(String(textBlock))
+    assert.equal(parsed.frame_id, frameId)
+    assert.equal(parsed.visual_unavailable, undefined, 'Fresh JPEG at receipt time must not expire during parallel MoGe-2 cold load')
+    assert.equal(retainedFrames.get(frameId)?.dataUrl, validTinyJpeg)
+  } finally {
+    unsubscribe()
+  }
 })

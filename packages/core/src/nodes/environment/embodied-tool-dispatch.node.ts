@@ -790,6 +790,10 @@ export const embodiedToolDispatchNode = defineNode({
   async execute(inputs, context) {
     context.abortSignal?.throwIfAborted();
     const prior = isRecord(inputs.loopState) ? inputs.loopState as unknown as EmbodiedLoopStateWithObstructions : null;
+    if (!prior && (inputs.origin === 'none' || (!Array.isArray(inputs.initialMessages) && !inputs.response && !Array.isArray(inputs.toolCalls)))) {
+      return { dispatchState: null, hasSpeech: false, hasConversationSpeech: false, hasInnerThoughts: false,
+        innerEntries: [], speechText: '', innerSpeechText: '', sessionId: typeof inputs.sessionId === 'string' ? inputs.sessionId : '' };
+    }
     const origin: EmbodiedTurnOrigin = prior?.origin
       ?? (inputs.origin === 'autonomy' || inputs.origin === 'body_event' ? inputs.origin : 'human');
     const instruction = prior?.instruction

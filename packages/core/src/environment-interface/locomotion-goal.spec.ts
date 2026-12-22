@@ -844,3 +844,164 @@ test('P1B: egocentricObstacleRing blind-spot protection halts forward, reverse, 
   assert.equal(wrappedRightHazard.arc, 'right_flank')
   assert.equal(wrappedRightHazard.centerBearingDeg, -60)
 })
+
+test('261e0411 incident replay: IMU-leveled spatial clearance + foot-support ground plane halts low-wide box before 0.30m and trackLocomotionProgress halts >40° rotational-slip yaw twist', () => {
+  const walkGoal = normalizeLocomotionGoal({ kind: 'distance', direction: 'forward', metres: 1.5, tolerance: 0.08 })
+  const K = [[319.24627685546875, 0, 320], [0, 319.24627685546875, 240], [0, 0, 1]]
+  const T = [[0, 0, 1, 0.10502882385], [-1, 0, 0, 0], [0, -1, 0, -0.01390969849], [0, 0, 0, 1]]
+  const allTrue = new Array<boolean>(64).fill(true)
+
+  // 1. Verbatim recorded fc=173 & fc=199 low-box frames from ainekio-p4-e6ebe5 (previously 0.304m and 0.321m -> missed <0.30m cutoff)
+  const fc173Pos: any = {
+    available: true,
+    source: 'moge2-imu-landmark-odometry',
+    robotId: 'ainekio-p4-e6ebe5',
+    referenceId: 'fbee8e7ff70a43bb9ec6503995a5ad86',
+    frameCounter: 173,
+    frameId: 'ainekio-camera-a40fa315-ainekio-p4-e6ebe5-5-173',
+    observedAt: '2026-12-22T20:52:26.942530+00:00',
+    expiresAt: '2026-12-22T20:52:29.442530+00:00',
+    xMetres: 1.1253,
+    yMetres: -0.1778,
+    headingDegrees: -9.883,
+    attitude: { available: true, orientation_wxyz: [0.961629, 0.077922, 0.100165, -0.243239] },
+    depthSpatial: {
+      schema: 'ainekio-depth-grid-v1',
+      available: true,
+      rows: 8,
+      columns: 8,
+      imageSize: [640, 480],
+      cameraMatrix: K,
+      cameraToBody: T,
+      values: [2.6296, 2.8123, 2.7421, 2.5238, 2.4606, 2.0813, 2.0621, 2.0891, 3.3129, 4.2984, 4.4494, 3.8856, 3.0994, 1.8686, 2.118, 2.1164, 3.4306, 5.2807, 5.4332, 6.5484, 2.4571, 1.9624, 1.8101, 2.1381, 0.8844, 0.7774, 0.7481, 0.7698, 0.7153, 0.6673, 0.6369, 0.6237, 0.422, 0.4174, 0.4234, 0.4301, 0.4288, 0.4266, 0.4228, 0.427, 0.359, 0.3576, 0.3606, 0.3654, 0.3679, 0.3686, 0.3708, 0.3718, 0.3272, 0.3234, 0.3288, 0.3371, 0.3414, 0.3444, 0.3457, 0.3471, 0.3086, 0.3083, 0.3143, 0.3225, 0.3275, 0.3315, 0.3327, 0.3372],
+      valid: allTrue,
+      cellMinValues: [2.2493, 2.3271, 2.2257, 2.133, 1.7164, 1.6322, 1.7435, 1.9083, 2.2164, 3.3355, 3.0112, 2.9533, 1.7686, 1.6875, 1.2959, 1.2722, 1.9827, 3.1704, 3.063, 3.1548, 1.845, 1.3603, 1.3539, 1.2716, 0.487, 0.483, 0.4851, 0.4977, 0.4932, 0.4866, 0.4785, 0.4762, 0.3849, 0.3833, 0.3849, 0.3912, 0.3902, 0.3898, 0.3891, 0.3913, 0.3394, 0.3383, 0.3396, 0.3451, 0.3536, 0.355, 0.3547, 0.3561, 0.3142, 0.3143, 0.3163, 0.3244, 0.3316, 0.3362, 0.3376, 0.3394, 0.2991, 0.301, 0.3039, 0.3113, 0.3185, 0.3251, 0.3267, 0.3308],
+      cellMinValid: allTrue,
+      cellMinPixels: [[0, 0], [159, 0], [239, 0], [319, 0], [399, 5], [464, 0], [480, 59], [639, 0], [0, 105], [80, 60], [210, 60], [319, 60], [399, 60], [464, 60], [559, 90], [589, 116], [0, 179], [141, 179], [220, 153], [240, 168], [399, 120], [467, 176], [496, 136], [594, 120], [79, 239], [147, 239], [160, 239], [319, 239], [399, 239], [479, 239], [559, 239], [572, 239], [79, 299], [131, 299], [160, 299], [240, 299], [371, 299], [478, 299], [492, 299], [560, 299], [10, 359], [111, 359], [160, 359], [240, 359], [320, 359], [454, 359], [493, 359], [582, 359], [0, 419], [99, 419], [160, 419], [240, 419], [320, 419], [400, 419], [523, 419], [560, 419], [1, 479], [89, 479], [160, 479], [240, 479], [320, 479], [400, 479], [480, 479], [569, 479]],
+    },
+  }
+  const fc173Clearance = summarizeDepthSpatialClearance(fc173Pos)!
+  assert.ok(fc173Clearance.nearFloorMetres !== null && fc173Clearance.nearFloorMetres < 0.30, `fc=173 expected <0.30m nearFloorMetres, got ${fc173Clearance.nearFloorMetres}`)
+  const fc173Eval = evaluateLocomotionGoal(
+    walkGoal,
+    { position: fc173Pos },
+    { position: { ...fc173Pos, xMetres: 1.0, yMetres: -0.18 } },
+    Date.parse(fc173Pos.observedAt) + 50,
+  )
+  assert.equal(fc173Eval.forward, 0)
+  assert.match(fc173Eval.reason!, /Forward path blocked at 0\.25m/)
+
+  const fc199Pos: any = {
+    ...fc173Pos,
+    frameCounter: 199,
+    frameId: 'ainekio-camera-a40fa315-ainekio-p4-e6ebe5-5-199',
+    observedAt: '2026-12-22T20:52:48.054300+00:00',
+    expiresAt: '2026-12-22T20:52:50.554300+00:00',
+    xMetres: 1.8609,
+    yMetres: -0.0226,
+    headingDegrees: 33.7,
+    attitude: { available: true, orientation_wxyz: [0.983807, 0.043715, 0.112844, 0.13221] },
+    depthSpatial: {
+      ...fc173Pos.depthSpatial,
+      values: [0.8366, 1.4003, 1.6513, 1.6305, 1.4501, 1.6345, 1.1443, 0.8848, 0.9107, 1.4142, 1.2145, 2.1291, 1.985, 2.024, 1.1859, 0.9349, 0.7743, 1.2467, 1.2532, 2.0546, 2.6372, 2.6878, 1.2983, 1.0184, 0.7643, 0.9498, 1.265, 1.8907, 2.7882, 2.4477, 1.2683, 0.9537, 0.6787, 0.6742, 0.6893, 0.6622, 0.6256, 0.5908, 0.5609, 0.5289, 0.5161, 0.5102, 0.5033, 0.487, 0.4702, 0.4511, 0.4338, 0.4192, 0.4383, 0.4312, 0.4209, 0.4091, 0.3964, 0.3825, 0.373, 0.3606, 0.3893, 0.3809, 0.3705, 0.3608, 0.351, 0.3427, 0.3329, 0.3232],
+      cellMinValues: [0.7461, 1.1078, 1.4442, 1.3531, 1.2895, 1.3068, 1.0154, 0.7837, 0.7281, 1.1115, 1.2017, 1.7454, 1.663, 1.6667, 1.0488, 0.8386, 0.7023, 0.8413, 1.2252, 1.3843, 2.186, 1.831, 1.1233, 0.941, 0.6985, 0.8404, 0.9428, 0.8819, 0.8075, 0.7401, 0.6707, 0.6096, 0.5788, 0.5787, 0.5703, 0.543, 0.517, 0.4965, 0.4744, 0.4573, 0.4685, 0.4603, 0.4536, 0.4371, 0.4225, 0.4068, 0.394, 0.3831, 0.4104, 0.3997, 0.3881, 0.3783, 0.3646, 0.3559, 0.3473, 0.3367, 0.3648, 0.3555, 0.3448, 0.3366, 0.3282, 0.3213, 0.3128, 0.3016],
+      cellMinPixels: [[0, 59], [80, 0], [160, 0], [319, 0], [362, 0], [401, 0], [559, 35], [639, 38], [0, 119], [80, 60], [192, 94], [319, 60], [384, 60], [400, 60], [559, 60], [639, 60], [0, 179], [80, 179], [189, 120], [240, 171], [320, 179], [479, 160], [559, 120], [639, 120], [0, 187], [80, 187], [160, 239], [319, 239], [399, 239], [479, 239], [559, 239], [639, 239], [0, 299], [124, 299], [239, 299], [319, 299], [399, 299], [479, 299], [559, 299], [639, 299], [0, 359], [159, 359], [239, 359], [319, 359], [399, 359], [479, 359], [559, 359], [639, 359], [79, 419], [159, 419], [239, 419], [319, 419], [399, 419], [479, 419], [559, 419], [639, 419], [1, 479], [159, 479], [239, 479], [319, 479], [399, 479], [479, 479], [558, 479], [639, 479]],
+    },
+  }
+  const fc199Eval = evaluateLocomotionGoal(
+    walkGoal,
+    { position: fc199Pos },
+    { position: { ...fc199Pos, xMetres: 1.5945, yMetres: -0.1845, headingDegrees: -9.13 } },
+    Date.parse(fc199Pos.observedAt) + 50,
+  )
+  assert.equal(fc199Eval.forward, 0)
+  assert.match(fc199Eval.reason!, /Forward path blocked at 0\.26m/)
+
+  // 2. Wide low box spanning ALL 8 columns (c=0..7) in rows 5..7 at 0.24m forward range (5 cm tall box top at zBody = -0.065m above -0.115m foot plane):
+  //    Previously computeRowFloorBaseline fit its 25th-percentile baseline to the box itself (nearFloorMetres = null)!
+  const wideBoxVals: number[] = []
+  const wideBoxPxs: Array<[number, number]> = []
+  for (let r = 0; r < 8; r += 1) {
+    for (let c = 0; c < 8; c += 1) {
+      const u = ((c + 0.5) / 8) * 640
+      const v = ((r + 0.5) / 8) * 480
+      wideBoxPxs.push([u, v])
+      if (r >= 5) {
+        // Flat top of a 5 cm tall wide box (zBody = -0.065m -> yCam = 0.0511m -> zOpt = yCam * fy / (v - cy), clamped to [0.18, 0.27])
+        const zOpt = Math.max(0.18, Math.min(0.27, (0.0511 * 319.24627685546875) / (v - 240)))
+        wideBoxVals.push(zOpt)
+      } else {
+        wideBoxVals.push(2.20)
+      }
+    }
+  }
+  const wideBoxPos: any = {
+    ...fc173Pos,
+    attitude: { available: true, orientation_wxyz: [1, 0, 0, 0] },
+    depthSpatial: {
+      schema: 'ainekio-depth-grid-v1',
+      available: true,
+      rows: 8,
+      columns: 8,
+      imageSize: [640, 480],
+      cameraMatrix: K,
+      cameraToBody: T,
+      values: wideBoxVals,
+      valid: allTrue,
+      cellMinValues: wideBoxVals,
+      cellMinValid: allTrue,
+      cellMinPixels: wideBoxPxs,
+    },
+  }
+  const wideBoxClearance = summarizeDepthSpatialClearance(wideBoxPos)!
+  assert.ok(wideBoxClearance.nearFloorMetres !== null && wideBoxClearance.nearFloorMetres < 0.30,
+    `8-column wide low box above foot-support ground plane must not become its own floor baseline; got ${wideBoxClearance.nearFloorMetres}`)
+
+  // 3. Verbatim 261e0411 rotational-slip trajectory (fc=191 -> fc=196 -> fc=198):
+  //    Visual odometry drifted xMetres 1.5945 -> 1.7687 -> 1.8841 while body twisted yaw -28.249° -> +0.833° -> +20.326° (+48.6° twist).
+  const initial261: EnvironmentLocomotionMeasurement = {
+    position: {
+      available: true,
+      source: 'moge2-imu-landmark-odometry',
+      robotId: 'ainekio-p4-e6ebe5',
+      referenceId: 'fbee8e7ff70a43bb9ec6503995a5ad86',
+      frameCounter: 191,
+      frameId: 'fc-191',
+      observedAt: '2026-12-22T20:52:40.636Z',
+      xMetres: 1.5945,
+      yMetres: -0.1845,
+      headingDegrees: -9.13,
+      uncertaintyMetres: null,
+    } as any,
+    yaw: {
+      available: true,
+      source: 'body-imu',
+      robotId: 'ainekio-p4-e6ebe5',
+      referenceId: 'yaw-ref-5',
+      degrees: -28.249,
+      uncertaintyDegrees: null,
+      observedAt: '2026-12-22T20:52:40.636Z',
+    },
+  }
+  const eval191 = evaluateLocomotionGoal(walkGoal, initial261, initial261, Date.parse('2026-12-22T20:52:40.700Z'))
+  let stall = trackLocomotionProgress(walkGoal, eval191.progress, initial261, undefined, Date.parse('2026-12-22T20:52:40.700Z'), initial261, 'walk')
+  assert.equal(stall.stalledReason, undefined)
+
+  // At fc=196 (+29.1° yaw twist, >20°), apparent xMetres drift (1.5945 -> 1.7687) must NOT reset stalledSamples to 0
+  const meas196: EnvironmentLocomotionMeasurement = {
+    position: { ...initial261.position!, frameCounter: 196, frameId: 'fc-196', observedAt: '2026-12-22T20:52:44.917Z', xMetres: 1.7687, yMetres: -0.1873, headingDegrees: -3.178 } as any,
+    yaw: { ...initial261.yaw!, degrees: 0.833, observedAt: '2026-12-22T20:52:44.917Z' },
+  }
+  const eval196 = evaluateLocomotionGoal(walkGoal, meas196, initial261, Date.parse('2026-12-22T20:52:44.950Z'))
+  stall = trackLocomotionProgress(walkGoal, eval196.progress, meas196, stall.tracker, Date.parse('2026-12-22T20:52:44.950Z'), initial261, 'walk')
+  assert.equal(stall.tracker?.stalledSamples, 1, 'Rotational slip during >20° yaw twist must not reset progress stall counter')
+
+  // At fc=198 (+48.6° yaw twist, >40°), straight walk halts immediately with uncommanded yaw deflection
+  const meas198: EnvironmentLocomotionMeasurement = {
+    position: { ...initial261.position!, frameCounter: 198, frameId: 'fc-198', observedAt: '2026-12-22T20:52:46.945Z', xMetres: 1.8841, yMetres: -0.1333, headingDegrees: 23.28 } as any,
+    yaw: { ...initial261.yaw!, degrees: 20.326, observedAt: '2026-12-22T20:52:46.945Z' },
+  }
+  const eval198 = evaluateLocomotionGoal(walkGoal, meas198, initial261, Date.parse('2026-12-22T20:52:47.000Z'))
+  stall = trackLocomotionProgress(walkGoal, eval198.progress, meas198, stall.tracker, Date.parse('2026-12-22T20:52:47.000Z'), initial261, 'walk')
+  assert.match(stall.stalledReason!, /uncommanded yaw deflection of \+48\.6° exceeded 40° straight-walk limit/)
+})

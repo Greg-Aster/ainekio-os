@@ -220,15 +220,15 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     };
   }
 
-  const isGuestSession = context.userRole === 'guest'
-    || username.toLowerCase() === 'guest'
-    || (context.cognitiveMode === 'emulation' && context.allowMemoryWrites === false);
-  if (isGuestSession) {
+  const isGuestSession = context.userRole === 'guest' || username.toLowerCase() === 'guest';
+  if (isGuestSession || context.allowMemoryWrites === false) {
     return {
       persisted: false,
       skipped: true,
       entries: [],
-      reason: 'Guest sessions are read-only',
+      reason: isGuestSession || context.cognitiveMode === 'emulation'
+        ? 'Guest sessions are read-only'
+        : 'Memory writes disabled for read-only execution',
       response: assistantResponse,
       responseBufferId: inputs.responseBufferId || '',
       passthrough,
