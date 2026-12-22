@@ -62,6 +62,9 @@ export const ModelRouterNode: NodeDefinition = defineNode({
       : (typeof properties?.reasoningEffort === 'string' && properties.reasoningEffort.trim()
         ? properties.reasoningEffort.trim()
         : undefined);
+    const zeroThinkingPrefill = typeof inputs.zeroThinkingPrefill === 'boolean'
+      ? inputs.zeroThinkingPrefill
+      : (typeof properties?.zeroThinkingPrefill === 'boolean' ? properties.zeroThinkingPrefill : undefined);
 
     const invokeModel = () => callLLM({
       role,
@@ -76,6 +79,7 @@ export const ModelRouterNode: NodeDefinition = defineNode({
         ...(cachePrompt !== undefined ? { cachePrompt } : {}),
         enableThinking,
         ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(zeroThinkingPrefill !== undefined ? { zeroThinkingPrefill } : {}),
         maxTokens: properties?.maxTokens ?? 2048,
         repeatPenalty: properties?.repeatPenalty ?? 1.15,
         temperature: properties?.temperature ?? 0.7,

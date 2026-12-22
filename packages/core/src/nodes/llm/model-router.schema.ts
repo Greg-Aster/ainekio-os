@@ -19,6 +19,7 @@ export const modelRouterDefinition: Omit<NodeDefinition, 'execute' | 'color' | '
     { name: 'precomputedResponse', type: 'string', optional: true, description: 'Exact deterministic output that bypasses model inference when connected' },
     { name: 'enableThinking', type: 'boolean', optional: true, description: 'Optional reasoning override; a connection takes precedence over Reasoning.' },
     { name: 'reasoningEffort', type: 'string', optional: true, description: 'Optional reasoning effort override (for example low or high when reasoning is enabled).' },
+    { name: 'zeroThinkingPrefill', type: 'boolean', optional: true, description: 'Optional KV-cache-preserving empty-thinking prefill override when reasoning is enabled.' },
     { name: 'tools', type: 'any', optional: true, description: 'Attached native tool capabilities (Scope 4) or OpenAI-compatible tool definition array.' },
     { name: 'toolChoice', type: 'any', optional: true, description: 'Optional tool selection directive (auto, required, none, or explicit function).' },
     { name: 'parallelToolCalls', type: 'boolean', optional: true, description: 'Optional override controlling whether the model may emit multiple tool calls in one turn.' },

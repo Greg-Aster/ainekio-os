@@ -66,6 +66,7 @@ export interface RouterCallOptions {
     stream?: boolean;
     toolAccess?: 'read-only';
     reasoningEffort?: string;
+    zeroThinkingPrefill?: boolean;
     tools?: ProviderToolDefinition[];
     toolChoice?: ProviderToolChoice;
     parallelToolCalls?: boolean;
@@ -376,6 +377,9 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         ? resolved.metadata.cliProvider
         : undefined,
       reasoningEffort,
+      ...(typeof mergedOptions.zeroThinkingPrefill === 'boolean'
+        ? { zeroThinkingPrefill: mergedOptions.zeroThinkingPrefill }
+        : {}),
     };
 
     // Call unified provider bridge
