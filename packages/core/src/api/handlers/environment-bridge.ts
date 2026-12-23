@@ -20,6 +20,7 @@ import {
   dispatchEnvironmentActions,
   dispatchEnvironmentVisualReads,
   drainEnvironmentBridgeText,
+  formatCoarticulationStreamPayload,
   recordEnvironmentVisualReadResult,
   releaseEnvironmentStreamWork,
   pendingEnvironmentCancellations,
@@ -40,6 +41,7 @@ import {
   setEnvironmentBridgeEnabled,
   summarizeEnvironmentBridgeState,
   storeEnvironmentBridgeDiagnosticAudio,
+  subscribeCoarticulationSignals,
   subscribeEnvironmentActions,
   touchEnvironmentSession,
   type EnvironmentBridgeDiagnosticEvent,
@@ -1176,6 +1178,7 @@ async function* streamEnvironmentActions(
   let unsubscribe: (() => void) | undefined;
   let unsubscribeBus: (() => void) | undefined;
   let unsubscribeLocalSpeech: (() => void) | undefined;
+  let unsubscribeCoarticulation: (() => void) | undefined;
 
   const push = (event: string, data: Record<string, unknown>, claimedWorkItemIds?: string[]) => {
     if (closed) {
@@ -1205,6 +1208,8 @@ async function* streamEnvironmentActions(
     unsubscribeBus = undefined;
     unsubscribeLocalSpeech?.();
     unsubscribeLocalSpeech = undefined;
+    unsubscribeCoarticulation?.();
+    unsubscribeCoarticulation = undefined;
     const pendingUnyielded = unyieldedWorkItemIds.size > 0 ? new Set(unyieldedWorkItemIds) : undefined;
     unyieldedWorkItemIds.clear();
     queue.length = 0;
@@ -1284,6 +1289,15 @@ async function* streamEnvironmentActions(
     } catch {
       // Ignore locked profile read races on live playback notification.
     }
+  });
+  unsubscribeCoarticulation = subscribeCoarticulationSignals((sig) => {
+    if (closed) return;
+    try {
+      if (!readEnvironmentBridgeState().enabled || (sig.sessionId && sig.sessionId !== sessionId)) return;
+      const activeUser = sig.username ? (resolveEnvironmentObservationUser()?.trim() ?? '') : '';
+      if (activeUser && sig.username !== activeUser) return;
+      push('coarticulation', formatCoarticulationStreamPayload(sessionId, sig));
+    } catch {}
   });
   try {
     signal?.addEventListener('abort', close, { once: true });

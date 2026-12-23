@@ -195,8 +195,13 @@ function normalizeAction(
       throw new Error(`Invalid ${axis}: ${String(axisVal)}`);
     }
   }
-  if (action.coarticulation !== undefined && action.type !== 'requestMotion' && action.type !== 'faceExpression') {
-    throw new Error('Environment coarticulation is only valid for requestMotion and faceExpression actions');
+  if (
+    action.coarticulation !== undefined
+    && action.type !== 'requestMotion'
+    && action.type !== 'faceExpression'
+    && action.type !== 'move'
+  ) {
+    throw new Error('Environment coarticulation is only valid for requestMotion, faceExpression, and move actions');
   }
   const normalizedCoarticulation = normalizeActionCoarticulation(action.coarticulation);
   const type = action.type;

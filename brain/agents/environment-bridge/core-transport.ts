@@ -134,6 +134,44 @@ export async function postDiagnosticAudio(
   }
 }
 
+export function buildAdapterCoarticulationMessage(
+  protocolVersion: number,
+  sessionId: string,
+  latestObservation: EnvironmentObservation | undefined,
+  coart: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const utteranceId = typeof coart.utteranceId === 'string' ? coart.utteranceId.trim() : '';
+  if (!utteranceId || (coart.action !== 'expect' && coart.action !== 'cancel')) return null;
+  const bodyRecord = latestObservation?.state?.body && typeof latestObservation.state.body === 'object'
+    ? latestObservation.state.body as Record<string, unknown>
+    : null;
+  const robotId = typeof bodyRecord?.robotId === 'string' && bodyRecord.robotId.trim() ? bodyRecord.robotId.trim() : undefined;
+  const executionId = typeof coart.executionId === 'string' && coart.executionId.trim() ? coart.executionId.trim() : undefined;
+  if (coart.action === 'expect') {
+    return {
+      type: 'environment.coarticulation.expect',
+      version: protocolVersion,
+      sessionId,
+      ...(robotId ? { robotId } : {}),
+      utteranceId,
+      ...(executionId ? { executionId } : {}),
+      ...(typeof coart.beatIndex === 'number' ? { beatIndex: coart.beatIndex } : {}),
+      ...(typeof coart.afterUtteranceId === 'string' && coart.afterUtteranceId.trim() ? { afterUtteranceId: coart.afterUtteranceId.trim() } : {}),
+      ...(typeof coart.synthLeaseMs === 'number' ? { synthLeaseMs: coart.synthLeaseMs } : {}),
+    };
+  }
+  return {
+    type: 'environment.coarticulation.cancel',
+    version: protocolVersion,
+    sessionId,
+    ...(robotId ? { robotId } : {}),
+    utteranceId,
+    ...(executionId ? { executionId } : {}),
+    ...(coart.failOpen === true ? { failOpen: true } : {}),
+    ...(typeof coart.reason === 'string' && coart.reason ? { reason: coart.reason } : {}),
+  };
+}
+
 export async function consumeActionStream(
   config: BridgeConfig,
   sessionId: string,
@@ -144,6 +182,7 @@ export async function consumeActionStream(
   ready?: () => void,
   sendTextStream?: (message: Record<string, unknown>) => void,
   sendExternalSpeech?: (speech: Record<string, unknown>) => void,
+  sendCoarticulation?: (coarticulation: Record<string, unknown>) => void,
 ): Promise<void> {
   const url = new URL('/api/environment-bridge/stream', config.coreUrl);
   url.searchParams.set('sessionId', sessionId);
@@ -217,6 +256,13 @@ export async function consumeActionStream(
           const data = JSON.parse(rawData) as Record<string, unknown>;
           if (data && typeof data === 'object' && typeof data.active === 'boolean') {
             sendExternalSpeech?.(data);
+          }
+          continue;
+        }
+        if (event === 'coarticulation') {
+          const data = JSON.parse(rawData) as Record<string, unknown>;
+          if (data && typeof data === 'object' && typeof data.action === 'string' && typeof data.utteranceId === 'string') {
+            sendCoarticulation?.(data);
           }
           continue;
         }

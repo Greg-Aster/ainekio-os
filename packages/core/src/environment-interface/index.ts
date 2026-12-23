@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './coarticulation.js';
 export * from './posture-intent.js';
 export * from './body-events.js';
 export * from './store.js';

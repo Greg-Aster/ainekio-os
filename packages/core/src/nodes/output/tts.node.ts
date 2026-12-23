@@ -27,7 +27,10 @@ import {
   type TTSOutputDelivery,
 } from '../../tts/robot-speech.js';
 import { resolveEnvironmentSessionId, summarizeEnvironmentBridgeState } from '../../environment-interface/store.js';
-import type { CoarticulatedSpeechBeat } from '../../environment-interface/coarticulation.js';
+import {
+  emitCoarticulationSignal,
+  type CoarticulatedSpeechBeat,
+} from '../../environment-interface/coarticulation.js';
 import type { GraphNodeExecution } from '../../durable-execution/graph-contract.js';
 
 export type { TTSBeatDeliveryReceipt, TTSOutputDelivery } from '../../tts/robot-speech.js';
@@ -67,6 +70,7 @@ export async function deliverTTSOutput(
     utteranceId?: string;
     executionId?: string;
     beatIndex?: number;
+    afterUtteranceId?: string;
     generation?: number;
     execution?: GraphNodeExecution;
     signal?: AbortSignal;
@@ -76,36 +80,45 @@ export async function deliverTTSOutput(
   const dependencies = { ...defaultTTSOutputDependencies, ...dependencyOverrides };
   const settings = dependencies.getSettings(request.username);
   const route = settings.outputTarget;
+  const failOpenCoarticulation = (reason: string) => {
+    if (!request.utteranceId) return;
+    emitCoarticulationSignal({
+      type: 'cancel', sessionId: request.sessionId, username: request.username,
+      utteranceId: request.utteranceId, executionId: request.executionId, beatIndex: request.beatIndex,
+      failOpen: true, reason,
+    });
+  };
+  const expectCoarticulation = (targetSessionId: string | undefined) => {
+    if (!request.utteranceId || !targetSessionId || request.mode !== 'conversation') return;
+    emitCoarticulationSignal({
+      type: 'expect', sessionId: targetSessionId, username: request.username,
+      utteranceId: request.utteranceId, executionId: request.executionId,
+      beatIndex: request.beatIndex, afterUtteranceId: request.afterUtteranceId,
+    });
+  };
 
   if (!normalizeRobotSpeechText(request.text)) {
-    return {
-      accepted: false,
-      deliveryId: '',
-      route,
-      reason: 'Speech contains no speakable text',
-    };
+    const reason = 'Speech contains no speakable text';
+    failOpenCoarticulation(reason);
+    return { accepted: false, deliveryId: '', route, reason };
   }
 
   if (settings.speechDisabled) {
-    return {
-      accepted: false,
-      deliveryId: '',
-      route,
-      reason: 'Speech is disabled by the main chat speaker control',
-    };
+    const reason = 'Speech is disabled by the main chat speaker control';
+    failOpenCoarticulation(reason);
+    return { accepted: false, deliveryId: '', route, reason };
   }
 
   if (route === 'robot') {
     if (request.generation !== undefined && request.generation !== getTTSQueueState(request.username).generation) {
-      return { accepted: false, deliveryId: '', route, reason: 'Speech belongs to an interrupted user turn' };
+      const reason = 'Speech belongs to an interrupted user turn';
+      failOpenCoarticulation(reason);
+      return { accepted: false, deliveryId: '', route, reason };
     }
     if (settings.provider !== 'kokoro') {
-      return {
-        accepted: false,
-        deliveryId: '',
-        route: 'robot',
-        reason: 'Robot speech currently requires Kokoro',
-      };
+      const reason = 'Robot speech currently requires Kokoro';
+      failOpenCoarticulation(reason);
+      return { accepted: false, deliveryId: '', route: 'robot', reason };
     }
 
     try {
@@ -120,14 +133,12 @@ export async function deliverTTSOutput(
       })();
       if (request.execution) {
         if (!effectiveSessionId) {
-          return {
-            accepted: false,
-            deliveryId: '',
-            route: 'robot',
-            reason: 'The Environment Bridge robot speaker is not ready',
-          };
+          const reason = 'The Environment Bridge robot speaker is not ready';
+          failOpenCoarticulation(reason);
+          return { accepted: false, deliveryId: '', route: 'robot', reason };
         }
         request.signal?.throwIfAborted();
+        expectCoarticulation(effectiveSessionId);
         const requestId = typeof request.beatIndex === 'number' && request.beatIndex > 0
           ? `${request.execution.occurrenceId}:beat:${request.beatIndex}`
           : request.execution.occurrenceId;
@@ -142,6 +153,7 @@ export async function deliverTTSOutput(
         } });
         return { accepted: true, deliveryId: work.effectId, route: 'robot' };
       }
+      expectCoarticulation(effectiveSessionId);
       const delivery = await dependencies.renderRobot({
         username: request.username,
         text: request.text,
@@ -153,23 +165,20 @@ export async function deliverTTSOutput(
         ...(typeof request.beatIndex === 'number' ? { beatIndex: request.beatIndex } : {}),
         signal: request.signal,
       });
-      return {
-        accepted: true,
-        deliveryId: delivery.actionId,
-        route: 'robot',
-      };
+      return { accepted: true, deliveryId: delivery.actionId, route: 'robot' };
     } catch (error) {
+      failOpenCoarticulation((error as Error).message);
       if (request.execution) throw error;
-      return {
-        accepted: false,
-        deliveryId: '',
-        route: 'robot',
-        reason: (error as Error).message,
-      };
+      return { accepted: false, deliveryId: '', route: 'robot', reason: (error as Error).message };
     }
   }
 
+  const localConnectedSessionId = request.utteranceId && request.mode === 'conversation'
+    ? (resolveEnvironmentSessionId(request.sessionId, { fallbackToConnected: true, requireConnected: true }) || undefined)
+    : undefined;
+
   if (request.execution) {
+    expectCoarticulation(localConnectedSessionId);
     const effect = request.execution.dispatch({ kind: 'local_tts', payload: {
       text: request.text, mode: request.mode, source: request.source,
       generation: request.generation, createdAt: Date.now(),
@@ -191,11 +200,14 @@ export async function deliverTTSOutput(
     request.generation,
   );
   if (item?.id && request.utteranceId) {
+    expectCoarticulation(localConnectedSessionId);
     registerLocalTTSUtteranceCorrelation(item.id, {
       utteranceId: request.utteranceId,
       executionId: request.executionId,
       beatIndex: request.beatIndex,
     });
+  } else if (!item) {
+    failOpenCoarticulation('TTS queue rejected the item');
   }
   return {
     accepted: Boolean(item),
@@ -272,6 +284,23 @@ export const TTSNode: NodeDefinition = defineNode({
 
   execute: async (inputs, context, properties) => {
     if (properties?.muted === true) {
+      const mutedUser = resolveTargetUsername(context);
+      const rawMutedBeats = Array.isArray(inputs?.speechBeats) ? inputs.speechBeats : [];
+      for (const entry of rawMutedBeats) {
+        if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>).utteranceId === 'string') {
+          emitCoarticulationSignal({
+            type: 'cancel',
+            sessionId: typeof inputs?.sessionId === 'string' ? inputs.sessionId : undefined,
+            username: mutedUser || undefined,
+            utteranceId: String((entry as Record<string, unknown>).utteranceId),
+            executionId: typeof (entry as Record<string, unknown>).executionId === 'string'
+              ? String((entry as Record<string, unknown>).executionId)
+              : undefined,
+            failOpen: true,
+            reason: 'TTS node is muted',
+          });
+        }
+      }
       return {
         queued: false,
         itemId: '',
@@ -345,7 +374,7 @@ export const TTSNode: NodeDefinition = defineNode({
     const deliver = async (
       text: string,
       mode: 'conversation' | 'inner',
-      beatMeta?: { utteranceId?: string; executionId?: string; beatIndex?: number },
+      beatMeta?: { utteranceId?: string; executionId?: string; beatIndex?: number; afterUtteranceId?: string },
     ): Promise<TTSOutputDelivery> => {
       const delivery = await deliverTTSOutput({
         username,
@@ -356,6 +385,7 @@ export const TTSNode: NodeDefinition = defineNode({
         ...(beatMeta?.utteranceId ? { utteranceId: beatMeta.utteranceId } : {}),
         ...(beatMeta?.executionId ? { executionId: beatMeta.executionId } : {}),
         ...(typeof beatMeta?.beatIndex === 'number' ? { beatIndex: beatMeta.beatIndex } : {}),
+        ...(beatMeta?.afterUtteranceId ? { afterUtteranceId: beatMeta.afterUtteranceId } : {}),
         execution: context.graphExecution,
         signal: context.abortSignal,
         generation: typeof context.ttsGeneration === 'number'
@@ -396,6 +426,9 @@ export const TTSNode: NodeDefinition = defineNode({
         beatIndex: typeof entry.beatIndex === 'number' && Number.isInteger(entry.beatIndex)
           ? entry.beatIndex
           : idx,
+        ...(typeof entry.afterUtteranceId === 'string' && entry.afterUtteranceId.trim()
+          ? { afterUtteranceId: entry.afterUtteranceId.trim() }
+          : {}),
       }))
       .filter(entry => Boolean(entry.text && entry.utteranceId));
 
@@ -412,6 +445,7 @@ export const TTSNode: NodeDefinition = defineNode({
           utteranceId: beat.utteranceId,
           executionId: beat.executionId,
           beatIndex: beat.beatIndex,
+          afterUtteranceId: beat.afterUtteranceId,
         });
         primaryRoute = delivery.route;
         beatDeliveries.push({

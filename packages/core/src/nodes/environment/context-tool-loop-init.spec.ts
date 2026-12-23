@@ -211,3 +211,91 @@ test('empty non-human turn never masquerades as origin="human" / speaker="Greg" 
   assert.equal(dispOut.hasSpeech, false);
   assert.equal(dispOut.hasInnerThoughts, false);
 });
+
+test('buildToolLoopDialoguePrefixMessages preserves physical body_event wake turns across session boundaries while still stripping unprompted autonomy monologues', async () => {
+  const bodyMeta = {
+    robotId: 'ainekio-p4-e6ebe5',
+    environmentSessionId: 'ainekio-01',
+    environmentId: 'ainekio',
+    isSimulated: false,
+  };
+
+  const conversationHistory = [
+    {
+      role: 'user',
+      content: 'Raise one arm and then give me a speech about Abraham Lincoln, then raise another arm.',
+      timestamp: '2026-12-22T23:30:00.000Z',
+      meta: { body: bodyMeta },
+    },
+    {
+      role: 'assistant',
+      content: 'Raised one arm, spoke about Lincoln, and raised the other arm!',
+      timestamp: '2026-12-22T23:30:35.000Z',
+      meta: { body: bodyMeta },
+    },
+    // Unprompted autonomous monologue (must STILL be stripped so it never appends onto assistant reply!)
+    {
+      role: 'assistant',
+      content: 'Quiet afternoon in the workshop.',
+      timestamp: '2026-12-22T23:35:00.000Z',
+      meta: {
+        source: 'autonomy',
+        origin: 'autonomy',
+        dialogueSource: 'robot-autonomy-controller',
+        body: bodyMeta,
+      },
+    },
+    // Physical body_event wake across reboot boundary (has source:'autonomy' + origin:'body_event' + dialogueSource:'body-event')
+    {
+      role: 'assistant',
+      content: "Just booted up and stretching my legs—everything's online and ready.",
+      timestamp: '2026-12-22T23:45:00.000Z',
+      meta: {
+        source: 'autonomy',
+        origin: 'body_event',
+        dialogueSource: 'body-event',
+        tags: ['body-event', 'wake'],
+        body: bodyMeta,
+      },
+    },
+  ];
+
+  const obs = {
+    id: 'obs-p4-after-wake',
+    sessionId: 'ainekio-01',
+    environmentId: 'ainekio',
+    timestamp: '2026-12-22T23:47:01.000Z',
+    capabilities: { actions: ['requestMotion', 'move', 'stop'] },
+    state: {
+      body: { robotId: 'ainekio-p4-e6ebe5', authenticated: true, simulated: false },
+    },
+  };
+
+  const result = await executeToolLoopContextInit(
+    {
+      origin: 'human',
+      instruction: 'Raise one arm and then give me a speech about Abraham Lincoln, then raise another arm.',
+      observation: obs,
+      conversationHistory,
+    },
+    {
+      sessionId: 'ainekio-01',
+      currentTime: '2026-12-22T23:47:01.000Z',
+    },
+  );
+
+  const dialoguePrefix = result.loopMessages.slice(1, -1);
+  assert.equal(dialoguePrefix.length, 2);
+  assert.equal(dialoguePrefix[0].role, 'user');
+  assert.equal(dialoguePrefix[1].role, 'assistant');
+  assert.match(
+    String(dialoguePrefix[1].content),
+    /Just booted up and stretching my legs/,
+    'Physical body_event wake across reboot boundary must be preserved in dialoguePrefix',
+  );
+  assert.doesNotMatch(
+    String(dialoguePrefix[1].content),
+    /Quiet afternoon in the workshop/,
+    'Unprompted autonomous monologues must remain excluded from dialoguePrefix',
+  );
+});

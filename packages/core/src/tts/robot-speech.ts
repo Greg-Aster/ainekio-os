@@ -6,6 +6,7 @@ import {
   resolveEnvironmentSessionId,
   summarizeEnvironmentBridgeState,
 } from '../environment-interface/store.js';
+import { emitCoarticulationSignal } from '../environment-interface/coarticulation.js';
 import {
   combineRobotSpeechWavChunks,
   discardRobotSpeech,
@@ -208,80 +209,112 @@ export async function runRobotSpeechWork(
   username: string,
   signal: AbortSignal,
 ): Promise<{ actionId: string; actionIds: string[] }> {
-  await assertRobotSpeechEnabled(username);
-  const { admitDurableChildDispatch } = await import('../durable-execution/runtime.js');
   const actionIds: string[] = [];
-  for await (const prepared of prepareRobotSpeechChunks({ ...input, username, signal })) {
-    let artifactCommitted = false;
-    try {
-      signal.throwIfAborted();
-      await assertRobotSpeechEnabled(username);
-      const durable = await admitDurableChildDispatch(
-        username,
-        `speech-chunk:${prepared.index}`,
-        () => {
-          const command = prepareEnvironmentCommand(prepared.action, {
+  try {
+    await assertRobotSpeechEnabled(username);
+    const { admitDurableChildDispatch } = await import('../durable-execution/runtime.js');
+    for await (const prepared of prepareRobotSpeechChunks({ ...input, username, signal })) {
+      let artifactCommitted = false;
+      try {
+        signal.throwIfAborted();
+        await assertRobotSpeechEnabled(username);
+        const durable = await admitDurableChildDispatch(
+          username,
+          `speech-chunk:${prepared.index}`,
+          () => {
+            const command = prepareEnvironmentCommand(prepared.action, {
+              allowedActions: ['speak'],
+              username,
+              source: 'system',
+              correlationId: input.requestId,
+              idempotencyKey: `tts-work:${input.requestId}:${prepared.index}`,
+            });
+            return { actionId: String(command.input.id), payload: command };
+          },
+          {
+            onCommitted: () => {
+              artifactCommitted = true;
+            },
+          },
+        );
+        if (durable.admitted) {
+          if (durable.reused && prepared.action.speechArtifactId) {
+            discardRobotSpeech(prepared.action.speechArtifactId);
+          }
+          actionIds.push(durable.actionId!);
+        } else {
+          const action = enqueueEnvironmentAction(prepared.action, {
             allowedActions: ['speak'],
             username,
             source: 'system',
             correlationId: input.requestId,
             idempotencyKey: `tts-work:${input.requestId}:${prepared.index}`,
           });
-          return { actionId: String(command.input.id), payload: command };
-        },
-        {
-          onCommitted: () => {
-            artifactCommitted = true;
-          },
-        },
-      );
-      if (durable.admitted) {
-        if (durable.reused && prepared.action.speechArtifactId) {
+          if (action.status === 'cancelled') {
+            throw new DOMException(action.result?.message || 'Robot speech was cancelled', 'AbortError');
+          }
+          artifactCommitted = true;
+          actionIds.push(action.id);
+        }
+      } catch (error) {
+        if (!artifactCommitted && prepared.action.speechArtifactId) {
           discardRobotSpeech(prepared.action.speechArtifactId);
         }
-        actionIds.push(durable.actionId!);
-      } else {
-        const action = enqueueEnvironmentAction(prepared.action, {
-          allowedActions: ['speak'],
-          username,
-          source: 'system',
-          correlationId: input.requestId,
-          idempotencyKey: `tts-work:${input.requestId}:${prepared.index}`,
-        });
-        if (action.status === 'cancelled') {
-          throw new DOMException(action.result?.message || 'Robot speech was cancelled', 'AbortError');
-        }
-        artifactCommitted = true;
-        actionIds.push(action.id);
+        throw error;
       }
-    } catch (error) {
-      if (!artifactCommitted && prepared.action.speechArtifactId) {
-        discardRobotSpeech(prepared.action.speechArtifactId);
-      }
-      throw error;
     }
+    return { actionId: actionIds[0]!, actionIds };
+  } catch (error) {
+    if (input.utteranceId && actionIds.length === 0) {
+      emitCoarticulationSignal({
+        type: 'cancel',
+        sessionId: input.sessionId,
+        username,
+        utteranceId: input.utteranceId,
+        executionId: input.executionId,
+        beatIndex: input.beatIndex,
+        failOpen: true,
+        reason: (error as Error).message,
+      });
+    }
+    throw error;
   }
-  return { actionId: actionIds[0]!, actionIds };
 }
 
 export async function renderRobotSpeech(options: KokoroRobotSpeechOptions): Promise<RobotSpeechDelivery> {
   let actionId = '';
   let totalChunks = 0;
-  for await (const prepared of prepareRobotSpeechChunks(options)) {
-    try {
-      const action = enqueueEnvironmentAction(prepared.action, {
-        allowedActions: ['speak'], username: options.username, source: 'system',
-        correlationId: options.requestId, idempotencyKey: `tts-render:${options.requestId}:${prepared.index}`,
-      });
-      if (action.status === 'cancelled') {
-        throw new DOMException(action.result?.message || 'Robot speech was cancelled', 'AbortError');
+  try {
+    for await (const prepared of prepareRobotSpeechChunks(options)) {
+      try {
+        const action = enqueueEnvironmentAction(prepared.action, {
+          allowedActions: ['speak'], username: options.username, source: 'system',
+          correlationId: options.requestId, idempotencyKey: `tts-render:${options.requestId}:${prepared.index}`,
+        });
+        if (action.status === 'cancelled') {
+          throw new DOMException(action.result?.message || 'Robot speech was cancelled', 'AbortError');
+        }
+        actionId ||= action.id;
+        totalChunks = prepared.totalChunks;
+      } catch (error) {
+        if (prepared.action.speechArtifactId) discardRobotSpeech(prepared.action.speechArtifactId);
+        throw error;
       }
-      actionId ||= action.id;
-      totalChunks = prepared.totalChunks;
-    } catch (error) {
-      if (prepared.action.speechArtifactId) discardRobotSpeech(prepared.action.speechArtifactId);
-      throw error;
     }
+    return { actionId, requestId: options.requestId, totalChunks };
+  } catch (error) {
+    if (options.utteranceId && !actionId) {
+      emitCoarticulationSignal({
+        type: 'cancel',
+        sessionId: options.sessionId,
+        username: options.username,
+        utteranceId: options.utteranceId,
+        executionId: options.executionId,
+        beatIndex: options.beatIndex,
+        failOpen: true,
+        reason: (error as Error).message,
+      });
+    }
+    throw error;
   }
-  return { actionId, requestId: options.requestId, totalChunks };
 }

@@ -8,6 +8,70 @@ export interface CoarticulatedSpeechBeat {
   utteranceId: string;
   executionId?: string;
   beatIndex?: number;
+  afterUtteranceId?: string;
+}
+
+export interface CoarticulationExpectationSignal {
+  type: 'expect' | 'cancel';
+  sessionId?: string;
+  username?: string;
+  utteranceId: string;
+  executionId?: string;
+  beatIndex?: number;
+  afterUtteranceId?: string;
+  synthLeaseMs?: number;
+  failOpen?: boolean;
+  reason?: string;
+}
+
+const coarticulationSignalListeners = new Set<(signal: CoarticulationExpectationSignal) => void>();
+
+export function emitCoarticulationSignal(signal: CoarticulationExpectationSignal): void {
+  const cleanUtt = typeof signal.utteranceId === 'string' ? signal.utteranceId.trim() : '';
+  if (!cleanUtt || !COARTICULATION_ID_PATTERN.test(cleanUtt)) return;
+  const normalized: CoarticulationExpectationSignal = {
+    ...signal,
+    utteranceId: cleanUtt,
+    ...(typeof signal.executionId === 'string' && COARTICULATION_ID_PATTERN.test(signal.executionId.trim())
+      ? { executionId: signal.executionId.trim() }
+      : { executionId: undefined }),
+    ...(typeof signal.afterUtteranceId === 'string' && COARTICULATION_ID_PATTERN.test(signal.afterUtteranceId.trim())
+      ? { afterUtteranceId: signal.afterUtteranceId.trim() }
+      : { afterUtteranceId: undefined }),
+  };
+  for (const listener of coarticulationSignalListeners) {
+    try {
+      listener(normalized);
+    } catch {
+      // Listener errors must never disrupt TTS or motion admission.
+    }
+  }
+}
+
+export function formatCoarticulationStreamPayload(
+  sessionId: string,
+  sig: CoarticulationExpectationSignal,
+): Record<string, unknown> {
+  return {
+    sessionId,
+    action: sig.type,
+    utteranceId: sig.utteranceId,
+    ...(sig.executionId ? { executionId: sig.executionId } : {}),
+    ...(typeof sig.beatIndex === 'number' ? { beatIndex: sig.beatIndex } : {}),
+    ...(sig.afterUtteranceId ? { afterUtteranceId: sig.afterUtteranceId } : {}),
+    ...(typeof sig.synthLeaseMs === 'number' ? { synthLeaseMs: sig.synthLeaseMs } : {}),
+    ...(sig.failOpen !== undefined ? { failOpen: sig.failOpen } : {}),
+    ...(sig.reason ? { reason: sig.reason } : {}),
+  };
+}
+
+export function subscribeCoarticulationSignals(
+  listener: (signal: CoarticulationExpectationSignal) => void,
+): () => void {
+  coarticulationSignalListeners.add(listener);
+  return () => {
+    coarticulationSignalListeners.delete(listener);
+  };
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -84,7 +148,43 @@ export interface PlannedStepCoarticulation {
   speechBeats: CoarticulatedSpeechBeat[];
   coarticulationByIndex: Map<number, ActionCoarticulationEnvelope>;
   speechUtteranceIdByIndex: Map<number, string>;
+  leadingAssistantSpeechText: string;
   lastConversationUtteranceId?: string;
+}
+
+export function resolveLeadingNonTerminalAssistantSpeech(params: {
+  parsedToolCalls: readonly ParsedToolCallForCoarticulation[];
+  priorSpokenConversationParts: readonly string[];
+  assistantText: string;
+  origin: EmbodiedTurnOrigin;
+  isInnerCompose: boolean;
+}): string {
+  if (params.isInnerCompose || params.origin === 'autonomy') return '';
+  if (params.parsedToolCalls.length === 0) return '';
+  const hasTerminalCall = params.parsedToolCalls.some(
+    entry => entry.toolName === 'complete_or_park_objective',
+  );
+  if (hasTerminalCall) return '';
+  const candidate = normalizeAutonomousSilence(params.assistantText, params.origin);
+  if (!candidate) return '';
+  const normCandidate = normalizeSpokenKey(candidate);
+  if (!normCandidate) return '';
+  const normPriorJoined = normalizeSpokenKey(params.priorSpokenConversationParts.join(' '));
+  if (
+    normCandidate === normPriorJoined
+    || params.priorSpokenConversationParts.some(part => normalizeSpokenKey(part) === normCandidate)
+  ) {
+    return '';
+  }
+  const carriedBySpeakAloud = params.parsedToolCalls.some(entry => {
+    if (entry.parsed.error || entry.toolName !== 'speak_aloud') return false;
+    const mode = entry.parsed.args.mode === 'inner' ? 'inner' : 'conversation';
+    if (mode !== 'conversation') return false;
+    const text = typeof entry.parsed.args.text === 'string' ? entry.parsed.args.text.trim() : '';
+    return Boolean(text) && normalizeSpokenKey(text) === normCandidate;
+  });
+  if (carriedBySpeakAloud) return '';
+  return candidate;
 }
 
 export function planEmbodiedToolStepCoarticulation(params: {
@@ -103,13 +203,40 @@ export function planEmbodiedToolStepCoarticulation(params: {
   const coarticulationByIndex = new Map<number, ActionCoarticulationEnvelope>();
   const speechUtteranceIdByIndex = new Map<number, string>();
   let runningLast = params.priorLastConversationUtteranceId;
+  const leadingAssistantSpeechText = resolveLeadingNonTerminalAssistantSpeech({
+    parsedToolCalls: params.parsedToolCalls,
+    priorSpokenConversationParts: params.priorSpokenConversationParts,
+    assistantText: params.assistantText,
+    origin: params.origin,
+    isInnerCompose: params.isInnerCompose,
+  });
 
   if (!params.executionId) {
-    return { speechBeats, coarticulationByIndex, speechUtteranceIdByIndex, lastConversationUtteranceId: runningLast };
+    return {
+      speechBeats,
+      coarticulationByIndex,
+      speechUtteranceIdByIndex,
+      leadingAssistantSpeechText,
+      lastConversationUtteranceId: runningLast,
+    };
   }
 
   const executionId = params.executionId;
   const simulatedSpoken = [...params.priorSpokenConversationParts];
+  if (leadingAssistantSpeechText) {
+    const leadingBeatIndex = speechBeats.length;
+    const leadingUtteranceId = `${executionId}:step:${params.stepCount}:beat:${leadingBeatIndex}`;
+    simulatedSpoken.push(leadingAssistantSpeechText);
+    speechBeats.push({
+      text: leadingAssistantSpeechText,
+      utteranceId: leadingUtteranceId,
+      executionId,
+      beatIndex: leadingBeatIndex,
+      ...(runningLast ? { afterUtteranceId: runningLast } : {}),
+    });
+    runningLast = leadingUtteranceId;
+  }
+
   const outwardSpeechByIndex = new Map<number, string>();
   const hasAnySpeakAloudCall = params.parsedToolCalls.some(entry => entry.toolName === 'speak_aloud');
   const allTerminalOnly = params.parsedToolCalls.every(entry => entry.toolName === 'complete_or_park_objective');
@@ -157,6 +284,13 @@ export function planEmbodiedToolStepCoarticulation(params: {
     }
   }
 
+  let nextSyntheticBeatIndex = 0;
+  const allocateBeatIndex = () => {
+    const idx = Math.max(speechBeats.length, nextSyntheticBeatIndex);
+    nextSyntheticBeatIndex = idx + 1;
+    return idx;
+  };
+
   const pendingExpressive: Array<{ index: number; kind: string }> = [];
   for (let idx = 0; idx < params.parsedToolCalls.length; idx++) {
     const entry = params.parsedToolCalls[idx]!;
@@ -165,10 +299,26 @@ export function planEmbodiedToolStepCoarticulation(params: {
       if (kind === 'face_expression' || kind === 'posture' || kind === 'freestyle_gesture') {
         pendingExpressive.push({ index: idx, kind });
       }
+    } else if (!entry.parsed.error && entry.toolName === 'move_body') {
+      const mode = typeof entry.parsed.args.mode === 'string' ? entry.parsed.args.mode : '';
+      if ((mode === 'walk' || mode === 'relative_turn' || mode === 'approach') && (speechBeats.length > 0 || runningLast)) {
+        const moveBeatIndex = allocateBeatIndex();
+        const moveUtteranceId = `${executionId}:step:${params.stepCount}:beat:${moveBeatIndex}`;
+        coarticulationByIndex.set(idx, {
+          utteranceId: moveUtteranceId,
+          executionId,
+          beatIndex: moveBeatIndex,
+          ...(runningLast ? { afterUtteranceId: runningLast } : {}),
+          syncOn: 'immediate',
+          armTimeoutMs: 0,
+          sustainFaceUntilSpeechEnd: false,
+        });
+        runningLast = moveUtteranceId;
+      }
     }
     const beatText = outwardSpeechByIndex.get(idx);
     if (beatText !== undefined) {
-      const beatIndex = speechBeats.length;
+      const beatIndex = allocateBeatIndex();
       const utteranceId = `${executionId}:step:${params.stepCount}:beat:${beatIndex}`;
       const afterUtteranceId = runningLast;
       const hasFaceInBeat = pendingExpressive.some(p => p.kind === 'face_expression');
@@ -185,14 +335,20 @@ export function planEmbodiedToolStepCoarticulation(params: {
         });
       }
       pendingExpressive.length = 0;
-      speechBeats.push({ text: beatText, utteranceId, executionId, beatIndex });
+      speechBeats.push({
+        text: beatText,
+        utteranceId,
+        executionId,
+        beatIndex,
+        ...(afterUtteranceId ? { afterUtteranceId } : {}),
+      });
       speechUtteranceIdByIndex.set(idx, utteranceId);
       runningLast = utteranceId;
     }
   }
 
   if (pendingExpressive.length > 0 && (speechBeats.length > 0 || runningLast)) {
-    const trailingBeatIndex = speechBeats.length;
+    const trailingBeatIndex = allocateBeatIndex();
     const trailingUtteranceId = `${executionId}:step:${params.stepCount}:beat:${trailingBeatIndex}`;
     const hasFaceInTrailing = pendingExpressive.some(p => p.kind === 'face_expression');
     for (const exprItem of pendingExpressive) {
@@ -214,6 +370,7 @@ export function planEmbodiedToolStepCoarticulation(params: {
     speechBeats,
     coarticulationByIndex,
     speechUtteranceIdByIndex,
+    leadingAssistantSpeechText,
     lastConversationUtteranceId: runningLast,
   };
 }

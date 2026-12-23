@@ -676,17 +676,18 @@ export function compactInnerDialogueProjection(
   return `${cutoff.replace(/[,;:\-]+$/, '').trim()}${ellipsis}`;
 }
 
-function isAutonomousDialogueMessage(item: {
-  role?: string;
-  source?: string;
-  meta?: Record<string, unknown> | null;
-}): boolean {
-  if (item.role !== 'assistant') return false;
-  if (item.source === 'autonomy') return true;
+function isBodyEventDialogueMessage(item: { meta?: Record<string, unknown> | null }): boolean {
   if (!isRecord(item.meta)) return false;
-  return item.meta.source === 'autonomy'
-    || item.meta.origin === 'autonomy'
-    || item.meta.dialogueSource === 'robot-autonomy-controller';
+  return item.meta.origin === 'body_event' || item.meta.dialogueSource === 'body-event'
+    || (Array.isArray(item.meta.tags) && item.meta.tags.includes('body-event'));
+}
+
+function isAutonomousDialogueMessage(item: { role?: string; source?: string; meta?: Record<string, unknown> | null }): boolean {
+  if (item.role !== 'assistant' || isBodyEventDialogueMessage(item)) return false;
+  if (item.source === 'autonomy') return true;
+  return isRecord(item.meta) && (
+    item.meta.source === 'autonomy' || item.meta.origin === 'autonomy' || item.meta.dialogueSource === 'robot-autonomy-controller'
+  );
 }
 
 /**
@@ -725,12 +726,9 @@ export function buildToolLoopDialoguePrefixMessages(
       if (prev?.role === 'user' && !hasInReplyTo) continue;
     }
     if (prev && prev.role === role) {
-      if (role === 'assistant' && prev.autonomous) {
-        continue;
-      }
-      if (prev.content !== text) {
-        prev.content = `${prev.content}\n\n${text}`;
-      }
+      if (role === 'assistant' && prev.autonomous && isAutonomous) continue;
+      if (role === 'assistant' && prev.autonomous) prev.autonomous = false;
+      if (prev.content !== text) prev.content = `${prev.content}\n\n${text}`;
     } else {
       normalized.push({ role, content: text, ...(isAutonomous ? { autonomous: true } : {}) });
     }

@@ -1051,13 +1051,14 @@ test('Issue #1 regression: direct tool loop handles simultaneous motion+speech, 
     assert.deepEqual(simRepeatFinal.spoken, ['Here comes my right paw.'], 'Repeated speak_final must NOT double-speak on tts-out')
     assert.deepEqual(simRepeatFinal.deliveredReplies, [{ response: 'Here comes my right paw.', speak: false }])
 
-    // 1c. Ordinary assistantMessage.content accompanying a tool call must NOT leak to tts-out; only explicit speak_aloud / speak_final / plain-text terminal reply speaks
-    const simNoFallbackLeak = await runEmbodiedGraph({
+    // 1c. Non-terminal assistantMessage.content on human turns speaks in literal token order ahead of trailing tool calls,
+    //     while internal `thinking` (reasoning_content) never leaks to tts-out.
+    const simLeadingAssistantSpeech = await runEmbodiedGraph({
       userMessage: pawPrompt,
       turns: [
         {
-          content: 'Internal commentary accompanying tool call that must not leak to TTS.',
-          thinking: '',
+          content: 'Lifting my paw first.',
+          thinking: 'Internal reasoning_content accompanying tool call that must never leak to TTS.',
           toolCalls: [
             {
               id: 'tc_paw_1c',
@@ -1072,7 +1073,7 @@ test('Issue #1 regression: direct tool loop handles simultaneous motion+speech, 
         },
         {
           content: '',
-          thinking: '',
+          thinking: 'Finished lifting paw.',
           toolCalls: [
             {
               id: 'tc_done_1c',
@@ -1091,8 +1092,15 @@ test('Issue #1 regression: direct tool loop handles simultaneous motion+speech, 
         },
       ],
     })
-    assert.deepEqual(simNoFallbackLeak.spoken, ['Here comes my right paw.'], 'Mid-loop assistant content alongside tool calls must not leak to tts-out')
-    assert.deepEqual(simNoFallbackLeak.deliveredReplies, [{ response: 'Here comes my right paw.', speak: false }])
+    assert.deepEqual(
+      simLeadingAssistantSpeech.spoken,
+      ['Lifting my paw first.', 'Here comes my right paw.'],
+      'Non-terminal human-turn assistant.content delivers in token order while thinking stays silent',
+    )
+    assert.deepEqual(simLeadingAssistantSpeech.deliveredReplies, [
+      { response: 'Lifting my paw first.', speak: false },
+      { response: 'Here comes my right paw.', speak: false },
+    ])
 
     // 2. Multi-step choreography + speech ("Lift your front-right paw, recite the first five digits of pi, and dance.")
     const piChoreo = await runEmbodiedGraph({
@@ -1508,7 +1516,7 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
         assert.ok(pawDispatch)
         timeline.push('paw_dispatched')
 
-        // Complete Step 1 paw motion -> Step 2 admits speak_aloud non-blockingly and immediately advances to Step 3 (dance)!
+        // Complete Step 1 paw motion -> Step 2 admits speak_aloud (`route: 'robot'`) and holds cross-step barrier until playback finishes!
         const pawDone = store.appendEvent(execution.executionId, {
           eventId: 'ev-seq-paw-done',
           kind: 'physical_result',
@@ -1517,14 +1525,35 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
         })
         timeline.push('paw_completed')
         state = await executeGraph(envGraph, {}, undefined, undefined, { store, lease, resumeEventId: pawDone.eventId })
-        assert.equal(state.status, 'waiting', 'Step 2 speak_aloud does NOT block on audio completion; graph immediately reaches Step 3 dance wait')
-        const personaAfterPi = calls.filter(c => c.role === 'persona')
-        assert.equal(personaAfterPi.length, 3, 'Dance turn runs immediately while robot speech renders/streams concurrently')
+        assert.equal(state.status, 'waiting', 'Step 2 soloConversationSpeechStep awaits robot speech completion before Step 3 dance')
+        assert.equal(calls.filter(c => c.role === 'persona').length, 2, 'Step 3 model turn must wait until Step 2 robot speech completes')
 
         const ttsWorkDispatch = store.pendingDispatches().find(
           d => d.kind === 'coordinator_work' && (d.payload as any)?.handler === 'tts.robot-speech',
         )!
         assert.ok(ttsWorkDispatch, 'Expected tts.robot-speech coordinator dispatch')
+
+        // Complete tts.robot-speech render work + speaker physical_result -> now Step 3 (dance) dispatches with afterUtteranceId!
+        store.appendEvent(execution.executionId, {
+          eventId: 'ev-seq-pi-rendered',
+          kind: 'work_result',
+          payload: {
+            effectId: ttsWorkDispatch.effectId,
+            result: { state: 'completed', result: { actionId: 'spk-pi-1', actionIds: ['spk-pi-1'] } },
+          },
+        })
+        const piPlayed = store.appendEvent(execution.executionId, {
+          eventId: 'ev-seq-pi-played',
+          kind: 'physical_result',
+          actionId: 'spk-pi-1',
+          payload: { feedback: { actionId: 'spk-pi-1', type: 'completed', message: 'speech_played' } },
+        })
+        timeline.push('tts_completed:3.1415')
+        state = await executeGraph(envGraph, {}, undefined, undefined, { store, lease, resumeEventId: piPlayed.eventId })
+        assert.equal(state.status, 'waiting', 'Graph advances to Step 3 dance wait after Step 2 speech finishes playing')
+
+        const personaAfterPi = calls.filter(c => c.role === 'persona')
+        assert.equal(personaAfterPi.length, 3)
 
         const piToolReceipt = JSON.parse(
           personaAfterPi[2].messages.find((m: any) => m.role === 'tool' && m.tool_call_id === 'tc_seq_pi').content,
@@ -1533,7 +1562,7 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
           queued: true,
           route: 'robot',
           delivery_id: ttsWorkDispatch.effectId,
-          status: 'admitted_to_robot_speaker',
+          status: 'completed',
           already_delivered_to_user: true,
         })
 
@@ -1541,6 +1570,11 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
           d => d.kind === 'coordinator_work' && d.actionId && d.actionId !== pawDispatch.actionId,
         )!
         assert.ok(danceDispatch)
+        assert.equal(
+          (danceDispatch.payload as any)?.input?.coarticulation?.afterUtteranceId,
+          `${execution.executionId}:step:2:beat:0`,
+          'Step 3 physical motion carries cross-step afterUtteranceId barrier',
+        )
         timeline.push('dance_dispatched')
         const danceDone = store.appendEvent(execution.executionId, {
           eventId: 'ev-seq-dance-done',
@@ -1554,6 +1588,7 @@ test('Issue #1 follow-up remediation: no mid-loop content TTS leak (human + auto
           'paw_dispatched',
           'paw_completed',
           'tts_dispatch:3.1415',
+          'tts_completed:3.1415',
           'dance_dispatched',
         ])
 

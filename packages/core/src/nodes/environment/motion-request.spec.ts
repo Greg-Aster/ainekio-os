@@ -560,7 +560,13 @@ test('ordered multi-beat coarticulation pairs posture/face with speechBeats, que
   assert.equal(disp.speechBeats.length, 2)
   assert.deepEqual(disp.speechBeats, [
     { text: 'Look at this line...', utteranceId: 'exec-dmv-coart:step:1:beat:0', executionId: 'exec-dmv-coart', beatIndex: 0 },
-    { text: 'Move along!', utteranceId: 'exec-dmv-coart:step:1:beat:1', executionId: 'exec-dmv-coart', beatIndex: 1 },
+    {
+      text: 'Move along!',
+      utteranceId: 'exec-dmv-coart:step:1:beat:1',
+      executionId: 'exec-dmv-coart',
+      beatIndex: 1,
+      afterUtteranceId: 'exec-dmv-coart:step:1:beat:0',
+    },
   ])
 
   const actionWorks = dispatches.filter(d => d.kind === 'coordinator_work' && d.actionId)
@@ -681,4 +687,276 @@ test('ordered multi-beat coarticulation pairs posture/face with speechBeats, que
   assert.equal(dispatches[0].payload.input.coarticulation.syncOn, 'immediate')
   assert.equal(dispatches[0].payload.input.coarticulation.armTimeoutMs, 0)
   assert.equal(dispatches[0].payload.input.coarticulation.sustainFaceUntilSpeechEnd, false)
+})
+
+test('non-terminal assistant.content promotes in literal token order ahead of trailing motion, pre-registers coarticulation expect/cancel, and propagates cross-step barriers to posture and move_body', async () => {
+  const {
+    recordEnvironmentObservation,
+    setEnvironmentBridgeEnabled,
+    subscribeCoarticulationSignals,
+    subscribeEnvironmentActions,
+  } = await import('../../environment-interface/index.js')
+  await import('../index.js')
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const { TTSNode } = await import('../output/tts.node.js')
+
+  setEnvironmentBridgeEnabled(true)
+  const sessionId = 'p4-lincoln-seq'
+  const unsubActions = subscribeEnvironmentActions(sessionId, () => {})
+  const signals: any[] = []
+  const unsubSignals = subscribeCoarticulationSignals(sig => signals.push(sig))
+
+  try {
+    const obs: any = {
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      sessionId,
+      timestamp: new Date().toISOString(),
+      capabilities: {
+        actions: ['requestMotion', 'move', 'stop', 'faceExpression'],
+        expressionLibrary: [{ name: 'happy' }, { name: 'wave' }],
+        visual: false,
+        movement: true,
+      },
+      state: {
+        adapterConnected: true,
+        body: { authenticated: true, motionAvailable: true, speakerReady: true, robotId: 'ainekio-v2-sim' },
+      },
+    }
+    recordEnvironmentObservation(obs)
+
+    const dispatches: any[] = []
+    const events: any[] = []
+    const exec: any = {
+      executionId: 'exec-lincoln-order',
+      occurrenceId: 'occ-lincoln-order',
+      events: () => events,
+      pendingEvents: () => [],
+      waitForEvent: () => { throw new Error('Unexpected blocking wait in completed fixture') },
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      dispatch: (intent: any) => {
+        const effectId = `eff-linc-${dispatches.length + 1}`
+        dispatches.push({ ...intent, effectId })
+        return { effectId }
+      },
+    }
+
+    // Step 1: Raise Arm 1 (pure motion, silent assistant.content)
+    const step1Disp = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'Raise one arm, Lincoln speech, raise other arm.' }],
+        response: '',
+        toolCalls: [{
+          id: 'tc-arm1',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({ kind: 'freestyle_gesture', dsl: 'wave fr n=1' }),
+          },
+        }],
+        observation: obs,
+        sessionId,
+        origin: 'human',
+      },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      {},
+    )
+    assert.equal(step1Disp.hasConversationSpeech, false)
+    const arm1Work = dispatches.find(d => d.kind === 'coordinator_work' && d.actionId)!
+    events.push({
+      eventId: 'ev-arm1-done',
+      kind: 'physical_result',
+      actionId: arm1Work.actionId,
+      payload: { feedback: { actionId: arm1Work.actionId, type: 'completed', message: 'done' } },
+    })
+    const step1Wait = await embodiedToolWaitNode.execute(
+      { dispatchState: step1Disp.dispatchState, observation: obs },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      {},
+    )
+
+    // Step 2: Model emits Lincoln speech in non-terminal `assistant.content` BEFORE Arm 2 `<tool_call>`!
+    const lincolnSpeech = "Four score and seven years ago, a nation was born; tonight, we remember Lincoln's words: government of the people, by the people, for the people."
+    const step2Disp = await embodiedToolDispatchNode.execute(
+      {
+        loopState: step1Wait.loopState,
+        response: lincolnSpeech,
+        toolCalls: [{
+          id: 'tc-arm2',
+          type: 'function',
+          function: {
+            name: 'control_posture_or_expression',
+            arguments: JSON.stringify({ kind: 'freestyle_gesture', dsl: 'wave fl n=1' }),
+          },
+        }],
+        observation: obs,
+        sessionId,
+        origin: 'human',
+      },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      {},
+    )
+
+    assert.equal(step2Disp.hasConversationSpeech, true)
+    assert.equal(step2Disp.speechText, lincolnSpeech)
+    assert.deepEqual(step2Disp.speechBeats, [{
+      text: lincolnSpeech,
+      utteranceId: 'exec-lincoln-order:step:2:beat:0',
+      executionId: 'exec-lincoln-order',
+      beatIndex: 0,
+    }])
+
+    // Arm 2 MUST bind afterUtteranceId to the preceding assistant.content Lincoln speech beat!
+    const arm2Work = dispatches.filter(d => d.kind === 'coordinator_work' && d.actionId)[1]!
+    assert.deepEqual(arm2Work.payload.input.coarticulation, {
+      utteranceId: 'exec-lincoln-order:step:2:beat:1',
+      executionId: 'exec-lincoln-order',
+      beatIndex: 1,
+      afterUtteranceId: 'exec-lincoln-order:step:2:beat:0',
+      syncOn: 'immediate',
+      armTimeoutMs: 0,
+      sustainFaceUntilSpeechEnd: false,
+    })
+
+    // TTSNode pre-registers `expect` signal at admission (and `cancel` with failOpen:true when muted!)
+    await TTSNode.execute(
+      { conversation: step2Disp.speechText, speechBeats: step2Disp.speechBeats, sessionId },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      { source: 'environment-mode', defaultMode: 'conversation', muted: false },
+    )
+    assert.equal(signals.some(s => s.type === 'expect' && s.utteranceId === 'exec-lincoln-order:step:2:beat:0'), true)
+
+    await TTSNode.execute(
+      { conversation: step2Disp.speechText, speechBeats: step2Disp.speechBeats, sessionId },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      { source: 'environment-mode', defaultMode: 'conversation', muted: true },
+    )
+    assert.equal(
+      signals.some(s => s.type === 'cancel' && s.failOpen === true && s.utteranceId === 'exec-lincoln-order:step:2:beat:0'),
+      true,
+    )
+
+    events.push({
+      eventId: 'ev-arm2-done',
+      kind: 'physical_result',
+      actionId: arm2Work.actionId,
+      payload: { feedback: { actionId: arm2Work.actionId, type: 'completed', message: 'done' } },
+    })
+    const step2Wait = await embodiedToolWaitNode.execute(
+      { dispatchState: step2Disp.dispatchState, observation: obs },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      {},
+    )
+    // Mid-loop Step 2 delivers Lincoln speech FIRST (`progressUpdate: true`)
+    assert.equal(step2Wait.hasFinalReply, true)
+    assert.equal(step2Wait.finalReply, lincolnSpeech)
+    assert.equal(step2Wait.deliveryContext?.environmentConversationMetadata?.progressUpdate, true)
+
+    // Step 3: Cross-step `move_body` inherits `afterUtteranceId: step2Wait.loopState.lastConversationUtteranceId`!
+    const step3MoveDisp = await embodiedToolDispatchNode.execute(
+      {
+        loopState: step2Wait.loopState,
+        response: '',
+        toolCalls: [{
+          id: 'tc-turn',
+          type: 'function',
+          function: {
+            name: 'move_body',
+            arguments: JSON.stringify({ mode: 'relative_turn', direction: 'left', degrees: 30 }),
+          },
+        }],
+        observation: obs,
+        sessionId,
+        origin: 'human',
+      },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      {},
+    )
+    const moveProgramStep = step3MoveDisp.dispatchState.pendingItems[0]?.activeTaskProgram?.steps[0]
+    assert.equal(moveProgramStep?.kind, 'action')
+    assert.deepEqual((moveProgramStep as any).action.coarticulation, {
+      utteranceId: 'exec-lincoln-order:step:3:beat:0',
+      executionId: 'exec-lincoln-order',
+      beatIndex: 0,
+      afterUtteranceId: 'exec-lincoln-order:step:2:beat:1',
+      syncOn: 'immediate',
+      armTimeoutMs: 0,
+      sustainFaceUntilSpeechEnd: false,
+    })
+
+    // Step 3b (from step2Wait): Terminal `complete_or_park_objective` with `speak_final: "Both arms up — salute complete!"`
+    // delivers ONLY the closing line (never prepended before Lincoln speech, never duplicating Lincoln speech!)
+    const step3TermDisp = await embodiedToolDispatchNode.execute(
+      {
+        loopState: step2Wait.loopState,
+        response: lincolnSpeech, // even if model repeats Lincoln speech in assistant.content!
+        toolCalls: [{
+          id: 'tc-done',
+          type: 'function',
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: JSON.stringify({
+              status: 'completed',
+              summary: 'Raised both arms sequentially around Lincoln speech.',
+              speak_final: 'Both arms up — salute complete!',
+            }),
+          },
+        }],
+        observation: obs,
+        sessionId,
+        origin: 'human',
+      },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      {},
+    )
+    assert.equal(step3TermDisp.speechText, 'Both arms up — salute complete!')
+    const step3TermWait = await embodiedToolWaitNode.execute(
+      { dispatchState: step3TermDisp.dispatchState, observation: obs },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      {},
+    )
+    assert.equal(step3TermWait.done, true)
+    assert.equal(step3TermWait.deliveryContext?.environmentConversationResponse, 'Both arms up — salute complete!')
+    assert.equal(
+      step3TermWait.finalReply,
+      `${lincolnSpeech} Both arms up — salute complete!`,
+      'Chronological turn summary preserves Lincoln speech FIRST and closing line SECOND with zero duplication',
+    )
+
+    // Explicit [control_posture_or_expression, speak_aloud] with duplicate assistant.content still pairs syncOn: speech_onset!
+    dispatches.length = 0
+    const cospeechDisp = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'Wave hello' }],
+        response: 'Hello friend!',
+        toolCalls: [
+          {
+            id: 'tc-wave-co',
+            type: 'function',
+            function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'posture', preset: 'wave' }) },
+          },
+          {
+            id: 'tc-say-co',
+            type: 'function',
+            function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Hello friend!', mode: 'conversation' }) },
+          },
+        ],
+        observation: obs,
+        sessionId,
+        origin: 'human',
+      },
+      { username: 'lincoln-user', graphExecution: exec } as any,
+      {},
+    )
+    assert.equal(cospeechDisp.speechBeats.length, 1)
+    assert.equal(cospeechDisp.speechText, 'Hello friend!')
+    const cospeechWork = dispatches.find(d => d.kind === 'coordinator_work' && d.actionId)!
+    assert.equal(cospeechWork.payload.input.coarticulation.syncOn, 'speech_onset')
+  } finally {
+    unsubSignals()
+    unsubActions()
+  }
 })

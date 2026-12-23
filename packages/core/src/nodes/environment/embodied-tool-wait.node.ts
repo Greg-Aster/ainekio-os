@@ -47,6 +47,7 @@ import {
   type ImagePointQuery,
 } from '../../environment-interface/vlm-image.js';
 import { summarizeDepthSpatialClearance, type ActiveTaskState } from '../../environment-interface/active-task.js';
+import { getSpeechOutputSettings, robotSpeechDeliveryProgress } from '../../tts/robot-speech.js';
 import { loadGraphForMode } from '../../graph-streaming.js';
 import { requireGraphNodeOutput } from '../../graph-runtime.js';
 import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
@@ -1436,16 +1437,36 @@ export const embodiedToolWaitNode = defineNode({
       }
     };
 
+    const isSoloConversationSpeechStep = !terminal && state.pendingItems.length > 0
+      && state.pendingItems.every(it => it.kind === 'speak_aloud' && it.args.mode !== 'inner' && it.immediateResult?.queued === true);
+    const soloRobotSpeechDeliveryIds: string[] = isSoloConversationSpeechStep && ttsRoute === 'robot' && ttsAccepted
+      ? (beatDeliveriesByUtteranceId.size > 0
+          ? [...beatDeliveriesByUtteranceId.values()].filter(bd => bd.accepted && Boolean(bd.deliveryId)).map(bd => bd.deliveryId)
+          : (ttsDeliveryId ? [ttsDeliveryId] : []))
+      : [];
+    const TERMINAL_SPEECH_STATUSES = new Set(['completed', 'failed', 'rejected', 'cancelled', 'expired', 'outcome_unknown', 'submitted_to_local_playback']);
+    const isRobotSpeechCurrentlyDisabled = (): boolean => {
+      if ((context as Record<string, unknown>).ttsMuted === true) return true;
+      const uname = typeof context.username === 'string' ? context.username.trim() : '';
+      if (!uname || uname === 'anonymous' || uname === 'guest') return false;
+      try { return getSpeechOutputSettings(uname).speechDisabled === true; } catch { return false; }
+    };
+    const hasPendingSoloRobotSpeech = (): boolean => {
+      if (!execution || soloRobotSpeechDeliveryIds.length === 0 || isRobotSpeechCurrentlyDisabled() || steeringNotices.some(s => s.replaceGoal)) return false;
+      const recordedEvents: ExecutionEvent[] = execution.events();
+      return soloRobotSpeechDeliveryIds.some(did => {
+        const workReceipt = recordedEvents.find((ev: ExecutionEvent) => ev.kind === 'work_result' && (ev.payload as Record<string, any> | undefined)?.effectId === did)?.payload as Record<string, any> | undefined;
+        if (workReceipt?.result?.state === 'completed' && (!Array.isArray(workReceipt.result.result?.actionIds) || workReceipt.result.result.actionIds.length === 0)) return false;
+        return !TERMINAL_SPEECH_STATUSES.has(robotSpeechDeliveryProgress({ deliveryId: did, route: 'robot' }, recordedEvents).status);
+      });
+    };
+
     // First check any already-recorded events (for replay safety!)
-    if (execution && (pendingActionIds.size > 0 || pendingCaptureActionIds.size > 0 || pendingEffectIds.size > 0)) {
+    if (execution && (pendingActionIds.size > 0 || pendingCaptureActionIds.size > 0 || pendingEffectIds.size > 0 || hasPendingSoloRobotSpeech())) {
       for (const existing of execution.events()) {
         consumeEvent(existing);
       }
-      while (
-        !cancelledByUser
-        && !parkedBySubconscious
-        && (pendingActionIds.size > 0 || pendingCaptureActionIds.size > 0 || pendingEffectIds.size > 0)
-      ) {
+      while (!cancelledByUser && !parkedBySubconscious && (pendingActionIds.size > 0 || pendingCaptureActionIds.size > 0 || pendingEffectIds.size > 0 || hasPendingSoloRobotSpeech())) {
         const event = execution.waitForEvent('embodied_tool_result');
         consumeEvent(event);
       }
@@ -1866,14 +1887,23 @@ export const embodiedToolWaitNode = defineNode({
             resultsByCallId.set(item.toolCallId, { delta, status: 'rejected' });
             continue;
           }
+          const speechProg = execution && itemDeliveryId
+            ? robotSpeechDeliveryProgress({ deliveryId: itemDeliveryId, route: 'robot' }, execution.events())
+            : null;
+          if (speechProg && ['failed', 'rejected', 'cancelled', 'expired', 'outcome_unknown'].includes(speechProg.status)) {
+            const delta: Record<string, unknown> = {
+              queued: true, route: 'robot', delivery_id: itemDeliveryId, status: speechProg.status,
+              ...(speechProg.error ? { reason: String(speechProg.error) } : {}),
+            };
+            resultsByCallId.set(item.toolCallId, { delta, status: speechProg.status });
+            continue;
+          }
+          const resolvedSpeechStatus = speechProg?.status === 'completed' ? 'completed' : 'admitted_to_robot_speaker';
           const delta: Record<string, unknown> = {
-            queued: true,
-            route: 'robot',
-            delivery_id: itemDeliveryId,
-            status: 'admitted_to_robot_speaker',
+            queued: true, route: 'robot', delivery_id: itemDeliveryId, status: resolvedSpeechStatus,
             ...(item.args.mode !== 'inner' ? { already_delivered_to_user: true } : {}),
           };
-          resultsByCallId.set(item.toolCallId, { delta, status: 'admitted_to_robot_speaker' });
+          resultsByCallId.set(item.toolCallId, { delta, status: resolvedSpeechStatus });
           continue;
         }
         const delta: Record<string, unknown> = {

@@ -19,6 +19,7 @@ import { createBridgeAudioQueue, type BridgeAudioQueue } from './bridge-audio-qu
 import { createBridgeDiagnostics } from './bridge-diagnostics.js';
 import { attachCorrelatedFeedback } from './feedback-correlation.js';
 import {
+  buildAdapterCoarticulationMessage,
   consumeActionStream,
   environmentObservation,
   postJson,
@@ -351,7 +352,17 @@ async function connectOnce(
                 sessionId,
                 actionDispatcher.sendAction,
                 localAbort.signal,
-                cancellation => sendMessage({ type: 'environment.cancel', version: PROTOCOL_VERSION, ...cancellation }),
+                cancellation => {
+                  if (cancellation.cancelScope === 'execution' && typeof cancellation.executionId === 'string' && cancellation.executionId.trim()) {
+                    sendMessage({
+                      type: 'environment.coarticulation.cancel',
+                      version: PROTOCOL_VERSION,
+                      sessionId,
+                      executionId: cancellation.executionId.trim(),
+                    });
+                  }
+                  sendMessage({ type: 'environment.cancel', version: PROTOCOL_VERSION, ...cancellation });
+                },
                 request => sendMessage(request),
                 ready,
                 item => sendMessage({ type: 'environment.text_stream', version: PROTOCOL_VERSION, sessionId, message: item }),
@@ -378,6 +389,10 @@ async function connectOnce(
                       ? { executionId: speech.executionId.trim() }
                       : {}),
                   });
+                },
+                coart => {
+                  const msg = buildAdapterCoarticulationMessage(PROTOCOL_VERSION, sessionId, latestObservation, coart);
+                  if (msg) sendMessage(msg);
                 },
               )
                 .catch((error) => {

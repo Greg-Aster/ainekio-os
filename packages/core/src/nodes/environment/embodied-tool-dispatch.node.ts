@@ -823,14 +823,23 @@ export const embodiedToolDispatchNode = defineNode({
     }));
     const speechDeliveryEnabled = context.graphExecution
       ? await isConversationSpeechDeliveryEnabled(context.username, isInnerCompose, (context as Record<string, unknown>).ttsMuted === true) : false;
-    const { speechBeats, coarticulationByIndex, speechUtteranceIdByIndex, lastConversationUtteranceId: runningLastUtteranceId } =
-      planEmbodiedToolStepCoarticulation({
-        executionId: context.graphExecution?.executionId, stepCount, parsedToolCalls,
-        priorSpokenConversationParts: spokenConversationParts,
-        priorStepWasSoloConversationSpeech: prior?.priorStepWasSoloConversationSpeech === true,
-        priorLastConversationUtteranceId: prior?.lastConversationUtteranceId,
-        assistantText, origin, isInnerCompose, speechDeliveryEnabled,
-      });
+    const {
+      speechBeats,
+      coarticulationByIndex,
+      speechUtteranceIdByIndex,
+      leadingAssistantSpeechText,
+      lastConversationUtteranceId: runningLastUtteranceId,
+    } = planEmbodiedToolStepCoarticulation({
+      executionId: context.graphExecution?.executionId, stepCount, parsedToolCalls,
+      priorSpokenConversationParts: spokenConversationParts,
+      priorStepWasSoloConversationSpeech: prior?.priorStepWasSoloConversationSpeech === true,
+      priorLastConversationUtteranceId: prior?.lastConversationUtteranceId,
+      assistantText, origin, isInnerCompose, speechDeliveryEnabled,
+    });
+    if (leadingAssistantSpeechText) {
+      speechParts.push(leadingAssistantSpeechText);
+      spokenConversationParts.push(leadingAssistantSpeechText);
+    }
     let standaloneFaceQueuedInStep = false;
 
     for (let tcIndex = 0; tcIndex < parsedToolCalls.length; tcIndex++) {
@@ -1495,6 +1504,15 @@ export const embodiedToolDispatchNode = defineNode({
         }
         if (built.visualFrame?.dataUrl) {
           context.graphExecution.recordFrames?.([built.visualFrame]);
+        }
+        if (plannedCoarticulation && built.program.steps[0]?.kind === 'action') {
+          built.program.steps[0] = {
+            ...built.program.steps[0],
+            action: {
+              ...built.program.steps[0].action,
+              coarticulation: plannedCoarticulation,
+            },
+          };
         }
         pendingItems.push({
           toolCallId: callId,
