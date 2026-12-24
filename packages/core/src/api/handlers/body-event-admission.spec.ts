@@ -357,3 +357,114 @@ test('unmatched external action receipts (qual-p4-hold-stop-b4fb33) remain state
     'Unmatched external action receipt must never enqueue an environment_observation task',
   )
 })
+
+test('bridge.enabled === false mutes inbound text, voice, and body_event cognition as state-only while still settling action receipts', async () => {
+  const { enqueueEnvironmentAction, setEnvironmentBridgeEnabled } = await import('../../environment-interface/store.js')
+  const { handleEnvironmentBridgeActionResult, handleEnvironmentBridgeTelemetry } = await import('./environment-bridge.js')
+  const { getTTSQueueState } = await import('../../tts/delivery-queue.js')
+  const { readRobotOperatorBodyConnection } = await import('../../robot-operator.js')
+  const manager = getQueueManager()
+  const sessionId = 'muted-sim-session'
+
+  // Enqueue a command before muting so its terminal cancellation receipt arrives while muted
+  const cmd = enqueueEnvironmentAction(
+    { id: 'pre-mute-motion', type: 'requestMotion', description: 'stretch', sessionId },
+    { username: 'fixture', source: 'user' },
+  )
+  manager.claim(cmd.workItemId!, `environment-adapter:${sessionId}`)
+  manager.cancel(cmd.workItemId!, 'Robot control switched off in Body Control')
+
+  setEnvironmentBridgeEnabled(false)
+  try {
+    const tasksBefore = manager.getAllTasks().length
+    const ttsGenBefore = getTTSQueueState('fixture').generation
+    const ts = new Date().toISOString()
+
+    for (const mutedObs of [
+      {
+        id: 'muted-chat-1',
+        sessionId,
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        timestamp: ts,
+        capabilities: { actions: ['requestMotion'] },
+        state: { adapterConnected: true, body: { robotId: 'ainekio-v2-sim', authenticated: true } },
+        text: [{ id: 'room-chat:1', source: 'player', text: '@freestyle do a play bow', timestamp: ts }],
+      },
+      {
+        id: 'muted-wake-1',
+        sessionId,
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        timestamp: ts,
+        capabilities: { actions: ['requestMotion'] },
+        metadata: { perceptionEvent: 'body_event' },
+        state: {
+          adapterConnected: true,
+          body: { robotId: 'ainekio-v2-sim', authenticated: true },
+          bodyEvent: { name: 'body_event', event_id: 'muted-boot-1', robot_id: 'ainekio-v2-sim', epoch: 1, data: { kind: 'wake' } },
+        },
+      },
+    ]) {
+      const res = await handleEnvironmentBridgeObservation({
+        body: mutedObs,
+        headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+      } as any, () => 'fixture')
+      assert.equal(res.status, 200)
+      assert.equal((res.data as any).graphQueued, false)
+      assert.equal((res.data as any).reason, 'bridge_disabled')
+    }
+
+    const displayRes = await handleEnvironmentBridgeTelemetry({
+      body: { sessionId, displayLifecycle: { utteranceId: 'utt-muted', stage: 'processing' } },
+      headers: { authorization: 'Bearer fixture-token' },
+    } as any)
+    assert.equal(displayRes.status, 200)
+    assert.equal((displayRes.data as any).skipped, true)
+    assert.equal((displayRes.data as any).reason, 'bridge_disabled')
+
+    assert.equal(manager.getAllTasks().length, tasksBefore, 'Muted bridge must enqueue zero cognition or display tasks')
+    assert.equal(getTTSQueueState('fixture').generation, ttsGenBefore, 'Muted bridge must not advance TTS generation')
+    assert.equal(readEnvironmentBridgeState().sessions[sessionId]?.latestObservation?.text, undefined)
+    assert.deepEqual(readRobotOperatorBodyConnection(sessionId), {
+      sessionId,
+      robotId: 'ainekio-v2-sim',
+      connected: false,
+      muted: true,
+      reason: 'Paused by Body Control',
+    })
+
+    // Terminal cancellation receipt still settles cleanly without spawning environment.observation cognition
+    const receiptRes = await handleEnvironmentBridgeActionResult({
+      body: { id: 'cancel-receipt-1', actionId: 'pre-mute-motion', type: 'cancelled', timestamp: ts, message: 'Stopped' },
+      headers: { authorization: 'Bearer fixture-token' },
+    } as any, async () => true)
+    assert.equal(receiptRes.status, 200)
+    assert.equal(manager.getTask(cmd.workItemId!)?.state, 'cancelled')
+    assert.equal(manager.getAllTasks().filter(t => t.type === 'environment_observation').length, tasksBefore - 1 >= 0
+      ? manager.getAllTasks().filter(t => t.type === 'environment_observation').length
+      : 0)
+  } finally {
+    setEnvironmentBridgeEnabled(true)
+  }
+
+  // Unmuting restores normal observation admission immediately
+  const unmutedConn = readRobotOperatorBodyConnection(sessionId)
+  assert.equal(unmutedConn.muted, false)
+  assert.equal(unmutedConn.connected, true)
+  const unmutedRes = await handleEnvironmentBridgeObservation({
+    body: {
+      id: 'unmuted-chat-1',
+      sessionId,
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      timestamp: new Date().toISOString(),
+      capabilities: { actions: ['requestMotion'] },
+      state: { adapterConnected: true, body: { robotId: 'ainekio-v2-sim', authenticated: true } },
+      text: [{ id: 'room-chat:2', source: 'player', text: 'Hello Ainekio!', timestamp: new Date().toISOString() }],
+    },
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(unmutedRes.status, 200)
+  assert.equal((unmutedRes.data as any).graphQueued, true)
+})

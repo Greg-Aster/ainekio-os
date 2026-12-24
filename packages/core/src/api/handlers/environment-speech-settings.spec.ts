@@ -79,10 +79,13 @@ test('robot control persists, cancels its existing execution, and preserves unkn
       store.db.prepare("UPDATE executions SET status='completed', definition='not JSON' WHERE execution_id=?").run(historical.executionId);
     }
     const active = store.enter(owner.username, definition, 'robot', { graph: { cognitiveMode: 'environment' } });
+    const autonomous = store.enter(owner.username, definition, 'autonomy-exec', { context: { origin: 'autonomy' } });
     const unrelated = store.enter(owner.username, definition, 'other', { graph: { cognitiveMode: 'dual' } });
     const manager = getQueueManager();
     const command = manager.enqueue({ type: 'environment_command', handler: 'environment.command', username: owner.username,
       input: { id: 'unknown-command', type: 'requestMotion', description: 'walk forward', sessionId: 'fixture-robot' } });
+    const queuedAutonomy = manager.enqueue({ type: 'generic', handler: 'workflow.robot-autonomy-controller',
+      source: 'autonomy', username: owner.username, input: { agentId: 'robot-autonomy-controller' } });
     assert.ok(manager.claim(command.id));
     manager.wait(command.id, 'outcome_unknown: terminal receipt absent');
     let response = await handleEnvironmentBridgeBehaviorSettings(request({ enabled: false }));
@@ -90,7 +93,9 @@ test('robot control persists, cancels its existing execution, and preserves unkn
     assert.equal(response.data.enabled, false);
     assert.equal(readEnvironmentBridgeState().enabled, false);
     assert.equal(store.get(active.executionId).status, 'cancelled');
+    assert.equal(store.get(autonomous.executionId).status, 'cancelled');
     assert.equal(store.get(unrelated.executionId).status, 'running');
+    assert.equal(manager.getTask(queuedAutonomy.id)!.state, 'cancelled');
     assert.ok(manager.getTask(command.id)!.cancellationRequestedAt);
     assert.equal(manager.getTask(command.id)!.state, 'waiting');
     assert.ok(response.data.unresolvedActions.some((action: any) => action.id === command.id));

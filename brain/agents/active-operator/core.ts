@@ -70,6 +70,7 @@ export async function run(): Promise<void> {
   let lastSalienceActionKey: string | undefined
   let lastSalienceSnapshot: LiveSalienceRuntimeSnapshot | undefined
   let lastBodyConnected: boolean | undefined
+  let lastBodyMuted: boolean | undefined
   let lastPerceptionSignature: string | undefined
 
   // Refresh the activation baseline on standalone Active Operator boot when already in Semi or Full mode
@@ -171,6 +172,15 @@ export async function run(): Promise<void> {
       }
       const connection = readRobotOperatorBodyConnection(config.sessionId)
       lastBodyConnected = connection.connected
+      lastBodyMuted = connection.muted
+      if (connection.muted) {
+        salienceGridOriginMs = undefined
+        clearBridgeDebounceTimer()
+        lastSalienceSnapshot = undefined
+        resetLiveSalienceGovernorState()
+        publish('dormant', connection.reason || 'Paused by Body Control')
+        return
+      }
       const hasSubconsciousModel = getDefaultSubconsciousCoreModel() !== null
       if (!hasSubconsciousModel) {
         throw new Error('SubconsciousCore model bundle (subconscious_core_v1) is unavailable')
@@ -275,9 +285,14 @@ export async function run(): Promise<void> {
       salienceGridOriginMs = undefined
       lastSalienceSnapshot = liveSalienceSnapshot
       await loadGraphForMode(config.robotAutonomyControllerGraph, user.username)
-      // Re-read mode after asynchronous graph loading; Mode Controller owns admission.
-      if (stopped || getOperatorMode() === 'reactive') return
+      // Re-read mode and mute state after asynchronous graph loading; Mode Controller and Body Control mute own admission.
       const currentConnection = readRobotOperatorBodyConnection(connection.sessionId ?? undefined)
+      if (stopped || getOperatorMode() === 'reactive' || currentConnection.muted) {
+        if (!stopped && currentConnection.muted) {
+          publish('dormant', currentConnection.reason || 'Paused by Body Control')
+        }
+        return
+      }
       const cycleId = randomUUID()
       publish('admitting', 'Activation assessment', liveSalienceSnapshot)
       const task = await submitCoordinatorWork({ type: 'generic', handler: `workflow.${CONTROLLER}`,
@@ -305,8 +320,9 @@ export async function run(): Promise<void> {
       if (stopped) return
       const config = loadRobotOperatorConfig()
       const mode = getOperatorMode()
-      if (!config.enabled || mode === 'reactive' || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) {
-        publish('dormant', mode === 'reactive' ? 'Reactive mode' : 'Active Operator is inactive')
+      const muted = readRobotOperatorBodyConnection(config.sessionId).muted
+      if (!config.enabled || mode === 'reactive' || muted || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) {
+        publish('dormant', mode === 'reactive' ? 'Reactive mode' : (muted ? 'Paused by Body Control' : 'Active Operator is inactive'))
         return
       }
       publish('failed', (error as Error).message)
@@ -356,14 +372,17 @@ export async function run(): Promise<void> {
     const mode = getOperatorMode()
     if (!config.enabled || mode === 'reactive' || isSleepRuntimeActive() || !isRobotOperatorChildEnabled(CONTROLLER)) return
     const nextConnection = readRobotOperatorBodyConnection(config.sessionId)
+    const muteChanged = lastBodyMuted !== undefined && nextConnection.muted !== lastBodyMuted
     const connectionChanged = lastBodyConnected !== undefined && nextConnection.connected !== lastBodyConnected
     lastBodyConnected = nextConnection.connected
-    if (connectionChanged) {
+    lastBodyMuted = nextConnection.muted
+    if (muteChanged || connectionChanged) {
       clearBridgeDebounceTimer()
       lastBridgeWakeMs = Date.now()
       void assess()
       return
     }
+    if (nextConnection.muted) return
     if (getDefaultSubconsciousCoreModel() === null) return
     const nextPerceptionSig = extractPerceptionChangeSignature(nextConnection.sessionId)
     if (nextPerceptionSig === lastPerceptionSignature) return

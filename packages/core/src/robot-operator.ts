@@ -185,11 +185,19 @@ export function readRobotOperatorBodyConnection(sessionId?: string) {
   const body = state?.body as { authenticated?: boolean; robotId?: string } | undefined
   const gateway = state?.gateway as { robots?: Record<string, { connection_state?: string }> } | undefined
   const robot = body?.robotId ? gateway?.robots?.[body.robotId] : undefined
+  const muted = !bridge.enabled
   const connected = bridge.enabled && session?.status === 'connected'
     && state?.adapterConnected !== false && body?.authenticated === true
     && (robot?.connection_state === undefined || robot.connection_state === 'online')
-  return { sessionId: session?.sessionId ?? selectedId ?? null, robotId: body?.robotId ?? null,
-    connected, reason: connected ? null : 'Selected robot body is disconnected or unavailable' }
+  return {
+    sessionId: session?.sessionId ?? selectedId ?? null,
+    robotId: body?.robotId ?? null,
+    connected,
+    muted,
+    reason: muted
+      ? 'Paused by Body Control'
+      : (connected ? null : 'Selected robot body is disconnected or unavailable'),
+  }
 }
 
 export function isRobotOperatorChildEnabled(agent: RobotOperatorStimulusAgent): boolean {

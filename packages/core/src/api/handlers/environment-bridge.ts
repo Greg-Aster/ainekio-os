@@ -54,6 +54,7 @@ import { submitRobotBridgeRecord } from '../../buffer-admission.js';
 import { isInnerMonologueSpeechAction } from '../../nodes/output/robot-buffer.node.js';
 import { audit } from '../../audit.js';
 import { getCurrentlyActiveUser } from '../../sessions.js';
+import { isAutonomousExecution, isRobotAutonomyWorkItem } from '../../robot-operator.js';
 import { openExecutionStore } from '../../durable-execution/storage.js';
 import { relayExecutionOutbox } from '../../durable-execution/coordinator-outbox.js';
 import { ExecutionConflictError } from '../../durable-execution/types.js';
@@ -535,7 +536,7 @@ export async function handleEnvironmentBridgeBehaviorSettings(req: UnifiedReques
     store = openExecutionStore(username);
     const executions = store.active(username).filter(record => {
       if (!['running', 'waiting'].includes(record.status)) return false;
-      if (store!.task(record.executionId)) return true;
+      if (store!.task(record.executionId) || isAutonomousExecution(store!, record.executionId)) return true;
       const entry = store!.entryOrNull(record.executionId);
       return entry?.graph?.cognitiveMode === 'environment' || entry?.context?.cognitiveMode === 'environment';
     });
@@ -549,9 +550,12 @@ export async function handleEnvironmentBridgeBehaviorSettings(req: UnifiedReques
       }
       let cancelledCommandCount = 0;
       for (const task of system.getAllTasks()) {
-        if (task.username === username && task.type === 'environment_command') {
+        if (task.username !== username) continue;
+        if (task.type === 'environment_command') {
           system.cancelTask(task.id, 'Robot control switched off in Body Control');
           cancelledCommandCount += 1;
+        } else if (task.source === 'autonomy' || isRobotAutonomyWorkItem(task) || task.type === 'environment_observation') {
+          system.cancelTask(task.id, 'Robot control switched off in Body Control');
         }
       }
       audit({
@@ -622,43 +626,30 @@ export async function handleEnvironmentBridgeObservation(
     const observation = sanitizeEnvironmentBridgeObservation(timedObservation);
     recordEnvironmentBridgeDiagnosticObservation(observation);
     const username = resolveUsername()?.trim() ?? '';
+    const bridgeEnabled = readEnvironmentBridgeState().enabled;
     const graph = isBodyTriggerObservation(observation) ? resolveBodyEventGraph(observation)
       : requestHeader(req, 'x-metahuman-environment-graph')?.trim() || 'environment';
     const stateOnly = !environmentObservationNeedsCognition(observation);
-    const graphQueued = Boolean(username)
-      && /^[a-zA-Z0-9_-]{1,80}$/.test(graph)
-      && !stateOnly;
+    const graphQueued = bridgeEnabled && Boolean(username) && /^[a-zA-Z0-9_-]{1,80}$/.test(graph) && !stateOnly;
     if (!graphQueued) {
-      const reason = !username
-        ? 'no_active_authorized_user'
-        : stateOnly
-          ? 'state_only_observation'
-          : 'invalid_graph';
-      const bridge = recordEnvironmentObservation(observation);
-      if (observation.state?.locomotionMeasurement !== undefined) {
+      const reason = !bridgeEnabled ? 'bridge_disabled'
+        : !username ? 'no_active_authorized_user' : stateOnly ? 'state_only_observation' : 'invalid_graph';
+      const stateSnapshot: EnvironmentObservation = !bridgeEnabled && observation.text
+        ? { ...observation, text: undefined, metadata: { ...observation.metadata, suppressedReason: 'bridge_disabled' } }
+        : observation;
+      const bridge = recordEnvironmentObservation(stateSnapshot);
+      if (bridgeEnabled && observation.state?.locomotionMeasurement !== undefined) {
         await recordEnvironmentLocomotionMeasurement(observation.sessionId,
           observation.state.locomotionMeasurement, undefined, username);
       }
-      if (!stateOnly) {
+      if (!stateOnly && bridgeEnabled) {
         audit({
-          level: 'warn',
-          category: 'action',
-          event: 'environment_observation_not_admitted',
-          details: {
-            sessionId: observation.sessionId,
-            environmentId: observation.environmentId,
-            graph,
-            reason,
-          },
+          level: 'warn', category: 'action', event: 'environment_observation_not_admitted',
+          details: { sessionId: observation.sessionId, environmentId: observation.environmentId, graph, reason },
           actor: username || 'system',
         });
       }
-      return bridgeSuccess({
-        success: true,
-        bridge,
-        graphQueued: false,
-        reason,
-      });
+      return bridgeSuccess({ success: true, bridge, graphQueued: false, reason });
     }
     const bodyIdentity = bodyTriggerEventIdentity(observation);
     if (bodyIdentity) {
@@ -818,6 +809,9 @@ export async function handleEnvironmentBridgeTelemetry(req: UnifiedRequest): Pro
         || !['processing', 'ignored', 'failed'].includes(update.stage)
       ) {
         return bridgeFailure('Display lifecycle requires an utterance identity and stage', 400);
+      }
+      if (!readEnvironmentBridgeState().enabled) {
+        return bridgeSuccess({ success: true, skipped: true, reason: 'bridge_disabled' });
       }
       const username = resolveEnvironmentObservationUser();
       if (!username) return bridgeFailure('Display lifecycle requires an active owner', 409);

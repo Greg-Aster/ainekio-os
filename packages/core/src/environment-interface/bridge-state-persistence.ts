@@ -158,7 +158,7 @@ export function environmentBodyEpoch(observation: EnvironmentObservation | undef
 }
 
 function defaultState(): EnvironmentBridgeState {
-  return { enabled: false, updatedAt: nowIso(), sessions: {}, feedback: [] };
+  return { enabled: true, updatedAt: nowIso(), sessions: {}, feedback: [] };
 }
 
 export function boundedFeedback(items: EnvironmentFeedback[]): EnvironmentFeedback[] {

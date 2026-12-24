@@ -30,6 +30,7 @@ let executions: ReturnType<typeof core.activeRobotExecutions> = []
 let admitted = 0
 let semiAssessmentMinutes = 5
 let bodyConnected = true
+let bodyMuted = false
 let submitWorkImpl: ((input: any) => Promise<any>) | undefined
 let useRealSubconsciousGovernor = false
 let salienceEvalCount = 0
@@ -41,8 +42,9 @@ const configuration = { ...core.loadRobotOperatorConfig(), enabled: true }
 const coreMock = mock.module('@metahuman/core', { namedExports: {
   ...core, acquireLock: () => ({ release() {} }), initGlobalLogger: () => {},
   getOperatorMode: () => mode,
-  readRobotOperatorBodyConnection: () => ({ connected: bodyConnected, sessionId: 'fixture-body', robotId: 'p4',
-    reason: bodyConnected ? null : 'Selected robot body is disconnected or unavailable' }),
+  readRobotOperatorBodyConnection: () => ({ connected: !bodyMuted && bodyConnected, muted: bodyMuted,
+    sessionId: 'fixture-body', robotId: 'p4',
+    reason: bodyMuted ? 'Paused by Body Control' : (bodyConnected ? null : 'Selected robot body is disconnected or unavailable') }),
   loadActiveOperatorConfig: () => ({ autonomyMode: mode, semiAssessmentMinutes }),
   getCurrentlyActiveUser: () => ({ username: 'fixture-owner', role: 'owner' }),
   isRobotOperatorChildEnabled: () => true, isSleepRuntimeActive: () => false,
@@ -520,5 +522,41 @@ test('Unified 5 Hz SubconsciousCore (subconscious_core_v1) fails explicitly when
   } finally {
     useRealSubconsciousGovernor = false; mock.timers.reset(); setMode('reactive'); await stop()
     fs.rmSync(path.join(root, 'out/subconscious-governor'), { recursive: true, force: true })
+  }
+})
+
+test('Full Auto holds dormant (Paused by Body Control) with zero offline desire/downtime jobs when bridge is muted, and resumes cleanly on unmute', async () => {
+  bodyConnected = true; bodyMuted = false; items = []; executions = []
+  const baseline = admitted
+  setMode('full')
+  const stop = await start()
+  try {
+    await until(() => admitted === baseline + 1 && runtime?.lifecycle === 'armed')
+    items = []
+
+    // Operator mutes Ainekio OS in Body Control / Simulator (bridge.enabled = false)
+    bodyMuted = true
+    fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({ enabled: false }))
+    await until(() => runtime?.lifecycle === 'dormant' && runtime?.reason === 'Paused by Body Control')
+    const admittedOnMute = admitted
+
+    // Telemetry churn, buffer notifications, and terminal events while muted must admit 0 offline downtime jobs
+    for (let i = 0; i < 4; i += 1) {
+      fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({ enabled: false, seq: i }))
+      fs.writeFileSync(path.join(root, 'logs/run/buffer-notifications/fixture-owner-conversation.notify'), new Date().toISOString())
+      emitDomainEvent('graph.execution.completed')
+      await sleep(20)
+    }
+    assert.equal(runtime?.lifecycle, 'dormant')
+    assert.equal(runtime?.reason, 'Paused by Body Control')
+    assert.equal(admitted, admittedOnMute, 'Muted Full Auto must not launch offline desire-agent or controller work')
+
+    // Unmuting resumes Full Auto immediately (even if body is unplugged)
+    bodyConnected = false
+    bodyMuted = false
+    fs.writeFileSync(path.join(root, 'logs/run/environment-bridge-state.json'), JSON.stringify({ enabled: true }))
+    await until(() => admitted === admittedOnMute + 1 && runtime?.lifecycle === 'armed')
+  } finally {
+    bodyConnected = true; bodyMuted = false; setMode('reactive'); await stop()
   }
 })
