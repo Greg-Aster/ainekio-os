@@ -844,7 +844,17 @@ Bridge connection and transcription diagnostics; Chat does not display a
 persistent disconnected-robot banner. A firmware listening indicator proves
 capture, not delivery. Admitted work retains correlated receipts across
 reconnect without replaying physical actions, and new unsolicited input requires
-a connected recipient.
+a connected recipient. Explicit Body Control / Simulator mute
+(`bridge.enabled === false`) holds Active Operator in `dormant` (`Paused by Body
+Control`) without triggering offline `desire-agent` downtime synthesis and drops
+inbound observation cognition runs until unmuted.
+
+Host `systemd --user` supervision ([`etc/systemd/metahuman.service`](../../etc/systemd/metahuman.service)
+installed via `./start.sh --install-service`), remote `systemctl --user -H`
+lifecycle control, zero-cert laptop Secure-Context SSH port forwarding
+([`bin/remote-laptop-tunnel.sh`](../../bin/remote-laptop-tunnel.sh)), and LAN HTTPS
+reverse-proxy setups are documented in
+[`STARTUP.md`](../../STARTUP.md#remote-laptop-and-systemd-operations).
 
 Cross-installation migration of active goals, replicated durable state, and
 control handoff remain design proposals in

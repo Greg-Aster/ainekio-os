@@ -1,0 +1,18 @@
+[Unit]
+Description=MetaHuman / Ainekio OS Coordinator, Site, Voice, and Agent Services
+Wants=network-online.target llama-cpp.service
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/metahuman
+EnvironmentFile=-%h/.config/metahuman/service.env
+ExecStart=%h/metahuman/start.sh
+ExecStop=%h/metahuman/stop.sh
+SuccessExitStatus=130 143
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

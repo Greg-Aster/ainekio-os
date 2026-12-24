@@ -192,9 +192,30 @@ stop_application() {
   fi
 }
 
+ensure_node_runtime() {
+  if command -v node >/dev/null 2>&1; then
+    if [ ! -f "$REPO_ROOT/scripts/check-node-runtime.mjs" ] || node "$REPO_ROOT/scripts/check-node-runtime.mjs" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  local nvm_dir="${NVM_DIR:-$HOME/.nvm}"
+  if [ -r "$REPO_ROOT/.nvmrc" ] && [ -s "$nvm_dir/nvm.sh" ]; then
+    local requested_version
+    requested_version="$(tr -d '[:space:]' < "$REPO_ROOT/.nvmrc")"
+    # shellcheck disable=SC1090
+    source "$nvm_dir/nvm.sh"
+    nvm use --silent "$requested_version" >/dev/null 2>&1 || true
+    hash -r
+  fi
+}
+
 case "${1:-}" in
-  --services-only) stop_services ;;
+  --services-only)
+    ensure_node_runtime
+    stop_services
+    ;;
   "")
+    ensure_node_runtime
     stop_application
     stop_services
     ;;
