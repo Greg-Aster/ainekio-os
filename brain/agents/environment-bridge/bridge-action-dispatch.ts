@@ -217,7 +217,25 @@ export function createBridgeActionDispatcher(params: BridgeActionDispatcherParam
     const durationMs = typeof action.speechDurationMs === 'number'
       ? action.speechDurationMs
       : 0;
-    const artifact = artifactId ? claimRobotSpeech(artifactId) : null;
+    const actionMeta = action.metadata && typeof action.metadata === 'object' && !Array.isArray(action.metadata)
+      ? action.metadata as Record<string, unknown>
+      : undefined;
+    const speechFormat = actionMeta?.speechFormat;
+    const inlineKiolecBase64 = speechFormat === 'kiolec_v1' && typeof actionMeta?.speechKiolecBase64 === 'string'
+      ? actionMeta.speechKiolecBase64
+      : undefined;
+    if (speechFormat === 'kiolec_v1' && !inlineKiolecBase64 && !artifactId.startsWith('klc1:')) {
+      if (actionId) {
+        awaitingAdapterAcceptance.delete(actionId);
+        await reportActionDelivery(actionId, 'robot kiolec_v1 speech payload is unavailable', 'prepare');
+      }
+      return;
+    }
+    const artifact = artifactId
+      ? (inlineKiolecBase64 !== undefined
+          ? claimRobotSpeech(artifactId, inlineKiolecBase64)
+          : claimRobotSpeech(artifactId))
+      : null;
     if (!actionId || !artifact) {
       if (actionId) {
         awaitingAdapterAcceptance.delete(actionId);
@@ -228,9 +246,6 @@ export function createBridgeActionDispatcher(params: BridgeActionDispatcherParam
 
     let sending = false;
     try {
-      const actionMeta = action.metadata && typeof action.metadata === 'object'
-        ? action.metadata as Record<string, unknown>
-        : undefined;
       const speechText = typeof actionMeta?.speechText === 'string'
         ? actionMeta.speechText
         : undefined;
@@ -270,10 +285,13 @@ export function createBridgeActionDispatcher(params: BridgeActionDispatcherParam
       });
       params.diagnostics.outboundBytes += packet.length;
       params.diagnostics.outboundMessages += 1;
+      const payloadBytes = artifact.format === 'kiolec_v1' && artifact.kiolec
+        ? artifact.kiolec.length
+        : artifact.pcm.length;
       params.recordEvent({
         timestamp: new Date().toISOString(),
         kind: 'speech.render',
-        bytes: artifact.pcm.length,
+        bytes: payloadBytes,
         status: 'dispatched',
         message: actionId,
       });

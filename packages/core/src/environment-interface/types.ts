@@ -275,6 +275,20 @@ export interface ActionCoarticulationEnvelope {
   hasExplicitFace?: boolean;
 }
 
+export interface EnvironmentSpeechActionMetadata extends Record<string, unknown> {
+  owner?: 'tts-out';
+  speechFormat?: 'pcm_s16le' | 'kiolec_v1';
+  speechKiolecBase64?: string;
+  speechRequestId?: string;
+  speechChunkIndex?: number;
+  speechChunkCount?: number;
+  speechUtteranceId?: string;
+  speechExecutionId?: string;
+  speechBeatIndex?: number;
+  speechMode?: 'conversation' | 'inner';
+  speechText?: string;
+}
+
 export interface EnvironmentAction {
   locomotionGoal?: EnvironmentLocomotionGoal;
   id: string;
