@@ -23,6 +23,7 @@
     };
     provider: 'piper' | 'kokoro' | 'kiolec';
     innerProvider?: InnerVoiceProvider;
+    speakInnerDialogue?: boolean;
     outputTarget: 'local' | 'robot';
     speechDisabled?: boolean;
     kiolec?: KiolecSettings;
@@ -94,12 +95,12 @@
 
   const KIOLEC_NOTE_NAMES = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
   const KIOLEC_PRESETS = [
-    { id: 'spec-alto-bb3', label: 'Spec Alto B♭3', rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64 },
-    { id: 'oliver-puppycat-c4', label: 'Oliver / PuppyCat C4', rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70 },
+    { id: 'oliver-puppycat-c4', label: 'Oliver / PuppyCat C4', rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70 },
+    { id: 'spec-alto-bb3', label: 'Spec Alto B♭3', rootMidiQ2: 88, tempoScaleQ6: 46, warmthTiltQ7: 64 },
   ] as const;
 
   function defaultKiolecSettings(): KiolecSettings {
-    return { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: true };
+    return { rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true };
   }
 
   function formatKiolecPitch(rootMidiQ2: number): string {
@@ -134,13 +135,14 @@
     const rawInner = raw.innerProvider ?? raw.tts?.innerProvider;
     const innerProvider: InnerVoiceProvider =
       rawInner === 'piper' || rawInner === 'kokoro' || rawInner === 'kiolec' ? rawInner : 'same';
+    const speakInnerDialogue = Boolean(raw.speakInnerDialogue ?? raw.tts?.speakInnerDialogue ?? false);
     const outputTarget: 'local' | 'robot' = (raw.outputTarget ?? raw.tts?.outputTarget) === 'robot' ? 'robot' : 'local';
     const speechDisabled = Boolean(raw.speechDisabled ?? raw.tts?.speechDisabled ?? false);
     const kiolecRaw = raw.kiolec ?? raw.tts?.kiolec;
     const kiolec: KiolecSettings = {
-      rootMidiQ2: typeof kiolecRaw?.rootMidiQ2 === 'number' ? Math.max(0, Math.min(160, Math.round(kiolecRaw.rootMidiQ2))) : 88,
-      tempoScaleQ6: typeof kiolecRaw?.tempoScaleQ6 === 'number' ? Math.max(32, Math.min(128, Math.round(kiolecRaw.tempoScaleQ6))) : 64,
-      warmthTiltQ7: typeof kiolecRaw?.warmthTiltQ7 === 'number' ? Math.max(0, Math.min(128, Math.round(kiolecRaw.warmthTiltQ7))) : 64,
+      rootMidiQ2: typeof kiolecRaw?.rootMidiQ2 === 'number' ? Math.max(0, Math.min(160, Math.round(kiolecRaw.rootMidiQ2))) : 100,
+      tempoScaleQ6: typeof kiolecRaw?.tempoScaleQ6 === 'number' ? Math.max(32, Math.min(128, Math.round(kiolecRaw.tempoScaleQ6))) : 46,
+      warmthTiltQ7: typeof kiolecRaw?.warmthTiltQ7 === 'number' ? Math.max(0, Math.min(128, Math.round(kiolecRaw.warmthTiltQ7))) : 70,
       affectModulation: typeof kiolecRaw?.affectModulation === 'boolean' ? kiolecRaw.affectModulation : true,
     };
     const piperRaw = raw.piper ?? raw.tts?.piper;
@@ -156,12 +158,7 @@
         ? kokoroRaw.customVoicepacks
         : undefined;
     return {
-      ...raw,
-      provider,
-      innerProvider,
-      outputTarget,
-      speechDisabled,
-      kiolec,
+      ...raw, provider, innerProvider, speakInnerDialogue, outputTarget, speechDisabled, kiolec,
       ...(piperRaw ? {
         piper: {
           voices: piperVoices.map((v: any) => ({ id: v.id, name: v.name, language: v.language, quality: v.quality })),
@@ -226,18 +223,12 @@
       const nextTarget = detail.outputTarget ?? detail.tts?.outputTarget;
       const nextProvider = detail.provider ?? detail.tts?.provider;
       const nextInner = detail.innerProvider ?? detail.tts?.innerProvider;
+      const nextSpeakInner = detail.speakInnerDialogue ?? detail.tts?.speakInnerDialogue;
       let changed = false;
       const patched: VoiceConfig = { ...config };
-      if (typeof nextDisabled === 'boolean') {
-        patched.speechDisabled = nextDisabled;
-        savedSpeechDisabled = nextDisabled;
-        changed = true;
-      }
-      if (nextTarget === 'local' || nextTarget === 'robot') {
-        patched.outputTarget = nextTarget;
-        savedOutputTarget = nextTarget;
-        changed = true;
-      }
+      if (typeof nextDisabled === 'boolean') { patched.speechDisabled = nextDisabled; savedSpeechDisabled = nextDisabled; changed = true; }
+      if (typeof nextSpeakInner === 'boolean') { patched.speakInnerDialogue = nextSpeakInner; changed = true; }
+      if (nextTarget === 'local' || nextTarget === 'robot') { patched.outputTarget = nextTarget; savedOutputTarget = nextTarget; changed = true; }
       if (nextProvider === 'piper' || nextProvider === 'kokoro' || nextProvider === 'kiolec') {
         patched.provider = nextProvider;
         if (nextProvider === 'kiolec' && !patched.kiolec) patched.kiolec = defaultKiolecSettings();
@@ -265,12 +256,9 @@
       savedOutputTarget = synced.outputTarget;
       savedSpeechDisabled = Boolean(synced.speechDisabled);
       config = {
-        ...config,
-        provider: synced.provider,
-        innerProvider: synced.innerProvider,
-        outputTarget: synced.outputTarget,
-        speechDisabled: synced.speechDisabled,
-        kiolec: synced.kiolec ?? config.kiolec,
+        ...config, provider: synced.provider, innerProvider: synced.innerProvider,
+        speakInnerDialogue: synced.speakInnerDialogue, outputTarget: synced.outputTarget,
+        speechDisabled: synced.speechDisabled, kiolec: synced.kiolec ?? config.kiolec,
       };
     } catch {
       // Non-fatal background sync
@@ -287,6 +275,7 @@
       const settings = config ? {
         provider: config.provider,
         ...(config.innerProvider ? { innerProvider: config.innerProvider } : {}),
+        ...(typeof config.speakInnerDialogue === 'boolean' ? { speakInnerDialogue: config.speakInnerDialogue } : {}),
         outputTarget: config.outputTarget,
         speechDisabled: Boolean(config.speechDisabled),
         ...(config.kiolec ? {
@@ -774,25 +763,27 @@
       </div>
     </div>
 
-    <!-- Inner Dialogue / Reasoning Voice Provider -->
-    <div class="mb-6">
+    <!-- Inner Dialogue / Reasoning Voice -->
+    <div class="mb-6 p-4 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/50">
+      <label class="flex items-center gap-2 cursor-pointer font-medium text-gray-800 dark:text-gray-200 text-sm mb-3">
+        <input
+          id="speak-inner-dialogue-toggle"
+          type="checkbox"
+          checked={Boolean(config.speakInnerDialogue)}
+          on:change={(e) => { if (config) config = { ...config, speakInnerDialogue: e.currentTarget.checked }; }}
+          disabled={saving}
+        />
+        <span>Speak Inner Dialogue Aloud</span>
+      </label>
       <label for="inner-voice-provider" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">
         Inner Dialogue / Reasoning Voice Provider
       </label>
-      <select
-        id="inner-voice-provider"
-        value={config.innerProvider ?? 'same'}
-        on:change={(e) => handleInnerProviderChange(e.currentTarget.value as InnerVoiceProvider)}
-        disabled={saving}
-        class="select-field"
-      >
-        <option value="same">Same as Conversation</option>
-        <option value="kiolec">Kiolec (Melodic Murmur)</option>
-        <option value="kokoro">Kokoro</option>
-        <option value="piper">Piper</option>
+      <select id="inner-voice-provider" value={config.innerProvider ?? 'same'} on:change={(e) => handleInnerProviderChange(e.currentTarget.value as InnerVoiceProvider)} disabled={saving} class="select-field">
+        <option value="same">Same as Conversation</option><option value="kiolec">Kiolec (Melodic Murmur)</option>
+        <option value="kokoro">Kokoro</option><option value="piper">Piper</option>
       </select>
       <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
-        <code>tts-thinking-out</code> defaults to <code>muted: true</code> on cognitive graphs and can be unmuted (<code>muted: false</code>) in the Flow Editor when audible inner reasoning is wanted.
+        When enabled, <code>tts-thinking-out</code> nodes speak internal reasoning aloud using the Inner Dialogue provider without editing cognitive graph JSON (when off, <code>tts-thinking-out</code> stays silent at its <code>muted: true</code> graph default).
       </p>
     </div>
 

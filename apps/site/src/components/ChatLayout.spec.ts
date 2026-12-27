@@ -1570,12 +1570,13 @@ test('Voice Settings previews preserve draft options, failed saves and request o
   vm.runInContext(`config = normalizeLoadedConfig({
     provider: 'kokoro',
     innerProvider: 'kiolec',
+    speakInnerDialogue: true,
     outputTarget: 'robot',
     kokoro: { voice: 'af_heart', langCode: 'a', speed: 1.0 },
     kiolec: { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: true }
   })`, state);
   assert.equal(state.formatKiolecPitch(88), 'B♭3 · 233.1 Hz');
-  state.applyKiolecPreset({ rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70 });
+  state.applyKiolecPreset({ rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70 });
   assert.equal(state.formatKiolecPitch(100), 'C♯4 · 277.2 Hz');
   const savesBeforePreview = saved.length;
   playback = async () => 'completed';
@@ -1602,13 +1603,14 @@ test('Voice Settings previews preserve draft options, failed saves and request o
       provider: 'kiolec',
       mode: 'inner',
       requestId: 'voice-preview-5',
-      kiolec: { rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70, affectModulation: true },
+      kiolec: { rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true },
     },
   });
   assert.equal(await state.saveSettings(), true);
   assert.equal((saved.at(-1) as Record<string, any>).innerProvider, 'kiolec');
+  assert.equal((saved.at(-1) as Record<string, any>).speakInnerDialogue, true);
   assert.deepEqual((saved.at(-1) as Record<string, any>).kiolec, {
-    rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70, affectModulation: true,
+    rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true,
   });
 });
 
@@ -1630,8 +1632,10 @@ test('Voice Settings renders Kiolec tuning panel, presets, inner dialogue note, 
   const voiceBody = render(voiceComponent).body;
   assert.match(voiceBody, /Conversation Voice Provider/);
   assert.match(voiceBody, /Kiolec \(Melodic Formant — Zero-Daemon\)/);
+  assert.match(voiceBody, /id="speak-inner-dialogue-toggle"/);
+  assert.match(voiceBody, /Speak Inner Dialogue Aloud/);
   assert.match(voiceBody, /id="inner-voice-provider"/);
-  assert.match(voiceBody, /tts-thinking-out[\s\S]*?muted: true[\s\S]*?Flow Editor/);
+  assert.match(voiceBody, /tts-thinking-out[\s\S]*?without editing cognitive graph JSON/);
   assert.match(voiceBody, /Spec Alto B♭3/);
   assert.match(voiceBody, /Oliver \/ PuppyCat C4/);
   assert.match(voiceBody, /B♭3 · 233\.1 Hz/);
