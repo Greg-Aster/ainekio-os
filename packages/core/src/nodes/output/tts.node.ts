@@ -26,6 +26,12 @@ import {
   type TTSBeatDeliveryReceipt,
   type TTSOutputDelivery,
 } from '../../tts/robot-speech.js';
+import {
+  getTTSProviderCapabilities,
+  resolveEffectiveTTSProvider,
+  type TTSAffectScalars,
+} from '../../tts/interface.js';
+import { readForegroundMindState } from '../../subconscious-governor/foreground-mind.js';
 import { resolveEnvironmentSessionId, summarizeEnvironmentBridgeState } from '../../environment-interface/store.js';
 import {
   emitCoarticulationSignal,
@@ -38,6 +44,7 @@ export type SpeechBeatInput = CoarticulatedSpeechBeat;
 
 interface TTSOutputDependencies {
   getSettings: (username: string) => SpeechOutputSettings;
+  getAffect: (username: string) => TTSAffectScalars | undefined;
   queue: typeof queueTTS;
   renderRobot: (options: {
     username: string;
@@ -45,6 +52,8 @@ interface TTSOutputDependencies {
     requestId: string;
     sessionId?: string;
     mode?: 'conversation' | 'inner';
+    innerMode?: boolean;
+    affect?: TTSAffectScalars;
     utteranceId?: string;
     executionId?: string;
     beatIndex?: number;
@@ -53,8 +62,25 @@ interface TTSOutputDependencies {
   createRequestId: () => string;
 }
 
+function readUserAffectScalars(username: string): TTSAffectScalars | undefined {
+  if (!username || username === 'anonymous' || username === 'guest') return undefined;
+  try {
+    const affect = readForegroundMindState(username).affect;
+    return {
+      valence: affect.valence,
+      arousal: affect.arousal,
+      socialWarmth: affect.socialWarmth,
+      restlessness: affect.restlessness,
+      cognitiveLoad: affect.cognitiveLoad,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 const defaultTTSOutputDependencies: TTSOutputDependencies = {
   getSettings: getSpeechOutputSettings,
+  getAffect: readUserAffectScalars,
   queue: queueTTS,
   renderRobot: renderRobotSpeech,
   createRequestId: () => `tts-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -67,6 +93,7 @@ export async function deliverTTSOutput(
     mode: 'conversation' | 'inner';
     source: string;
     sessionId?: string;
+    affect?: TTSAffectScalars;
     utteranceId?: string;
     executionId?: string;
     beatIndex?: number;
@@ -115,11 +142,16 @@ export async function deliverTTSOutput(
       failOpenCoarticulation(reason);
       return { accepted: false, deliveryId: '', route, reason };
     }
-    if (settings.provider !== 'kokoro') {
-      const reason = 'Robot speech currently requires Kokoro';
+    const effectiveProvider = resolveEffectiveTTSProvider(settings, request.mode);
+    if (!getTTSProviderCapabilities(effectiveProvider)?.robotSpeechFormat) {
+      const reason = `Unsupported robot speech TTS provider: ${effectiveProvider}`;
       failOpenCoarticulation(reason);
       return { accepted: false, deliveryId: '', route: 'robot', reason };
     }
+    const innerMode = request.mode === 'inner';
+    const affect = request.affect ?? (effectiveProvider === 'kiolec'
+      ? dependencies.getAffect(request.username)
+      : undefined);
 
     try {
       const verifiedBridgeSessionId = resolveEnvironmentSessionId(request.sessionId, {
@@ -147,6 +179,8 @@ export async function deliverTTSOutput(
           username: request.username, maxAttempts: 1,
           input: { text: request.text, mode: request.mode, sessionId: effectiveSessionId, requestId,
             generation: request.generation,
+            ...(innerMode ? { innerMode: true } : {}),
+            ...(affect ? { affect } : {}),
             ...(request.utteranceId ? { utteranceId: request.utteranceId } : {}),
             ...(request.executionId ? { executionId: request.executionId } : {}),
             ...(typeof request.beatIndex === 'number' ? { beatIndex: request.beatIndex } : {}) },
@@ -160,6 +194,8 @@ export async function deliverTTSOutput(
         requestId: dependencies.createRequestId(),
         sessionId: effectiveSessionId || undefined,
         mode: request.mode,
+        ...(innerMode ? { innerMode: true } : {}),
+        ...(affect ? { affect } : {}),
         ...(request.utteranceId ? { utteranceId: request.utteranceId } : {}),
         ...(request.executionId ? { executionId: request.executionId } : {}),
         ...(typeof request.beatIndex === 'number' ? { beatIndex: request.beatIndex } : {}),

@@ -607,3 +607,249 @@ test('durable deliverTTSOutput declines cleanly instead of crashing graph execut
   });
   assert.equal(effects.length, 0);
 });
+
+test('TTSNode and prepareRobotSpeechChunks route kiolec robot speech with Layer-3 affect, innerMode, markdown sanitization, and zero disk spool files', async () => {
+  const { decodeKiolec, decodeKiolecBase64, KIOLEC_FLAG_AFFECT_ACTIVE, KIOLEC_FLAG_INNER_MODE } = await import('../../tts.js');
+  const { prepareEnvironmentCommand } = await import('../../environment-interface/store.js');
+
+  setEnvironmentBridgeEnabled(true);
+  recordEnvironmentObservation({
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'kiolec-body-01',
+    timestamp: new Date().toISOString(),
+    capabilities: { actions: ['speak', 'sendText'] },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-v2', speakerReady: true },
+    },
+  });
+
+  const kiolecUser = 'kiolec-robot-user';
+  const voiceConfigPath = getProfilePaths(kiolecUser).voiceConfig;
+  fs.mkdirSync(path.dirname(voiceConfigPath), { recursive: true });
+  fs.writeFileSync(voiceConfigPath, JSON.stringify({
+    tts: {
+      provider: 'kiolec',
+      outputTarget: 'robot',
+      speechDisabled: false,
+      kiolec: { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: true },
+    },
+    cache: { enabled: false, directory: path.join(isolatedRoot, 'cache') },
+  }));
+
+  const effects: any[] = [];
+  const execution = {
+    occurrenceId: 'kiolec-inner-occ',
+    dispatch: (effect: unknown) => {
+      effects.push(effect);
+      return { effectId: 'kiolec-effect-1' };
+    },
+  } as NonNullable<Parameters<typeof deliverTTSOutput>[0]['execution']>;
+
+  const delivery = await deliverTTSOutput({
+    username: kiolecUser,
+    text: '<think>secret reasoning</think> **Quiet** `melodic` thought!',
+    mode: 'inner',
+    source: 'environment-mode-inner',
+    sessionId: 'kiolec-body-01',
+    execution,
+  }, {
+    getAffect: () => ({ valence: 0.4, arousal: 0.6, socialWarmth: 0.8, restlessness: 0.2, cognitiveLoad: 0.3 }),
+  });
+
+  assert.deepEqual(delivery, { accepted: true, deliveryId: 'kiolec-effect-1', route: 'robot' });
+  assert.equal(effects.length, 1);
+  const workInput = effects[0].payload.input;
+  assert.equal(workInput.innerMode, true);
+  assert.deepEqual(workInput.affect, {
+    valence: 0.4,
+    arousal: 0.6,
+    socialWarmth: 0.8,
+    restlessness: 0.2,
+    cognitiveLoad: 0.3,
+  });
+
+  const spoolDir = process.env.MH_ENVIRONMENT_SPEECH_SPOOL!;
+  const beforeFiles = fs.existsSync(spoolDir) ? fs.readdirSync(spoolDir) : [];
+  const preparedChunks = [];
+  for await (const prepared of prepareRobotSpeechChunks({
+    ...workInput,
+    username: kiolecUser,
+  })) {
+    preparedChunks.push(prepared);
+  }
+  const afterFiles = fs.existsSync(spoolDir) ? fs.readdirSync(spoolDir) : [];
+  assert.deepEqual(afterFiles, beforeFiles, 'kiolec robot speech must write zero files to logs/run/environment-speech');
+  assert.equal(preparedChunks.length, 1);
+
+  const action = preparedChunks[0]!.action;
+  // Passes environment-interface/action-dispatch.ts validation without touching environment-interface
+  const command = prepareEnvironmentCommand(action, {
+    allowedActions: ['speak'],
+    source: 'system',
+    username: kiolecUser,
+  });
+  assert.equal(command.input.type, 'speak');
+  assert.equal(action.metadata?.speechFormat, 'kiolec_v1');
+  const rawKlc = decodeKiolecBase64(String(action.metadata?.speechKiolecBase64));
+  const decoded = decodeKiolec(rawKlc);
+  assert.equal(decoded.text, 'Quiet melodic thought!');
+  assert.equal(decoded.header.flags, KIOLEC_FLAG_AFFECT_ACTIVE | KIOLEC_FLAG_INNER_MODE);
+});
+
+test('split innerProvider (provider=kokoro, innerProvider=kiolec) and all-kiolec (provider=kiolec, innerProvider=same) route conversation vs inner robot speech and preserve muted inner suppression', async () => {
+  const {
+    KIOLEC_FLAG_INNER_MODE,
+    decodeKiolec,
+    decodeKiolecBase64,
+    resolveEffectiveTTSProvider,
+    ttsSettingsRequireExternalDaemon,
+  } = await import('../../tts.js');
+  const { claimRobotSpeech } = await import('../../tts/robot-audio.js');
+
+  assert.equal(resolveEffectiveTTSProvider({ provider: 'kokoro', innerProvider: 'kiolec' }, 'conversation'), 'kokoro');
+  assert.equal(resolveEffectiveTTSProvider({ provider: 'kokoro', innerProvider: 'kiolec' }, 'inner'), 'kiolec');
+  assert.equal(resolveEffectiveTTSProvider({ provider: 'kiolec', innerProvider: 'same' }, 'inner'), 'kiolec');
+  assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kokoro', innerProvider: 'kiolec' }, 'kokoro'), true);
+  assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kiolec', innerProvider: 'kokoro' }, 'kokoro'), true);
+  assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kiolec', innerProvider: 'same' }, 'kokoro'), false);
+
+  setEnvironmentBridgeEnabled(true);
+  recordEnvironmentObservation({
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'split-mode-body',
+    timestamp: new Date().toISOString(),
+    capabilities: { actions: ['speak', 'sendText'] },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-v2', speakerReady: true },
+    },
+  });
+
+  // 1. Split configuration: conversation -> Kokoro pcm_s16le; unmuted inner -> Kiolec kiolec_v1 (innerMode=true); muted inner -> suppressed
+  const splitUser = 'split-mode-robot-user';
+  const splitCfgPath = getProfilePaths(splitUser).voiceConfig;
+  fs.mkdirSync(path.dirname(splitCfgPath), { recursive: true });
+  fs.writeFileSync(splitCfgPath, JSON.stringify({
+    tts: {
+      provider: 'kokoro',
+      innerProvider: 'kiolec',
+      outputTarget: 'robot',
+      speechDisabled: false,
+      kokoro: { langCode: 'a', voice: 'af_heart', speed: 1, autoFallbackToPiper: false },
+      kiolec: { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: true },
+    },
+    cache: { enabled: false, directory: path.join(isolatedRoot, 'cache') },
+  }));
+
+  const wav = Buffer.alloc(44 + 960);
+  wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(24_000, 24); wav.writeUInt32LE(48_000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write('data', 36); wav.writeUInt32LE(wav.length - 44, 40);
+
+  let kokoroCalls = 0;
+  const kokoroSpy = mock.method(KokoroService.prototype, 'synthesizeStream', async function* () {
+    kokoroCalls += 1;
+    yield { index: 0, total: 1, text: 'Outward spoken reply.', audio: wav, isFinal: true, synthesisMs: 0, cacheHit: false };
+  });
+
+  try {
+    // Muted inner TTSNode suppresses cleanly with zero effects
+    const mutedEffects: any[] = [];
+    const mutedRes = await TTSNode.execute(
+      { innerDialogue: 'Silent inner thought.', sessionId: 'split-mode-body' },
+      {
+        username: splitUser,
+        graphExecution: { occurrenceId: 'split-muted', dispatch: (e: unknown) => { mutedEffects.push(e); return { effectId: 'x' }; } },
+      } as any,
+      { source: 'environment-mode-inner', defaultMode: 'inner', muted: true },
+    );
+    assert.equal(mutedRes.queued, false);
+    assert.equal(mutedEffects.length, 0);
+
+    // Outward conversation -> Kokoro pcm_s16le
+    const convChunks = [];
+    for await (const chunk of prepareRobotSpeechChunks({
+      username: splitUser,
+      text: 'Outward spoken reply.',
+      requestId: 'split-conv-req',
+      mode: 'conversation',
+      sessionId: 'split-mode-body',
+    })) {
+      convChunks.push(chunk);
+    }
+    assert.equal(kokoroCalls, 1);
+    assert.equal(convChunks.length, 1);
+    assert.equal(convChunks[0]!.action.metadata?.speechFormat, 'pcm_s16le');
+    const claimedPcm = claimRobotSpeech(convChunks[0]!.action.speechArtifactId!);
+    assert.equal(claimedPcm?.format, 'pcm_s16le');
+
+    // Unmuted inner -> Kiolec kiolec_v1 (innerMode=true) WITHOUT calling Kokoro
+    const innerEffects: any[] = [];
+    const innerNodeRes = await TTSNode.execute(
+      { innerDialogue: 'Audible melodic inner reflection!', sessionId: 'split-mode-body' },
+      {
+        username: splitUser,
+        graphExecution: { occurrenceId: 'split-inner-occ', dispatch: (e: unknown) => { innerEffects.push(e); return { effectId: 'split-inner-eff' }; } },
+      } as any,
+      { source: 'environment-mode-inner', defaultMode: 'inner', muted: false },
+    );
+    assert.equal(innerNodeRes.queued, true);
+    assert.equal(innerNodeRes.innerQueued, true);
+    assert.equal(innerEffects[0].payload.input.innerMode, true);
+    assert.ok(innerEffects[0].payload.input.affect, 'Split innerProvider=kiolec must attach Layer-3 affect scalars for inner mode');
+
+    const innerChunks = [];
+    for await (const chunk of prepareRobotSpeechChunks({
+      ...innerEffects[0].payload.input,
+      username: splitUser,
+    })) {
+      innerChunks.push(chunk);
+    }
+    assert.equal(kokoroCalls, 1, 'Inner Kiolec synthesis must not touch Kokoro');
+    assert.equal(innerChunks.length, 1);
+    assert.equal(innerChunks[0]!.action.metadata?.speechFormat, 'kiolec_v1');
+    const innerDecoded = decodeKiolec(decodeKiolecBase64(String(innerChunks[0]!.action.metadata?.speechKiolecBase64)));
+    assert.equal(innerDecoded.text, 'Audible melodic inner reflection!');
+    assert.notEqual(innerDecoded.header.flags & KIOLEC_FLAG_INNER_MODE, 0);
+  } finally {
+    kokoroSpy.mock.restore();
+  }
+
+  // 2. All-Kiolec configuration: provider=kiolec, innerProvider=same -> both modes dispatch kiolec_v1 with innerMode false vs true
+  const allKiolecUser = 'all-kiolec-robot-user';
+  const allKiolecCfgPath = getProfilePaths(allKiolecUser).voiceConfig;
+  fs.mkdirSync(path.dirname(allKiolecCfgPath), { recursive: true });
+  fs.writeFileSync(allKiolecCfgPath, JSON.stringify({
+    tts: {
+      provider: 'kiolec',
+      innerProvider: 'same',
+      outputTarget: 'robot',
+      speechDisabled: false,
+      kiolec: { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: false },
+    },
+    cache: { enabled: false, directory: path.join(isolatedRoot, 'cache') },
+  }));
+
+  const [outwardAllKlc] = await (async () => {
+    const out = [];
+    for await (const c of prepareRobotSpeechChunks({
+      username: allKiolecUser, text: 'Outward Kiolec.', requestId: 'all-klc-conv', mode: 'conversation', sessionId: 'split-mode-body',
+    })) out.push(c);
+    return out;
+  })();
+  const [innerAllKlc] = await (async () => {
+    const out = [];
+    for await (const c of prepareRobotSpeechChunks({
+      username: allKiolecUser, text: 'Inner Kiolec.', requestId: 'all-klc-inner', mode: 'inner', sessionId: 'split-mode-body',
+    })) out.push(c);
+    return out;
+  })();
+  const outwardHdr = decodeKiolec(decodeKiolecBase64(String(outwardAllKlc!.action.metadata?.speechKiolecBase64))).header;
+  const innerHdr = decodeKiolec(decodeKiolecBase64(String(innerAllKlc!.action.metadata?.speechKiolecBase64))).header;
+  assert.equal(outwardHdr.flags & KIOLEC_FLAG_INNER_MODE, 0);
+  assert.notEqual(innerHdr.flags & KIOLEC_FLAG_INNER_MODE, 0);
+});

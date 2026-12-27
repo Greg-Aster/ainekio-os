@@ -6,11 +6,13 @@ import test from 'node:test';
 import {
   claimRobotSpeech,
   combineRobotSpeechWavChunks,
+  discardRobotSpeech,
   normalizeRobotSpeechVolume,
   scaleRobotSpeechVolume,
   stageRobotSpeech,
   wavToRobotPcm,
 } from './robot-audio.js';
+import { encodeKiolec, kiolecDurationMs } from './kiolec-codec.js';
 
 function pcmWav(sampleRate: number, samples: number[]): Buffer {
   const data = Buffer.alloc(samples.length * 2);
@@ -113,6 +115,57 @@ test('robot speech spool cleanup removes expired .pcm.tmp debris and tolerates m
     const staged = stageRobotSpeech({ pcm: Buffer.alloc(640, 2), durationMs: 20 });
     assert.equal(fs.existsSync(staleTmp), false, 'expired temp staging files must be cleaned up');
     assert.ok(claimRobotSpeech(staged.id));
+  } finally {
+    if (previous === undefined) delete process.env.MH_ENVIRONMENT_SPEECH_SPOOL;
+    else process.env.MH_ENVIRONMENT_SPEECH_SPOOL = previous;
+    fs.rmSync(spool, { recursive: true, force: true });
+  }
+});
+
+test('kiolec_v1 robot speech staging writes zero files to disk spool and supports claim-once and inline claims', () => {
+  const spool = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-speech-klc1-'));
+  const previous = process.env.MH_ENVIRONMENT_SPEECH_SPOOL;
+  process.env.MH_ENVIRONMENT_SPEECH_SPOOL = spool;
+  try {
+    const packet = encodeKiolec('Compact melodic packet!');
+    const durationMs = kiolecDurationMs(packet);
+    const staged = stageRobotSpeech({
+      format: 'kiolec_v1',
+      kiolec: packet,
+      durationMs,
+    });
+    assert.match(staged.id, /^speech-[a-zA-Z0-9-]{1,96}$/);
+    assert.equal(staged.format, 'kiolec_v1');
+    assert.equal(fs.readdirSync(spool).length, 0, 'kiolec_v1 must write zero .klc or .pcm files to disk spool');
+
+    // Stateless inline klc1:<base64> claim
+    const inlineClaimed = claimRobotSpeech(`klc1:${staged.kiolecBase64}`);
+    assert.equal(inlineClaimed?.format, 'kiolec_v1');
+    assert.deepEqual(inlineClaimed?.kiolec, packet);
+    assert.equal(inlineClaimed?.durationMs, durationMs);
+
+    // Same-process claim-once by artifact ID
+    const claimed = claimRobotSpeech(staged.id);
+    assert.equal(claimed?.format, 'kiolec_v1');
+    assert.deepEqual(claimed?.kiolec, packet);
+    assert.equal(claimRobotSpeech(staged.id), null);
+
+    // Cross-process metadata claim with inlineKiolecBase64
+    const crossClaim = claimRobotSpeech(staged.id, staged.kiolecBase64);
+    assert.equal(crossClaim?.format, 'kiolec_v1');
+    assert.deepEqual(crossClaim?.kiolec, packet);
+
+    // Discard removes staged entry without touching disk
+    const discarded = stageRobotSpeech({ format: 'kiolec_v1', kiolec: packet, durationMs });
+    discardRobotSpeech(discarded.id);
+    assert.equal(claimRobotSpeech(discarded.id), null);
+    assert.equal(fs.readdirSync(spool).length, 0);
+
+    // Duration mismatch fails closed
+    assert.throws(
+      () => stageRobotSpeech({ format: 'kiolec_v1', kiolec: packet, durationMs: durationMs + 20 }),
+      /duration mismatch/i,
+    );
   } finally {
     if (previous === undefined) delete process.env.MH_ENVIRONMENT_SPEECH_SPOOL;
     else process.env.MH_ENVIRONMENT_SPEECH_SPOOL = previous;

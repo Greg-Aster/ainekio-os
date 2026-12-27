@@ -5,10 +5,23 @@ import { badRequestResponse, errorResponse, streamResponse } from '../types.js';
 import { systemPaths } from '../../path-builder.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { storageClient } from '../../storage-client.js';
-import { createKokoroTTSService, generateSpeech } from '../../tts.js';
+import {
+  KIOLEC_MAX_ROOT_MIDI_Q2,
+  KIOLEC_MAX_TEMPO_Q6,
+  KIOLEC_MAX_WARMTH_Q7,
+  KIOLEC_MIN_TEMPO_Q6,
+  createTTSService,
+  isSupportedTTSProvider,
+  normalizeSpeechText,
+  resolveEffectiveTTSProvider,
+  type KiolecConfig,
+  type TTSAffectScalars,
+  type TTSConfig,
+  type TTSDialogueMode,
+  type TTSStreamChunk,
+} from '../../tts.js';
 import { splitSpeechText } from '../../tts/speech-chunks.js';
-import type { KokoroStreamChunk } from '../../tts/providers/kokoro-service.js';
-import type { TTSConfig } from '../../tts/interface.js';
+import { readForegroundMindState } from '../../subconscious-governor/foreground-mind.js';
 
 const LOGICAL_VOICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const LANG_CODE_RE = /^[A-Za-z-]{1,16}$/;
@@ -25,6 +38,63 @@ function isValidLogicalVoiceId(value: unknown): value is string {
 
 function isValidPositiveRate(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function parseOptionalAffect(raw: unknown): TTSAffectScalars | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const out: TTSAffectScalars = {};
+  for (const key of ['valence', 'arousal', 'socialWarmth', 'restlessness', 'cognitiveLoad'] as const) {
+    if (obj[key] !== undefined) {
+      if (typeof obj[key] !== 'number' || !Number.isFinite(obj[key])) return null;
+      out[key] = obj[key];
+    }
+  }
+  return out;
+}
+
+function parseOptionalKiolecOverrides(raw: unknown): Partial<KiolecConfig> | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<KiolecConfig> = {};
+  if (obj.rootMidiQ2 !== undefined) {
+    if (typeof obj.rootMidiQ2 !== 'number' || !Number.isFinite(obj.rootMidiQ2)
+      || obj.rootMidiQ2 < 0 || obj.rootMidiQ2 > KIOLEC_MAX_ROOT_MIDI_Q2) return null;
+    out.rootMidiQ2 = Math.round(obj.rootMidiQ2);
+  }
+  if (obj.tempoScaleQ6 !== undefined) {
+    if (typeof obj.tempoScaleQ6 !== 'number' || !Number.isFinite(obj.tempoScaleQ6)
+      || obj.tempoScaleQ6 < KIOLEC_MIN_TEMPO_Q6 || obj.tempoScaleQ6 > KIOLEC_MAX_TEMPO_Q6) return null;
+    out.tempoScaleQ6 = Math.round(obj.tempoScaleQ6);
+  }
+  if (obj.warmthTiltQ7 !== undefined) {
+    if (typeof obj.warmthTiltQ7 !== 'number' || !Number.isFinite(obj.warmthTiltQ7)
+      || obj.warmthTiltQ7 < 0 || obj.warmthTiltQ7 > KIOLEC_MAX_WARMTH_Q7) return null;
+    out.warmthTiltQ7 = Math.round(obj.warmthTiltQ7);
+  }
+  if (obj.affectModulation !== undefined) {
+    if (typeof obj.affectModulation !== 'boolean') return null;
+    out.affectModulation = obj.affectModulation;
+  }
+  return out;
+}
+
+function readAmbientAffect(username: string): TTSAffectScalars | undefined {
+  if (!username || username === 'anonymous' || username === 'guest') return undefined;
+  try {
+    const affect = readForegroundMindState(username).affect;
+    return {
+      valence: affect.valence,
+      arousal: affect.arousal,
+      socialWarmth: affect.socialWarmth,
+      restlessness: affect.restlessness,
+      cognitiveLoad: affect.cognitiveLoad,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function sse(data: Record<string, unknown>): string {
@@ -44,8 +114,13 @@ function readJsonObject(raw: string): Record<string, any> | null {
   }
 }
 
-function resolveUserProvider(username: string, role: string): ProviderResolution {
-  let configuredProvider: unknown;
+function resolveUserProvider(
+  username: string,
+  role: string,
+  mode: TTSDialogueMode = 'conversation',
+): ProviderResolution {
+  let profileProvider: unknown;
+  let profileInnerProvider: unknown;
 
   if (role !== 'guest') {
     const profileRead = storageClient.readSync({
@@ -62,7 +137,8 @@ function resolveUserProvider(username: string, role: string): ProviderResolution
         console.error('[TTS Stream] Invalid profile voice configuration JSON for', username);
         return { ok: false, status: 500, error: 'Invalid voice configuration' };
       }
-      configuredProvider = parsed.tts?.provider;
+      profileProvider = parsed.tts?.provider;
+      profileInnerProvider = parsed.tts?.innerProvider;
     } else if (!profileRead.success && profileRead.error) {
       if (isProfileLockedError(new Error(profileRead.error))) {
         return { ok: false, status: 423, error: 'Profile is locked. Please unlock with your encryption password.' };
@@ -74,20 +150,34 @@ function resolveUserProvider(username: string, role: string): ProviderResolution
     }
   }
 
-  if (configuredProvider === undefined) {
-    const globalPath = path.join(systemPaths.etc, 'voice.json');
-    if (fs.existsSync(globalPath)) {
-      const parsed = readJsonObject(fs.readFileSync(globalPath, 'utf8'));
-      if (!parsed) {
-        console.error('[TTS Stream] Invalid global voice configuration JSON');
-        return { ok: false, status: 500, error: 'Invalid voice configuration' };
-      }
-      configuredProvider = parsed.tts?.provider;
+  let globalProvider: unknown;
+  let globalInnerProvider: unknown;
+  const globalPath = path.join(systemPaths.etc, 'voice.json');
+  if ((profileProvider === undefined || profileInnerProvider === undefined) && fs.existsSync(globalPath)) {
+    const parsed = readJsonObject(fs.readFileSync(globalPath, 'utf8'));
+    if (!parsed) {
+      console.error('[TTS Stream] Invalid global voice configuration JSON');
+      return { ok: false, status: 500, error: 'Invalid voice configuration' };
     }
+    globalProvider = parsed.tts?.provider;
+    globalInnerProvider = parsed.tts?.innerProvider;
   }
 
-  if (configuredProvider === 'piper' || configuredProvider === 'kokoro') {
-    return { ok: true, provider: configuredProvider };
+  const configuredProvider = profileProvider ?? globalProvider;
+  const configuredInnerProvider = profileInnerProvider ?? globalInnerProvider;
+
+  if (typeof configuredProvider === 'string') {
+    const effective = resolveEffectiveTTSProvider(
+      {
+        provider: configuredProvider,
+        innerProvider: typeof configuredInnerProvider === 'string' ? configuredInnerProvider : undefined,
+      },
+      mode,
+    );
+    if (isSupportedTTSProvider(effective)) {
+      return { ok: true, provider: effective };
+    }
+    return { ok: false, status: 500, error: 'Unsupported TTS provider in voice configuration' };
   }
   if (configuredProvider !== undefined) {
     return { ok: false, status: 500, error: 'Unsupported TTS provider in voice configuration' };
@@ -110,14 +200,26 @@ export const handleTtsStream: UnifiedHandler = async (req) => {
       speakingRate,
       langCode,
       requestId,
+      mode,
+      innerMode,
+      affect,
+      kiolec,
     } = req.body ?? {};
 
     if (!text || typeof text !== 'string') {
       return badRequestResponse('Text is required');
     }
 
-    if (provider !== undefined && provider !== 'piper' && provider !== 'kokoro') {
+    if (provider !== undefined && !isSupportedTTSProvider(provider)) {
       return badRequestResponse('Unsupported TTS provider');
+    }
+
+    if (mode !== undefined && mode !== 'conversation' && mode !== 'inner') {
+      return badRequestResponse('mode must be "conversation" or "inner"');
+    }
+
+    if (innerMode !== undefined && typeof innerMode !== 'boolean') {
+      return badRequestResponse('innerMode must be boolean');
     }
 
     if (voiceId !== undefined && !isValidLogicalVoiceId(voiceId)) {
@@ -144,43 +246,54 @@ export const handleTtsStream: UnifiedHandler = async (req) => {
       return badRequestResponse('Invalid requestId');
     }
 
+    const parsedAffect = parseOptionalAffect(affect);
+    if (parsedAffect === null) {
+      return badRequestResponse('Invalid affect scalars');
+    }
+
+    const parsedKiolec = parseOptionalKiolecOverrides(kiolec);
+    if (parsedKiolec === null) {
+      return badRequestResponse('Invalid Kiolec tuning overrides');
+    }
+
+    const resolvedMode: TTSDialogueMode = mode === 'inner' || innerMode === true ? 'inner' : 'conversation';
+    const resolvedInnerMode = innerMode === true || resolvedMode === 'inner';
+
     let selectedProvider: TTSConfig['provider'];
-    if (provider === 'piper' || provider === 'kokoro') {
+    if (isSupportedTTSProvider(provider)) {
       selectedProvider = provider;
     } else {
-      const resolved = resolveUserProvider(req.user.username, req.user.role);
+      const resolved = resolveUserProvider(req.user.username, req.user.role, resolvedMode);
       if (!resolved.ok) {
         return errorResponse(resolved.error, resolved.status);
       }
       selectedProvider = resolved.provider;
     }
 
-    const resolvedRate = speakingRate ?? speed;
-    const resolvedVoice = voiceId || voice;
-
-    if (selectedProvider === 'kokoro') {
-      return await handleKokoroTtsStream(req.user.username, req.signal, {
-        text,
-        voice: resolvedVoice,
-        speed: resolvedRate,
-        langCode,
-        requestId,
-      });
-    }
-
-    const paragraphs = splitSpeechText(text);
-    if (paragraphs.length === 0) {
+    const cleanedText = normalizeSpeechText(text);
+    if (!cleanedText || splitSpeechText(cleanedText).length === 0) {
       return badRequestResponse('No content to process');
     }
 
-    const response = streamResponse(streamGeneratedSpeech({
-      paragraphs,
-      selectedProvider,
-      username: req.user.username,
+    const resolvedRate = speakingRate ?? speed;
+    const resolvedVoice = voiceId || voice;
+    const resolvedAffect = parsedAffect ?? (selectedProvider === 'kiolec' ? readAmbientAffect(req.user.username) : undefined);
+    const service = createTTSService(selectedProvider, req.user.username, {
+      mode: resolvedMode,
+      ...(parsedKiolec ? { kiolec: parsedKiolec } : {}),
+    });
+
+    const response = streamResponse(streamTTSChunks(service.synthesizeStream(cleanedText, {
       signal: req.signal,
       voice: resolvedVoice,
-      speed: resolvedRate,
-    }));
+      speakingRate: resolvedRate,
+      langCode,
+      requestId,
+      mode: resolvedMode,
+      innerMode: resolvedInnerMode,
+      ...(parsedKiolec ? { kiolec: parsedKiolec } : {}),
+      ...(resolvedAffect ? { affect: resolvedAffect } : {}),
+    })));
 
     return {
       ...response,
@@ -201,36 +314,8 @@ export const handleTtsStream: UnifiedHandler = async (req) => {
   }
 };
 
-async function handleKokoroTtsStream(
-  username: string,
-  signal: AbortSignal | undefined,
-  params: {
-    text: string;
-    voice?: string;
-    speed?: number;
-    langCode?: string;
-    requestId?: string;
-  },
-) {
-  const service = createKokoroTTSService(username);
-  const response = streamResponse(streamKokoroSpeech(service.synthesizeStream(params.text, {
-    signal,
-    voice: params.voice,
-    speakingRate: params.speed,
-    langCode: params.langCode,
-    requestId: params.requestId,
-  })));
-  return {
-    ...response,
-    headers: {
-      ...response.headers,
-      'X-Accel-Buffering': 'no',
-    },
-  };
-}
-
-async function* streamKokoroSpeech(
-  chunks: AsyncIterable<KokoroStreamChunk>,
+async function* streamTTSChunks(
+  chunks: AsyncIterable<TTSStreamChunk>,
 ): AsyncGenerator<string> {
   let totalChunks = 0;
   try {
@@ -250,82 +335,7 @@ async function* streamKokoroSpeech(
     yield sse({ event: 'complete', total_chunks: totalChunks });
   } catch (error) {
     if ((error as Error)?.name === 'AbortError') return;
-    console.error('[TTS Stream] Kokoro synthesis failed:', error);
+    console.error('[TTS Stream] Synthesis failed:', error);
     yield sse({ event: 'error', error: 'Speech synthesis failed' });
-  }
-}
-
-async function* streamGeneratedSpeech(params: {
-  paragraphs: string[];
-  selectedProvider: TTSConfig['provider'];
-  username: string;
-  signal: AbortSignal | undefined;
-  voice?: string;
-  speed?: number;
-}): AsyncGenerator<string> {
-  const lookahead = 1;
-  const controller = new AbortController();
-  const signal = params.signal ? AbortSignal.any([params.signal, controller.signal]) : controller.signal;
-  const pendingGenerations = new Map<number, Promise<{ audio: Buffer } | { error: unknown }>>();
-
-  const startPrefetch = (index: number) => {
-    if (index >= params.paragraphs.length) return;
-    if (pendingGenerations.has(index)) return;
-    if (signal.aborted) return;
-
-    const paragraph = params.paragraphs[index];
-
-    const promise = generateSpeech(paragraph, {
-      provider: params.selectedProvider,
-      voice: params.voice,
-      speakingRate: params.speed,
-      username: params.username,
-      signal,
-    }).then(audio => ({ audio }), error => ({ error }));
-
-    pendingGenerations.set(index, promise);
-  };
-
-  try {
-    for (let i = 0; i < Math.min(lookahead + 1, params.paragraphs.length); i++) {
-      startPrefetch(i);
-    }
-
-    for (let i = 0; i < params.paragraphs.length; i++) {
-      signal.throwIfAborted();
-
-      startPrefetch(i);
-      for (let j = i + 1; j <= i + lookahead && j < params.paragraphs.length; j++) {
-        startPrefetch(j);
-      }
-
-      const result = await pendingGenerations.get(i);
-      pendingGenerations.delete(i);
-      if (!result) throw new Error(`Missing synthesis for phrase ${i}`);
-      if ('error' in result) throw result.error;
-      const audioBuffer = result.audio;
-      if (audioBuffer.length === 0) throw new Error(`Empty audio for phrase ${i}`);
-      signal.throwIfAborted();
-
-      yield sse({
-        chunk_index: i,
-        sentence_index: i,
-        total_sentences: params.paragraphs.length,
-        audio_base64: audioBuffer.toString('base64'),
-        audio_size: audioBuffer.length,
-        is_final: i === params.paragraphs.length - 1,
-      });
-    }
-
-    yield sse({ event: 'complete', total_chunks: params.paragraphs.length });
-  } catch (error) {
-    if ((error as Error)?.name === 'AbortError') {
-      return;
-    }
-    console.error('[TTS Stream] Error:', error);
-    yield sse({ event: 'error', error: 'Speech synthesis failed' });
-  } finally {
-    controller.abort();
-    await Promise.allSettled(pendingGenerations.values());
   }
 }

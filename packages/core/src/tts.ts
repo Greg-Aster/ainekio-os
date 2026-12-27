@@ -15,10 +15,29 @@ import { PiperService } from './tts/providers/piper-service.js';
 import { createLogger } from './logger.js';
 const log = createLogger('tts');
 import { KokoroService } from './tts/providers/kokoro-service.js';
-import type { ITextToSpeechService, TTSConfig, TTSProvider, CacheConfig, TTSSynthesizeOptions, TTSStatus } from './tts/interface.js';
+import { KiolecService } from './tts/providers/kiolec-service.js';
+import {
+  TTS_PROVIDER_CAPABILITIES, getTTSProviderCapabilities, isSupportedTTSInnerProvider,
+  isSupportedTTSProvider, resolveEffectiveTTSProvider, ttsSettingsRequireExternalDaemon,
+  type CacheConfig, type ITextToSpeechService, type ITTSService, type KiolecConfig,
+  type KokoroConfig, type PiperConfig, type TTSAffectScalars, type TTSConfig,
+  type TTSDialogueMode, type TTSInnerProvider, type TTSProvider, type TTSProviderCapabilities,
+  type TTSRobotSpeechChunk, type TTSStatus, type TTSStreamChunk, type TTSSynthesizeOptions,
+} from './tts/interface.js';
+import { normalizeSpeechText } from './tts/text-normalizer.js';
 
-// Re-export types and utilities for external use
-export type { TTSConfig, TTSProvider, CacheConfig, TTSSynthesizeOptions, TTSStatus };
+export {
+  TTS_PROVIDER_CAPABILITIES, getTTSProviderCapabilities, isSupportedTTSInnerProvider,
+  isSupportedTTSProvider, resolveEffectiveTTSProvider, ttsSettingsRequireExternalDaemon,
+  normalizeSpeechText, KiolecService,
+};
+export * from './tts/kiolec-codec.js';
+export * from './tts/kiolec-synth.js';
+export type {
+  CacheConfig, ITextToSpeechService, ITTSService, KiolecConfig, KokoroConfig, PiperConfig,
+  TTSAffectScalars, TTSConfig, TTSDialogueMode, TTSInnerProvider, TTSProvider,
+  TTSProviderCapabilities, TTSRobotSpeechChunk, TTSStatus, TTSStreamChunk, TTSSynthesizeOptions,
+};
 
 interface VoiceConfig {
   tts: TTSConfig;
@@ -188,7 +207,7 @@ function loadUserConfig(username?: string): VoiceConfig {
     tts: { ...globalConfig?.tts, ...userConfig?.tts },
     cache: { ...globalConfig?.cache, ...userConfig?.cache },
   } as VoiceConfig;
-  for (const provider of ['piper', 'kokoro'] as const) {
+  for (const provider of ['piper', 'kokoro', 'kiolec'] as const) {
     const base = globalConfig?.tts?.[provider];
     const override = userConfig?.tts?.[provider];
     if (base || override) Object.assign(merged.tts, { [provider]: { ...base, ...override } });
@@ -198,9 +217,20 @@ function loadUserConfig(username?: string): VoiceConfig {
   if (target.profilePaths && !userConfig?.cache?.directory && merged.cache && typeof merged.cache.enabled === 'boolean') {
     merged.cache.directory = path.join(target.profilePaths.root, 'out', 'voice-cache');
   }
-  if (!merged.tts.provider || typeof merged.cache.enabled !== 'boolean'
-    || typeof merged.cache.directory !== 'string' || !merged.cache.directory) {
+  if (!merged.tts.provider) {
     throw new Error('Voice configuration is incomplete. Configure speech and its cache in Voice Settings.');
+  }
+  const requiresCache = resolveEffectiveTTSProvider(merged.tts, 'conversation') !== 'kiolec'
+    || resolveEffectiveTTSProvider(merged.tts, 'inner') !== 'kiolec';
+  if (requiresCache && (
+    typeof merged.cache.enabled !== 'boolean'
+    || typeof merged.cache.directory !== 'string'
+    || !merged.cache.directory
+  )) {
+    throw new Error('Voice configuration is incomplete. Configure speech and its cache in Voice Settings.');
+  }
+  if (!requiresCache && (typeof merged.cache.enabled !== 'boolean' || typeof merged.cache.directory !== 'string')) {
+    merged.cache = { enabled: false, directory: '', maxSizeMB: 0 };
   }
   return merged;
 }
@@ -327,38 +357,46 @@ function buildKokoroService(config: VoiceConfig): KokoroService {
 }
 
 /**
- * Construct the profile-resolved Kokoro owner used by batch, streaming, and
- * robot delivery adapters.
+ * Create capability-driven TTS service for the specified or profile-configured provider.
+ * Uses explicit username when provided, otherwise falls back to current user context.
  */
-export function createKokoroTTSService(username?: string): KokoroService {
-  return buildKokoroService(resolveConfigPaths(loadUserConfig(username), username));
-}
+export function createTTSService(
+  provider?: TTSProvider,
+  username?: string,
+  options?: { mode?: TTSDialogueMode; kiolec?: Partial<KiolecConfig> },
+): ITextToSpeechService {
+  if (provider === 'kiolec') {
+    let kiolecCfg: Partial<KiolecConfig> | undefined;
+    try {
+      kiolecCfg = loadUserConfig(username).tts.kiolec;
+    } catch (error) {
+      if (!(error instanceof Error) || !/not found|incomplete/i.test(error.message)) {
+        throw error;
+      }
+    }
+    return new KiolecService(options?.kiolec ? { ...kiolecCfg, ...options.kiolec } : kiolecCfg);
+  }
 
-/**
- * Create TTS service for specified provider
- * Uses explicit username when provided, otherwise falls back to current user context
- */
-export function createTTSService(provider?: TTSProvider, username?: string): ITextToSpeechService {
   // Load user-specific config (with installation defaults for omitted fields) and resolve paths
   const rawConfig = loadUserConfig(username);
+  const selectedProvider = provider || resolveEffectiveTTSProvider(rawConfig.tts, options?.mode);
+  if (selectedProvider === 'kiolec') {
+    return new KiolecService(
+      options?.kiolec ? { ...rawConfig.tts.kiolec, ...options.kiolec } : rawConfig.tts.kiolec,
+    );
+  }
+
   const cfg = resolveConfigPaths(rawConfig, username);
-  const selectedProvider = provider || cfg.tts.provider;
-
-  // Always create fresh service (no caching) to ensure per-user paths are respected
-  let service: ITextToSpeechService;
-
   if (selectedProvider === 'kokoro') {
-    service = buildKokoroService(cfg);
-  } else if (selectedProvider === 'piper') {
+    return buildKokoroService(cfg);
+  }
+  if (selectedProvider === 'piper') {
     if (!cfg.tts.piper) {
       throw new Error('Piper TTS not configured. Please check voice.json configuration.');
     }
-    service = new PiperService(cfg.tts.piper, cfg.cache);
-  } else {
-    throw new Error(`Unsupported TTS provider: ${selectedProvider}`);
+    return new PiperService(cfg.tts.piper, cfg.cache);
   }
-
-  return service;
+  throw new Error(`Unsupported TTS provider: ${selectedProvider}`);
 }
 
 /**
@@ -372,10 +410,15 @@ export async function generateSpeech(
   options?: TTSSynthesizeOptions & { provider?: TTSProvider; username?: string }
 ): Promise<Buffer> {
   const { provider, username, ...synthesizeOptions } = options || {};
+  const mode = synthesizeOptions.mode ?? (synthesizeOptions.innerMode ? 'inner' : 'conversation');
 
   // The service reads current profile preferences and optional installation defaults
-  const service = createTTSService(provider, username);
-  return service.synthesize(text, synthesizeOptions);
+  const service = createTTSService(provider, username, { mode, kiolec: synthesizeOptions.kiolec });
+  return service.synthesize(text, {
+    ...synthesizeOptions,
+    mode,
+    innerMode: synthesizeOptions.innerMode ?? (mode === 'inner'),
+  });
 }
 
 /**

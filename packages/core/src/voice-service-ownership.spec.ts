@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { ROOT } from './paths.js'
+import { resolveEffectiveTTSProvider, ttsSettingsRequireExternalDaemon } from './tts/interface.js'
 
 const read = (relative: string) => fs.readFileSync(path.join(ROOT, relative), 'utf8')
 
@@ -22,6 +23,8 @@ for (const id of ['kokoro', 'whisper']) {
   assert.equal(typeof voiceConfig[id]?.startOnSystemBoot, 'boolean', `${id} must have an explicit system boot selection`)
   assert.equal(agentServices[id], undefined, `${id} must never be registered as an Agent Monitor service`)
 }
+assert.equal(voiceConfig.kiolec, undefined, 'kiolec runs 100% in-process and must never register an external voice daemon')
+assert.equal(agentServices.kiolec, undefined, 'kiolec must never register as an Agent Monitor service')
 
 const agentMonitorOwners = [
   'packages/core/src/agent-monitor.ts',
@@ -106,6 +109,26 @@ assert.doesNotMatch(addonsHandler, /server_defaults\.py/, 'addons handler must n
 
 const voiceTemplate = JSON.parse(read('etc/voice.json.template'))
 assert.equal(voiceTemplate.tts?.provider, 'kokoro', 'voice template must default tts.provider to kokoro')
+assert.equal(voiceTemplate.tts?.innerProvider, 'same', 'voice template must default tts.innerProvider to same')
+assert.match(
+  voiceSettings,
+  /ttsSettingsRequireExternalDaemon\(next,\s*'kokoro'\)/,
+  'Voice Settings must start the external Kokoro daemon iff either conversation or effective innerProvider uses kokoro',
+)
+assert.equal(resolveEffectiveTTSProvider({ provider: 'kokoro', innerProvider: 'same' }, 'inner'), 'kokoro')
+assert.equal(resolveEffectiveTTSProvider({ provider: 'kokoro', innerProvider: 'kiolec' }, 'inner'), 'kiolec')
+assert.equal(resolveEffectiveTTSProvider({ provider: 'kokoro', innerProvider: 'kiolec' }, 'conversation'), 'kokoro')
+assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kokoro', innerProvider: 'kiolec' }, 'kokoro'), true)
+assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kiolec', innerProvider: 'kokoro' }, 'kokoro'), true)
+assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kiolec', innerProvider: 'same' }, 'kokoro'), false)
+assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kiolec', innerProvider: 'piper' }, 'kokoro'), false)
+assert.deepEqual(voiceTemplate.tts?.kiolec, {
+  rootMidiQ2: 88,
+  tempoScaleQ6: 64,
+  warmthTiltQ7: 64,
+  affectModulation: true,
+  outputFormat: 'wav',
+}, 'voice template must document canonical tts.kiolec defaults while keeping kokoro as template default')
 assert.equal(voiceTemplate.cache?.directory, '{PROFILE_DIR}/out/voice-cache', 'voice template cache directory must be profile-scoped')
 assert.deepEqual(voiceTemplate.stt?.whisper?.server, { useServer: true, autoStart: true }, 'voice template must include Whisper server preferences')
 assert.equal(voiceTemplate.stt?.whisper?.model, undefined, 'voice template must not carry machine-level Whisper model')

@@ -6,6 +6,7 @@ import { assertProfileMemoryAvailable } from '../locks.js';
 import { storageClient } from '../storage-client.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
 import { clearLocalTTSPlaybackOnInterruption } from './local-playback-state.js';
+import type { TTSProvider } from './interface.js';
 
 export const TTS_DELIVERY_LEASE_MS = 20_000;
 export const TTS_DELIVERY_RETRY_DELAY_MS = 5_000;
@@ -135,6 +136,7 @@ export interface TTSQueueItem {
   id: string;
   text: string;
   mode: 'conversation' | 'inner';
+  provider?: TTSProvider;
   source?: string;
   timestamp: number;
   generation?: number;
@@ -263,6 +265,7 @@ export class TTSDeliveryQueueStore {
     source?: string,
     expectedGeneration?: number,
     identity?: { id: string; createdAt: number },
+    provider?: TTSProvider,
   ): TTSQueueItem | null {
     if (!text?.trim()) return null;
 
@@ -299,6 +302,7 @@ export class TTSDeliveryQueueStore {
         id: identity?.id ?? `tts-${now}-${Math.random().toString(36).slice(2, 8)}`,
         text: text.trim(),
         mode,
+        ...(provider ? { provider } : {}),
         source,
         timestamp: identity?.createdAt ?? now,
         generation,
@@ -730,10 +734,11 @@ export function queueTTS(
   source?: string,
   expectedGeneration?: number,
   identity?: { id: string; createdAt: number },
+  provider?: TTSProvider,
 ): TTSQueueItem | null {
   if (!isAuthenticatedQueueUser(username)) return null;
   assertProfileMemoryAvailable(username);
-  return createTTSDeliveryQueueStore(username).enqueue(text, mode, source, expectedGeneration, identity);
+  return createTTSDeliveryQueueStore(username).enqueue(text, mode, source, expectedGeneration, identity, provider);
 }
 
 export function interruptTTSQueue(

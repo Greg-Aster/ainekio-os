@@ -1,0 +1,263 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  KIOLEC_FLAG_AFFECT_ACTIVE,
+  KIOLEC_FLAG_INNER_MODE,
+  KiolecCodecError,
+  KiolecSynth,
+  coalesceKiolec,
+  decodeKiolec,
+  decodeKiolecBase64,
+  encodeKiolec,
+  encodeKiolecBase64,
+  kiolecDurationMs,
+  resolveKiolecHeaderOptions,
+  synthesizeKiolecPcm,
+  synthesizeKiolecSamples,
+  synthesizeKiolecWav,
+  validateKiolec,
+} from '../tts.js';
+import { KiolecService } from './providers/kiolec-service.js';
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const CORE_FIXTURE_PATH = path.join(THIS_DIR, 'fixtures', 'kiolec-v1-vectors.json');
+const AINEKIO_ROOT = path.resolve(THIS_DIR, '../../../../../Ainekio');
+const AINEKIO_FIXTURE_PATH = path.join(
+  AINEKIO_ROOT,
+  'Slave/software/protocol/fixtures/kiolec-v1-vectors.json',
+);
+
+interface GoldenSyllable {
+  pitch_degree: number;
+  formant: number;
+  onset_formant: number;
+  flags: number;
+  blocks_20ms: number;
+}
+
+interface GoldenVector {
+  name: string;
+  text: string;
+  header: {
+    flags: number;
+    root_midi_q2: number;
+    tempo_scale_q6: number;
+    warmth_tilt_q7: number;
+  };
+  expected_packet_hex: string;
+  expected_packet_base64: string;
+  expected_packet_bytes: number;
+  expected_cell_count: number;
+  expected_duration_ms: number;
+  expected_pcm_samples: number;
+  expected_pcm_peak_abs: number;
+  expected_syllables: GoldenSyllable[];
+}
+
+const fixtureDoc = JSON.parse(fs.readFileSync(CORE_FIXTURE_PATH, 'utf8')) as {
+  version: number;
+  vectors: GoldenVector[];
+};
+
+test('KLC1 Core fixture matches canonical Ainekio golden vector fixture byte-for-byte', () => {
+  assert.equal(fixtureDoc.version, 1);
+  assert.equal(fixtureDoc.vectors.length, 8);
+  if (fs.existsSync(AINEKIO_FIXTURE_PATH)) {
+    assert.equal(
+      fs.readFileSync(CORE_FIXTURE_PATH, 'utf8'),
+      fs.readFileSync(AINEKIO_FIXTURE_PATH, 'utf8'),
+      'Core KLC1 fixture must stay byte-identical to Ainekio protocol fixture',
+    );
+  }
+});
+
+test('KLC1 TypeScript codec, coalescer, and float32 synth match all 8 golden vectors', () => {
+  for (const vec of fixtureDoc.vectors) {
+    const packet = encodeKiolec(vec.text, {
+      flags: vec.header.flags,
+      rootMidiQ2: vec.header.root_midi_q2,
+      tempoScaleQ6: vec.header.tempo_scale_q6,
+      warmthTiltQ7: vec.header.warmth_tilt_q7,
+    });
+
+    assert.equal(packet.length, vec.expected_packet_bytes, `${vec.name}: packet byte length`);
+    assert.equal(packet.toString('hex'), vec.expected_packet_hex, `${vec.name}: bit-exact packet hex`);
+    assert.equal(encodeKiolecBase64(packet), vec.expected_packet_base64, `${vec.name}: RFC 4648 base64`);
+    assert.deepEqual(decodeKiolecBase64(vec.expected_packet_base64), packet, `${vec.name}: base64 round-trip`);
+
+    const decoded = decodeKiolec(packet);
+    assert.equal(decoded.text, vec.text, `${vec.name}: lossless UTF-8 round-trip`);
+    assert.equal(decoded.header.cellCount, vec.expected_cell_count, `${vec.name}: cell_count`);
+    assert.equal(decoded.header.flags, vec.header.flags);
+    assert.equal(decoded.header.rootMidiQ2, vec.header.root_midi_q2);
+    assert.equal(decoded.header.tempoScaleQ6, vec.header.tempo_scale_q6);
+    assert.equal(decoded.header.warmthTiltQ7, vec.header.warmth_tilt_q7);
+
+    const coalesced = coalesceKiolec(packet);
+    assert.equal(coalesced.durationMs, vec.expected_duration_ms, `${vec.name}: deterministic durationMs`);
+    assert.equal(kiolecDurationMs(packet), vec.expected_duration_ms);
+    assert.deepEqual(
+      coalesced.syllables.map(s => ({
+        pitch_degree: s.pitchDegree,
+        formant: s.formant,
+        onset_formant: s.onsetFormant,
+        flags: s.flags,
+        blocks_20ms: s.blocks20ms,
+      })),
+      vec.expected_syllables,
+      `${vec.name}: coalesced syllable frames`,
+    );
+
+    const samples = synthesizeKiolecSamples(packet);
+    assert.equal(samples.length, vec.expected_pcm_samples, `${vec.name}: PCM sample count`);
+    let peakAbs = 0;
+    for (let i = 0; i < samples.length; i += 1) {
+      const a = Math.abs(samples[i]!);
+      if (a > peakAbs) peakAbs = a;
+    }
+    assert.ok(
+      Math.abs(peakAbs - vec.expected_pcm_peak_abs) <= 1,
+      `${vec.name}: peak_abs ${peakAbs} vs expected ${vec.expected_pcm_peak_abs} (> 1 LSB)`,
+    );
+
+    // Arbitrary 73-sample streaming chunk invariance vs full-buffer render
+    const chunkedSynth = new KiolecSynth(packet);
+    const chunkedOut = new Int16Array(samples.length);
+    let offset = 0;
+    while (!chunkedSynth.finished) {
+      const n = chunkedSynth.renderInto(chunkedOut, offset, 73);
+      if (n === 0) break;
+      offset += n;
+    }
+    assert.equal(offset, samples.length, `${vec.name}: 73-sample chunked total length`);
+    assert.deepEqual(chunkedOut, samples, `${vec.name}: 32-sample control-grid chunk invariance`);
+  }
+});
+
+test('KLC1 TypeScript float32 synth matches C11 libainekio_kiolec.so sample-by-sample within <= 1 LSB', (t) => {
+  const nativePy = path.join(AINEKIO_ROOT, 'Slave/software/protocol/kiolec_native.py');
+  if (!fs.existsSync(nativePy)) {
+    t.skip('Sibling Ainekio kiolec_native.py is not present in this workspace');
+    return;
+  }
+
+  const hexPackets = fixtureDoc.vectors.map(v => v.expected_packet_hex);
+  const pyScript = [
+    'import binascii, json, sys',
+    'from protocol.kiolec_native import kiolec_synthesize_pcm',
+    'packets = json.loads(sys.argv[1])',
+    'out = [binascii.hexlify(kiolec_synthesize_pcm(bytes.fromhex(h))).decode("ascii") for h in packets]',
+    'print(json.dumps(out))',
+  ].join('; ');
+
+  const rawOut = execFileSync(
+    'python3',
+    ['-c', pyScript, JSON.stringify(hexPackets)],
+    {
+      env: {
+        ...process.env,
+        PYTHONPATH: path.join(AINEKIO_ROOT, 'Slave/software'),
+      },
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+    },
+  );
+  const cPcmHexList = JSON.parse(rawOut.trim()) as string[];
+  assert.equal(cPcmHexList.length, fixtureDoc.vectors.length);
+
+  for (let idx = 0; idx < fixtureDoc.vectors.length; idx += 1) {
+    const vec = fixtureDoc.vectors[idx]!;
+    const packet = Buffer.from(vec.expected_packet_hex, 'hex');
+    const tsPcm = synthesizeKiolecPcm(packet);
+    const cPcm = Buffer.from(cPcmHexList[idx]!, 'hex');
+    assert.equal(tsPcm.length, cPcm.length, `${vec.name}: PCM byte length vs C11`);
+
+    let maxDiff = 0;
+    for (let byteOffset = 0; byteOffset < tsPcm.length; byteOffset += 2) {
+      const tsSample = tsPcm.readInt16LE(byteOffset);
+      const cSample = cPcm.readInt16LE(byteOffset);
+      const diff = Math.abs(tsSample - cSample);
+      if (diff > maxDiff) maxDiff = diff;
+    }
+    assert.ok(
+      maxDiff <= 1,
+      `${vec.name}: TS float32 vs C11 sample diff ${maxDiff} exceeds 1 LSB`,
+    );
+  }
+});
+
+test('KLC1 validator rejects corrupt magic, trailing padding bits, bad escapes, and invalid UTF-8', () => {
+  const valid = encodeKiolec('Hello Kiolec!');
+  assert.equal(decodeKiolec(valid).text, 'Hello Kiolec!');
+
+  const badMagic = Buffer.from(valid);
+  badMagic[0] = 0x58;
+  assert.throws(() => validateKiolec(badMagic), (e: unknown) => e instanceof KiolecCodecError && e.code === 'ERR_HEADER');
+
+  // Corrupt trailing padding bit on a 1-cell packet (6 bits -> 2 trailing bits must be 0)
+  const oneCell = encodeKiolec('a');
+  const badTail = Buffer.from(oneCell);
+  badTail[badTail.length - 1]! |= 0x01;
+  assert.throws(() => validateKiolec(badTail), (e: unknown) => e instanceof KiolecCodecError && e.code === 'ERR_CORRUPT');
+
+  // Overlong UTF-8 raw bytes must be rejected by encodeKiolec
+  assert.throws(
+    () => encodeKiolec(new Uint8Array([0xc0, 0xaf])),
+    (e: unknown) => e instanceof KiolecCodecError && e.code === 'ERR_UTF8',
+  );
+  // Unpaired UTF-16 surrogate in JS string must be rejected
+  assert.throws(
+    () => encodeKiolec('bad-\ud800-surrogate'),
+    (e: unknown) => e instanceof KiolecCodecError && e.code === 'ERR_UTF8',
+  );
+  // Whitespace or bad padding in strict RFC 4648 base64 must be rejected
+  assert.throws(() => decodeKiolecBase64('S0xD MRBYQEAAAA=='), KiolecCodecError);
+});
+
+test('KiolecService synthesizes valid 16 kHz mono WAV and compact robot frames with affect & innerMode', async () => {
+  const service = new KiolecService();
+  assert.equal(service.getStatus().available, true);
+  assert.equal(service.capabilities.requiresExternalDaemon, false);
+  assert.equal(service.capabilities.robotSpeechFormat, 'kiolec_v1');
+
+  const wav = await service.synthesize('<think>internal</think> **Hello**, `world`!');
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+  assert.equal(wav.readUInt16LE(22), 1); // mono
+  assert.equal(wav.readUInt32LE(24), 16_000); // 16 kHz
+  assert.equal(wav.readUInt16LE(34), 16); // s16le
+
+  // Inner mode header resolution matches canonical golden vector #8 defaults (88,64,64 -> flags=2, 84,56,48)
+  const innerHdr = resolveKiolecHeaderOptions(undefined, { innerMode: true });
+  assert.deepEqual(innerHdr, {
+    flags: KIOLEC_FLAG_INNER_MODE,
+    rootMidiQ2: 84,
+    tempoScaleQ6: 56,
+    warmthTiltQ7: 48,
+  });
+
+  const robotFrames = [];
+  for await (const frame of service.synthesizeRobotFrames('<think>skip</think> *Warm* greeting!', {
+    innerMode: true,
+    affect: { valence: 0.5, arousal: 0.7, socialWarmth: 0.8 },
+  })) {
+    robotFrames.push(frame);
+  }
+  assert.equal(robotFrames.length, 1);
+  const first = robotFrames[0]!;
+  assert.equal(first.format, 'kiolec_v1');
+  if (first.format === 'kiolec_v1') {
+    const decoded = decodeKiolec(first.kiolec);
+    assert.equal(decoded.text, 'Warm greeting!');
+    assert.equal(
+      decoded.header.flags,
+      KIOLEC_FLAG_AFFECT_ACTIVE | KIOLEC_FLAG_INNER_MODE,
+    );
+    assert.equal(first.durationMs, kiolecDurationMs(first.kiolec));
+    assert.ok(synthesizeKiolecWav(first.kiolec).length > 44);
+  }
+});

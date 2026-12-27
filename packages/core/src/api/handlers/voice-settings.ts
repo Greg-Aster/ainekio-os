@@ -10,6 +10,11 @@ import {
   isVoiceServiceDeviceEnvironmentControlled,
   updateVoiceServiceDevice,
 } from '../../voice-service-manager.js';
+import {
+  isSupportedTTSInnerProvider,
+  isSupportedTTSProvider,
+  ttsSettingsRequireExternalDaemon,
+} from '../../tts/interface.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -182,6 +187,7 @@ function loadKokoroVoices(rootDir: string, profileRoot?: string): PublicKokoroVo
 type VoiceConfig = {
   tts: {
     provider: string;
+    innerProvider?: string;
     outputTarget: 'local' | 'robot';
     speechDisabled?: boolean;
     piper: {
@@ -199,6 +205,13 @@ type VoiceConfig = {
       useCustomVoicepack: boolean;
       customVoicepackPath?: string;
       normalizeCustomVoicepacks?: boolean;
+    };
+    kiolec?: {
+      rootMidiQ2: number;
+      tempoScaleQ6: number;
+      warmthTiltQ7: number;
+      affectModulation: boolean;
+      outputFormat?: string;
     };
     [key: string]: any;
   };
@@ -236,6 +249,7 @@ function buildDefaultVoiceConfig(
   return {
     tts: {
       provider: 'piper',
+      innerProvider: 'same',
       outputTarget: 'local',
       speechDisabled: false,
       piper: {
@@ -252,6 +266,13 @@ function buildDefaultVoiceConfig(
         autoFallbackToPiper: true,
         useCustomVoicepack: false,
         normalizeCustomVoicepacks: true,
+      },
+      kiolec: {
+        rootMidiQ2: 88,
+        tempoScaleQ6: 64,
+        warmthTiltQ7: 64,
+        affectModulation: true,
+        outputFormat: 'wav',
       },
     },
     stt: {
@@ -291,8 +312,15 @@ function normalizeVoiceConfig(
     ? (JSON.parse(JSON.stringify(rawConfig)) as VoiceConfig)
     : buildDefaultVoiceConfig(profileRoot, rootDir, voicesDir, defaultVoice);
 
-  config.tts = config.tts ?? ({ provider: 'piper', outputTarget: 'local', piper: {} } as VoiceConfig['tts']);
-  config.tts.provider = config.tts.provider === 'kokoro' ? 'kokoro' : 'piper';
+  config.tts = config.tts ?? ({ provider: 'piper', innerProvider: 'same', outputTarget: 'local', piper: {} } as VoiceConfig['tts']);
+  config.tts.provider = config.tts.provider === 'kokoro'
+    ? 'kokoro'
+    : config.tts.provider === 'kiolec'
+      ? 'kiolec'
+      : 'piper';
+  config.tts.innerProvider = isSupportedTTSInnerProvider(config.tts.innerProvider)
+    ? config.tts.innerProvider
+    : 'same';
   if (config.tts.outputTarget !== 'robot' && config.tts.outputTarget !== 'local') {
     config.tts.outputTarget = 'local';
   }
@@ -365,6 +393,21 @@ function normalizeVoiceConfig(
   for (const key of ['device', 'server', 'splitPattern']) {
     delete staleKokoroSettings[key];
   }
+
+  const rawKiolec = (config.tts.kiolec && typeof config.tts.kiolec === 'object' ? config.tts.kiolec : {}) as Record<string, unknown>;
+  config.tts.kiolec = {
+    rootMidiQ2: typeof rawKiolec.rootMidiQ2 === 'number' && Number.isFinite(rawKiolec.rootMidiQ2)
+      ? Math.round(clamp(rawKiolec.rootMidiQ2, 0, 160))
+      : 88,
+    tempoScaleQ6: typeof rawKiolec.tempoScaleQ6 === 'number' && Number.isFinite(rawKiolec.tempoScaleQ6)
+      ? Math.round(clamp(rawKiolec.tempoScaleQ6, 32, 128))
+      : 64,
+    warmthTiltQ7: typeof rawKiolec.warmthTiltQ7 === 'number' && Number.isFinite(rawKiolec.warmthTiltQ7)
+      ? Math.round(clamp(rawKiolec.warmthTiltQ7, 0, 128))
+      : 64,
+    affectModulation: typeof rawKiolec.affectModulation === 'boolean' ? rawKiolec.affectModulation : true,
+    outputFormat: 'wav',
+  };
 
   config.cache = config.cache ?? {
     enabled: true,
@@ -544,6 +587,7 @@ export async function handleGetVoiceSettings(req: UnifiedRequest): Promise<Unifi
         kokoroFallbackReason: kokoroStatus.health?.fallback_reason ?? null,
       },
       provider: providerForUI,
+      innerProvider: config.tts.innerProvider ?? 'same',
       outputTarget: config.tts.outputTarget,
       speechDisabled: config.tts.speechDisabled === true,
       piper: {
@@ -564,6 +608,12 @@ export async function handleGetVoiceSettings(req: UnifiedRequest): Promise<Unifi
         device: kokoroSystemConfig.device,
         voices: kokoroVoices,
         customVoicepacks,
+      },
+      kiolec: {
+        rootMidiQ2: config.tts.kiolec?.rootMidiQ2 ?? 88,
+        tempoScaleQ6: config.tts.kiolec?.tempoScaleQ6 ?? 64,
+        warmthTiltQ7: config.tts.kiolec?.warmthTiltQ7 ?? 64,
+        affectModulation: config.tts.kiolec?.affectModulation ?? true,
       },
       stt: {
         model: whisperSystemConfig.model || 'base.en',
@@ -600,10 +650,12 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
     const ttsInput = body.tts && typeof body.tts === 'object' ? body.tts as Record<string, any> : undefined;
     const provider = body.provider ?? ttsInput?.provider;
+    const innerProvider = body.innerProvider ?? ttsInput?.innerProvider;
     const outputTarget = body.outputTarget ?? ttsInput?.outputTarget;
     const speechDisabled = body.speechDisabled ?? ttsInput?.speechDisabled;
     const piper = body.piper ?? ttsInput?.piper;
     const kokoro = body.kokoro ?? ttsInput?.kokoro;
+    const kiolec = body.kiolec ?? ttsInput?.kiolec;
     const stt = body.stt;
 
     const requestedKokoroDevice = kokoro?.device;
@@ -629,8 +681,11 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
       return errorResponse('Whisper device is controlled by MH_WHISPER_DEVICE and cannot be changed here', 409);
     }
 
-    if (provider !== undefined && provider !== 'piper' && provider !== 'kokoro') {
+    if (provider !== undefined && !isSupportedTTSProvider(provider)) {
       return errorResponse('Unsupported TTS provider', 400);
+    }
+    if (innerProvider !== undefined && !isSupportedTTSInnerProvider(innerProvider)) {
+      return errorResponse('Unsupported TTS innerProvider', 400);
     }
     if (outputTarget !== undefined && outputTarget !== 'local' && outputTarget !== 'robot') {
       return errorResponse('outputTarget must be "local" or "robot"', 400);
@@ -656,11 +711,14 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
       return errorResponse(loaded.error, loaded.status);
     }
     const { config, profileRoot } = loaded;
-    const previousProvider = config.tts.provider;
+    const previousTts = { provider: config.tts.provider, innerProvider: config.tts.innerProvider };
 
     // Update the selected provider and speech output preferences
     if (provider) {
       config.tts.provider = provider;
+    }
+    if (innerProvider !== undefined) {
+      config.tts.innerProvider = innerProvider;
     }
     if (outputTarget === 'local' || outputTarget === 'robot') {
       config.tts.outputTarget = outputTarget;
@@ -764,6 +822,45 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
       }
     }
 
+    // Update Kiolec settings
+    if (kiolec && typeof kiolec === 'object') {
+      const kiolecCfg = config.tts.kiolec || {
+        rootMidiQ2: 88,
+        tempoScaleQ6: 64,
+        warmthTiltQ7: 64,
+        affectModulation: true,
+        outputFormat: 'wav',
+      };
+      if (kiolec.rootMidiQ2 !== undefined) {
+        if (typeof kiolec.rootMidiQ2 !== 'number' || !Number.isFinite(kiolec.rootMidiQ2)
+          || kiolec.rootMidiQ2 < 0 || kiolec.rootMidiQ2 > 160) {
+          return errorResponse('Kiolec rootMidiQ2 must be between 0 and 160', 400);
+        }
+        kiolecCfg.rootMidiQ2 = Math.round(kiolec.rootMidiQ2);
+      }
+      if (kiolec.tempoScaleQ6 !== undefined) {
+        if (typeof kiolec.tempoScaleQ6 !== 'number' || !Number.isFinite(kiolec.tempoScaleQ6)
+          || kiolec.tempoScaleQ6 < 32 || kiolec.tempoScaleQ6 > 128) {
+          return errorResponse('Kiolec tempoScaleQ6 must be between 32 and 128', 400);
+        }
+        kiolecCfg.tempoScaleQ6 = Math.round(kiolec.tempoScaleQ6);
+      }
+      if (kiolec.warmthTiltQ7 !== undefined) {
+        if (typeof kiolec.warmthTiltQ7 !== 'number' || !Number.isFinite(kiolec.warmthTiltQ7)
+          || kiolec.warmthTiltQ7 < 0 || kiolec.warmthTiltQ7 > 128) {
+          return errorResponse('Kiolec warmthTiltQ7 must be between 0 and 128', 400);
+        }
+        kiolecCfg.warmthTiltQ7 = Math.round(kiolec.warmthTiltQ7);
+      }
+      if (kiolec.affectModulation !== undefined) {
+        if (typeof kiolec.affectModulation !== 'boolean') {
+          return errorResponse('Kiolec affectModulation must be boolean', 400);
+        }
+        kiolecCfg.affectModulation = kiolec.affectModulation;
+      }
+      config.tts.kiolec = kiolecCfg;
+    }
+
     // Update STT (Whisper) profile preferences (machine-level settings live in etc/voice-servers.json)
     if (stt && typeof stt === 'object') {
       const whisperInput = stt.whisper && typeof stt.whisper === 'object' ? stt.whisper : undefined;
@@ -829,7 +926,10 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
           const update = await updateVoiceServiceDevice('whisper', requestedWhisperDevice);
           whisperRestarted = update.restarted;
         }
-        await syncTTSBackends(previousProvider, config.tts.provider);
+        await syncTTSBackends(previousTts, {
+          provider: config.tts.provider,
+          innerProvider: config.tts.innerProvider,
+        });
       }
 
       const responseProvider = config.tts.provider;
@@ -846,6 +946,7 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
       return successResponse({
         success: true,
         provider: responseProvider,
+        innerProvider: config.tts.innerProvider ?? 'same',
         kokoroDevice: appliedKokoroConfig.device,
         kokoroActiveDevice: appliedKokoroStatus.health?.device ?? null,
         kokoroFallbackReason: appliedKokoroStatus.health?.fallback_reason ?? null,
@@ -871,12 +972,16 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
   }
 }
 
-async function syncTTSBackends(previousProvider: string, nextProvider: string): Promise<void> {
-  // Device changes are applied separately through updateVoiceServiceDevice.
-  if (previousProvider === nextProvider) return;
-  console.log(`[voice-settings] Provider switch: ${previousProvider} → ${nextProvider}`);
-  if (nextProvider === 'kokoro') {
+async function syncTTSBackends(
+  previous: { provider: string; innerProvider?: string },
+  next: { provider: string; innerProvider?: string },
+): Promise<void> {
+  // Require the external Kokoro daemon iff either conversation or effective innerProvider uses kokoro.
+  const prevNeedsKokoro = ttsSettingsRequireExternalDaemon(previous, 'kokoro');
+  const nextNeedsKokoro = ttsSettingsRequireExternalDaemon(next, 'kokoro');
+  if (prevNeedsKokoro === nextNeedsKokoro) return;
+  if (nextNeedsKokoro) {
     await ensureVoiceServiceRunning('kokoro');
-    console.log('[voice-settings] Switched to Kokoro (shared system service is running)');
+    console.log('[voice-settings] Enabled Kokoro daemon for active TTS lane');
   }
 }

@@ -17,13 +17,16 @@ const { storageClient } = await import('./storage-client.js');
 const { withUserContext } = await import('./context.js');
 const {
   clearTTSCache,
-  createKokoroTTSService,
+  createTTSService,
   generateSpeech,
   getTTSStatus,
   mixWAVBuffers,
 } = await import('./tts.js');
 const { PiperService } = await import('./tts/providers/piper-service.js');
+const { handleTtsGenerate } = await import('./api/handlers/tts.js');
 const { handleTtsStream } = await import('./api/handlers/tts-stream.js');
+const { handleGetVoiceSettings, handleSaveVoiceSettings } = await import('./api/handlers/voice-settings.js');
+await import('./tts/kiolec.spec.js');
 const originalFetch = globalThis.fetch;
 const globalFile = path.join(root, 'etc', 'voice.json');
 const requests: Array<Record<string, unknown>> = [];
@@ -69,7 +72,7 @@ test('batch and streaming use profile settings without a global voice file', asy
   const audio = await generateSpeech('Synthetic greeting.', { username: 'fixture' });
   assert.equal(audio.toString(), 'synthetic-audio');
   const chunks = [];
-  for await (const chunk of createKokoroTTSService('fixture').synthesizeStream('Synthetic stream.')) chunks.push(chunk);
+  for await (const chunk of createTTSService('kokoro', 'fixture').synthesizeStream('Synthetic stream.')) chunks.push(chunk);
   assert.equal(chunks.length, 1);
   assert(requests.every(request => request.voice === 'am_adam' && request.speed === 0.9));
   assert.equal(fs.existsSync(globalFile), false);
@@ -334,4 +337,242 @@ test('getTTSStatus and clearTTSCache support explicit kokoro provider', async ()
   clearTTSCache('kokoro', 'status-user');
   const afterClear = await getTTSStatus('kokoro', 'status-user');
   assert.equal(afterClear.cacheFiles, 0);
+});
+
+test('kiolec synthesizes 16 kHz WAV in-process across generateSpeech, /api/tts, /api/tts-stream, and /api/voice-settings with zero network calls', async () => {
+  const userAuth = { userId: 'kiolec-u1', username: 'kiolec-user', role: 'owner' as const, isAuthenticated: true };
+  writeProfile(userAuth.username, {
+    tts: {
+      provider: 'kiolec',
+      outputTarget: 'local',
+      kiolec: { rootMidiQ2: 92, tempoScaleQ6: 72, warmthTiltQ7: 80, affectModulation: true },
+    },
+    cache: { enabled: false, directory: '{PROFILE_DIR}/out/voice-cache', maxSizeMB: 10 },
+  });
+
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('/health')) return Response.json({ status: 'ok' });
+    throw new Error(`Kiolec must never invoke external voice daemon fetch: ${url}`);
+  };
+
+  const status = await getTTSStatus('kiolec', userAuth.username);
+  assert.equal(status.provider, 'kiolec');
+  assert.equal(status.available, true);
+
+  const directWav = await generateSpeech('<think>hidden</think> **Hello** from `Kiolec`!', { username: userAuth.username });
+  assert.equal(directWav.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(directWav.readUInt32LE(24), 16_000);
+
+  const apiRes = await handleTtsGenerate({
+    method: 'POST',
+    path: '/api/tts',
+    body: { text: '<think>reasoning</think> *Warm* melodic voice!', mode: 'inner' },
+    user: userAuth,
+  } as any);
+  assert.equal(apiRes.status, 200);
+  assert.equal(apiRes.contentType, 'audio/wav');
+  assert.equal(apiRes.binary?.toString('ascii', 0, 4), 'RIFF');
+
+  // Empty after <think> stripping returns 400 cleanly
+  const emptyThinkRes = await handleTtsGenerate({
+    method: 'POST',
+    path: '/api/tts',
+    body: { text: '<think>only hidden thoughts</think> 🤖' },
+    user: userAuth,
+  } as any);
+  assert.equal(emptyThinkRes.status, 400);
+
+  const streamRes = await handleTtsStream({
+    method: 'POST',
+    path: '/api/tts-stream',
+    body: { text: 'First melodic phrase. Second melodic phrase!' },
+    user: userAuth,
+  } as any);
+  assert.equal(streamRes.status, 200);
+  const sseEvents: Array<Record<string, any>> = [];
+  for await (const frame of streamRes.stream!) {
+    if (frame.startsWith('data: ')) sseEvents.push(JSON.parse(frame.slice(6)));
+  }
+  const audioFrames = sseEvents.filter(e => typeof e.audio_base64 === 'string');
+  assert.ok(audioFrames.length >= 1);
+  const decodedFirstWav = Buffer.from(audioFrames[0]!.audio_base64, 'base64');
+  assert.equal(decodedFirstWav.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(decodedFirstWav.readUInt32LE(24), 16_000);
+  assert.equal(sseEvents.at(-1)?.event, 'complete');
+
+  const saveRes = await handleSaveVoiceSettings({
+    method: 'POST',
+    path: '/api/voice-settings',
+    body: { provider: 'kiolec', kiolec: { rootMidiQ2: 96, tempoScaleQ6: 80, warmthTiltQ7: 90, affectModulation: false } },
+    user: userAuth,
+  } as any);
+  assert.equal(saveRes.status, 200);
+  assert.equal(saveRes.data.provider, 'kiolec');
+
+  const getRes = await handleGetVoiceSettings({
+    method: 'GET',
+    path: '/api/voice-settings',
+    user: userAuth,
+  } as any);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.data.provider, 'kiolec');
+  assert.equal(getRes.data.innerProvider, 'same');
+  assert.deepEqual(getRes.data.kiolec, {
+    rootMidiQ2: 96,
+    tempoScaleQ6: 80,
+    warmthTiltQ7: 90,
+    affectModulation: false,
+  });
+});
+
+test('innerProvider split routing and unsaved kiolec live-preview tuning work across /api/voice-settings, /api/tts, and /api/tts-stream', async () => {
+  const userAuth = { userId: 'split-api-u1', username: 'split-api-user', role: 'owner' as const, isAuthenticated: true };
+  // Seed voice-servers.json with kokoro disabled so any unwanted daemon spawn fails visibly
+  fs.mkdirSync(path.join(root, 'etc'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'etc', 'voice-servers.json'), JSON.stringify({
+    servers: {
+      kokoro: { enabled: false, startOnSystemBoot: false, port: 19882, device: 'cpu', langCode: 'a' },
+      whisper: { enabled: false, startOnSystemBoot: false, port: 19883, device: 'cpu', model: 'base.en' },
+    },
+  }));
+
+  writeProfile(userAuth.username, {
+    tts: {
+      provider: 'kiolec',
+      innerProvider: 'same',
+      outputTarget: 'local',
+      kokoro: { langCode: 'a', voice: 'af_heart', speed: 1, useCustomVoicepack: false, customVoicepackPath: '', autoFallbackToPiper: false, outputFormat: 'wav' },
+      kiolec: { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: false },
+    },
+    cache: { enabled: false, directory: '{PROFILE_DIR}/out/voice-cache', maxSizeMB: 10 },
+  });
+
+  // Owner saving all-kiolec (provider=kiolec, innerProvider=same) requires zero external daemon
+  const allKiolecSave = await handleSaveVoiceSettings({
+    method: 'POST',
+    path: '/api/voice-settings',
+    body: { provider: 'kiolec', innerProvider: 'same', kiolec: { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: false } },
+    user: userAuth,
+  } as any);
+  assert.equal(allKiolecSave.status, 200);
+  assert.equal(allKiolecSave.data.provider, 'kiolec');
+  assert.equal(allKiolecSave.data.innerProvider, 'same');
+
+  // Reject invalid innerProvider and out-of-range kiolec tuning values
+  assert.equal((await handleSaveVoiceSettings({
+    method: 'POST',
+    path: '/api/voice-settings',
+    body: { innerProvider: 'rvc' },
+    user: userAuth,
+  } as any)).status, 400);
+  assert.equal((await handleSaveVoiceSettings({
+    method: 'POST',
+    path: '/api/voice-settings',
+    body: { kiolec: { rootMidiQ2: 200 } },
+    user: userAuth,
+  } as any)).status, 400);
+  assert.equal((await handleSaveVoiceSettings({
+    method: 'POST',
+    path: '/api/voice-settings',
+    body: { kiolec: { tempoScaleQ6: 12 } },
+    user: userAuth,
+  } as any)).status, 400);
+
+  // Configure split profile: provider=kokoro, innerProvider=kiolec
+  writeProfile(userAuth.username, {
+    tts: {
+      provider: 'kokoro',
+      innerProvider: 'kiolec',
+      outputTarget: 'local',
+      kokoro: { langCode: 'a', voice: 'af_heart', speed: 1, useCustomVoicepack: false, customVoicepackPath: '', autoFallbackToPiper: false, outputFormat: 'wav' },
+      kiolec: { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: false },
+    },
+    cache: { enabled: false, directory: '{PROFILE_DIR}/out/voice-cache', maxSizeMB: 10 },
+  });
+
+  let kokoroSynthesizeCalls = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('/health')) return Response.json({ status: 'ok' });
+    if (String(url).endsWith('/synthesize')) {
+      kokoroSynthesizeCalls += 1;
+      return new Response(Buffer.from('KOKORO_CONV_WAV'));
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  // Conversation mode on split profile -> hits Kokoro
+  const convRes = await handleTtsGenerate({
+    method: 'POST',
+    path: '/api/tts',
+    body: { text: 'Outward conversation turn.', mode: 'conversation' },
+    user: userAuth,
+  } as any);
+  assert.equal(convRes.status, 200);
+  assert.equal(convRes.binary?.toString(), 'KOKORO_CONV_WAV');
+  assert.equal(kokoroSynthesizeCalls, 1);
+
+  // Inner mode on split profile -> synthesizes Kiolec WAV in-process with ZERO Kokoro calls
+  const innerSlowPreview = await handleTtsGenerate({
+    method: 'POST',
+    path: '/api/tts',
+    body: {
+      text: 'Melodic inner thought preview.',
+      mode: 'inner',
+      kiolec: { tempoScaleQ6: 48, rootMidiQ2: 92, warmthTiltQ7: 76, affectModulation: false },
+    },
+    user: userAuth,
+  } as any);
+  assert.equal(innerSlowPreview.status, 200);
+  assert.equal(kokoroSynthesizeCalls, 1, 'Inner mode with innerProvider=kiolec must not call Kokoro');
+  assert.equal(innerSlowPreview.binary?.toString('ascii', 0, 4), 'RIFF');
+
+  const innerFastPreview = await handleTtsGenerate({
+    method: 'POST',
+    path: '/api/tts',
+    body: {
+      text: 'Melodic inner thought preview.',
+      mode: 'inner',
+      kiolec: { tempoScaleQ6: 120, rootMidiQ2: 92, warmthTiltQ7: 76, affectModulation: false },
+    },
+    user: userAuth,
+  } as any);
+  assert.equal(innerFastPreview.status, 200);
+  assert.ok(
+    innerFastPreview.binary!.length < innerSlowPreview.binary!.length,
+    'Unsaved kiolec.tempoScaleQ6 preview override must shorten synthesized WAV duration',
+  );
+
+  // Streaming /api/tts-stream with mode='inner' and unsaved kiolec tuning overrides also uses Kiolec without calling Kokoro
+  const innerStreamRes = await handleTtsStream({
+    method: 'POST',
+    path: '/api/tts-stream',
+    body: {
+      text: 'Streaming inner thought.',
+      mode: 'inner',
+      kiolec: { rootMidiQ2: 84, tempoScaleQ6: 64, warmthTiltQ7: 50 },
+    },
+    user: userAuth,
+  } as any);
+  assert.equal(innerStreamRes.status, 200);
+  const streamFrames: Array<Record<string, any>> = [];
+  for await (const frame of innerStreamRes.stream!) {
+    if (frame.startsWith('data: ')) streamFrames.push(JSON.parse(frame.slice(6)));
+  }
+  assert.equal(kokoroSynthesizeCalls, 1);
+  assert.ok(streamFrames.some(f => typeof f.audio_base64 === 'string'));
+  assert.equal(streamFrames.at(-1)?.event, 'complete');
+
+  // Reject invalid kiolec override on /api/tts and /api/tts-stream
+  assert.equal((await handleTtsGenerate({
+    method: 'POST',
+    path: '/api/tts',
+    body: { text: 'Bad override', provider: 'kiolec', kiolec: { tempoScaleQ6: 999 } },
+    user: userAuth,
+  } as any)).status, 400);
+  assert.equal((await handleTtsStream({
+    method: 'POST',
+    path: '/api/tts-stream',
+    body: { text: 'Bad override', provider: 'kiolec', kiolec: { warmthTiltQ7: -5 } },
+    user: userAuth,
+  } as any)).status, 400);
 });

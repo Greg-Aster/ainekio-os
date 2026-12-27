@@ -10,7 +10,19 @@ import path from 'node:path';
 import { ROOT, systemPaths } from '../../path-builder.js';
 import { audit } from '../../audit.js';
 import { getCachedAudio, cacheAudio, getCacheStats, clearCache } from '../cache.js';
-import type { ITextToSpeechService, TTSSynthesizeOptions, TTSStatus, PiperConfig, CacheConfig } from '../interface.js';
+import {
+  TTS_PROVIDER_CAPABILITIES,
+  type CacheConfig,
+  type ITextToSpeechService,
+  type PiperConfig,
+  type TTSRobotSpeechChunk,
+  type TTSStatus,
+  type TTSStreamChunk,
+  type TTSSynthesizeOptions,
+} from '../interface.js';
+import { combineRobotSpeechWavChunks, scaleRobotSpeechVolume } from '../robot-audio.js';
+import { ROBOT_SPEECH_CHUNK_POLICY, splitSpeechText } from '../speech-chunks.js';
+import { normalizeSpeechText } from '../text-normalizer.js';
 
 const LOGICAL_VOICE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -106,12 +118,19 @@ function resolveContainedConfigPath(
 }
 
 export class PiperService implements ITextToSpeechService {
+  readonly provider = 'piper' as const;
+  readonly capabilities = TTS_PROVIDER_CAPABILITIES.piper;
+
   constructor(
     private config: PiperConfig,
     private cacheConfig: CacheConfig
   ) {}
 
   async synthesize(text: string, options?: TTSSynthesizeOptions): Promise<Buffer> {
+    const cleaned = normalizeSpeechText(text);
+    if (!cleaned) {
+      throw new Error('No speakable text to synthesize');
+    }
     const requestedVoice = options?.voice ?? this.config.model;
     const { modelPath, realRoot } = resolveContainedModelPath(requestedVoice);
     const configPath = resolveContainedConfigPath(
@@ -126,7 +145,7 @@ export class PiperService implements ITextToSpeechService {
     }
 
     // Check cache first
-    const cached = getCachedAudio(this.cacheConfig, text, modelPath, speakingRate);
+    const cached = getCachedAudio(this.cacheConfig, cleaned, modelPath, speakingRate);
     if (cached) {
       return cached;
     }
@@ -171,7 +190,7 @@ export class PiperService implements ITextToSpeechService {
 
       if (child.stdin) {
         child.stdin.setDefaultEncoding('utf-8');
-        child.stdin.write(text);
+        child.stdin.write(cleaned);
         child.stdin.end('\n');
       }
 
@@ -223,7 +242,7 @@ export class PiperService implements ITextToSpeechService {
       const audioBuffer = fs.readFileSync(tempFile);
 
       // Cache for future use
-      await cacheAudio(this.cacheConfig, text, modelPath, speakingRate, audioBuffer);
+      await cacheAudio(this.cacheConfig, cleaned, modelPath, speakingRate, audioBuffer);
 
       const duration = Date.now() - startTime;
 
@@ -257,6 +276,85 @@ export class PiperService implements ITextToSpeechService {
       throw error;
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  async *synthesizeStream(
+    text: string,
+    options: TTSSynthesizeOptions = {},
+  ): AsyncGenerator<TTSStreamChunk> {
+    const cleaned = normalizeSpeechText(text);
+    const paragraphs = splitSpeechText(cleaned, options.chunkPolicy);
+    if (paragraphs.length === 0) {
+      throw new Error('No speakable text to synthesize');
+    }
+
+    const lookahead = 1;
+    const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    const pending = new Map<number, Promise<{ audio: Buffer; synthesisMs: number } | { error: unknown }>>();
+
+    const startPrefetch = (index: number) => {
+      if (index >= paragraphs.length || pending.has(index) || signal.aborted) return;
+      const startedAt = performance.now();
+      const promise = this.synthesize(paragraphs[index]!, { ...options, signal })
+        .then(audio => ({ audio, synthesisMs: Math.round(performance.now() - startedAt) }), error => ({ error }));
+      pending.set(index, promise);
+    };
+
+    try {
+      for (let i = 0; i < Math.min(lookahead + 1, paragraphs.length); i += 1) startPrefetch(i);
+
+      for (let i = 0; i < paragraphs.length; i += 1) {
+        signal.throwIfAborted();
+        startPrefetch(i);
+        for (let j = i + 1; j <= i + lookahead && j < paragraphs.length; j += 1) startPrefetch(j);
+
+        const result = await pending.get(i);
+        pending.delete(i);
+        if (!result) throw new Error(`Missing synthesis for phrase ${i}`);
+        if ('error' in result) throw result.error;
+        if (result.audio.length === 0) throw new Error(`Empty audio for phrase ${i}`);
+        signal.throwIfAborted();
+
+        yield {
+          index: i,
+          total: paragraphs.length,
+          text: paragraphs[i]!,
+          audio: result.audio,
+          isFinal: i === paragraphs.length - 1,
+          synthesisMs: result.synthesisMs,
+          cacheHit: false,
+        };
+      }
+    } finally {
+      controller.abort();
+      await Promise.allSettled(pending.values());
+    }
+  }
+
+  async *synthesizeRobotFrames(
+    text: string,
+    options: TTSSynthesizeOptions = {},
+  ): AsyncGenerator<TTSRobotSpeechChunk> {
+    const robotVolumePercent = options.robotVolumePercent;
+    for await (const chunk of this.synthesizeStream(text, {
+      ...options,
+      chunkPolicy: options.chunkPolicy ?? ROBOT_SPEECH_CHUNK_POLICY,
+    })) {
+      options.signal?.throwIfAborted();
+      const rawAudio = combineRobotSpeechWavChunks([chunk.audio]);
+      const pcm = robotVolumePercent === undefined
+        ? rawAudio.pcm
+        : scaleRobotSpeechVolume(rawAudio.pcm, robotVolumePercent);
+      yield {
+        format: 'pcm_s16le',
+        index: chunk.index,
+        total: chunk.total,
+        text: chunk.text,
+        pcm,
+        durationMs: rawAudio.durationMs,
+      };
     }
   }
 

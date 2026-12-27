@@ -12,9 +12,16 @@ import {
 import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { validateSession } from '../../sessions.js';
+import { systemPaths } from '../../path-builder.js';
 import { storageClient } from '../../storage-client.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
 import type { QueueEventListener } from '../../queue/types.js';
+import {
+  isSupportedTTSProvider,
+  resolveEffectiveTTSProvider,
+  type TTSDialogueMode,
+  type TTSProvider,
+} from '../../tts/interface.js';
 import {
   claimNextTTS,
   getTTSNotificationPath,
@@ -54,6 +61,40 @@ interface QueueStreamConnection {
 // playback while older tabs remain connected as standbys instead of entering an
 // EventSource reconnect race. Item leases protect any delivery already in flight.
 const queueStreamConnections = new Map<string, QueueStreamConnection[]>();
+
+function resolveConfiguredItemProvider(
+  username: string,
+  mode: TTSDialogueMode,
+  fallback?: TTSProvider,
+): TTSProvider | undefined {
+  try {
+    const profileRead = storageClient.readSync({
+      username,
+      category: 'config',
+      subcategory: 'etc',
+      relativePath: 'voice.json',
+      encoding: 'utf8',
+    });
+    const profileTts = profileRead.success && typeof profileRead.data === 'string'
+      ? (JSON.parse(profileRead.data)?.tts as Record<string, unknown> | undefined)
+      : undefined;
+    const globalPath = path.join(systemPaths.etc, 'voice.json');
+    const globalTts = fs.existsSync(globalPath)
+      ? (JSON.parse(fs.readFileSync(globalPath, 'utf8'))?.tts as Record<string, unknown> | undefined)
+      : undefined;
+    const baseProvider = typeof profileTts?.provider === 'string'
+      ? profileTts.provider
+      : (typeof globalTts?.provider === 'string' ? globalTts.provider : undefined);
+    const innerProvider = typeof profileTts?.innerProvider === 'string'
+      ? profileTts.innerProvider
+      : (typeof globalTts?.innerProvider === 'string' ? globalTts.innerProvider : undefined);
+    if (!baseProvider) return fallback;
+    const resolved = resolveEffectiveTTSProvider({ provider: baseProvider, innerProvider }, mode);
+    return isSupportedTTSProvider(resolved) ? resolved : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 function data(type: string, payload: Record<string, unknown>): string {
   return `data: ${JSON.stringify({ type, ...payload })}\n\n`;
@@ -214,16 +255,32 @@ async function* ttsQueueEvents(
         }));
       }
       const claim = claimNextTTS(username, consumerId);
-      // Preparing audio confers no playback lease. Publish queued text to the
-      // active consumer while the one current utterance keeps its lease.
-      const items = peekTTSQueue(username).map(({ id, text, mode, source, generation }) => ({ id, text, mode, source, generation }));
+      // Preparing audio confers no playback lease. Publish queued text, mode, and
+      // effective provider to the active consumer while the current utterance keeps its lease.
+      const items = peekTTSQueue(username).map(({ id, text, mode, provider, source, generation }) => {
+        const effectiveProvider = resolveConfiguredItemProvider(username, mode, provider);
+        return {
+          id,
+          text,
+          mode,
+          ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+          source,
+          generation,
+        };
+      });
       const identity = JSON.stringify(items);
       if (identity !== preparedItems) {
         preparedItems = identity;
         push(data('prepare', { items }));
       }
       if (claim.item) {
-        push(data('tts', { item: claim.item }));
+        const effectiveProvider = resolveConfiguredItemProvider(username, claim.item.mode, claim.item.provider);
+        push(data('tts', {
+          item: {
+            ...claim.item,
+            ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+          },
+        }));
         console.log(`[tts-queue-stream] Leased ${claim.item.id} to ${username}/${consumerId}`);
       }
       scheduleQueueCheck(claim.nextCheckAt);

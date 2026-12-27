@@ -120,6 +120,7 @@ test('the active stream exposes pending preparation without granting a second pl
   const next = async () => JSON.parse(String((await stream.next()).value).slice(6));
   try {
     assert.equal((await next()).type, 'connected');
+    assert.deepEqual(await next(), { type: 'robot_speech', active: false });
     const prepare = await next();
     assert.equal(prepare.type, 'prepare');
     assert.deepEqual(prepare.items.map((item: any) => item.id), [first.id, second.id]);
@@ -204,6 +205,7 @@ test('pre-aborted signal terminates immediately without stealing ownership or cl
     const connected = await next();
     assert.equal(connected.type, 'connected');
     assert.equal(connected.active, true);
+    assert.deepEqual(await next(), { type: 'robot_speech', active: false });
     assert.equal((await next()).type, 'prepare');
     const delivered = await next();
     assert.equal(delivered.type, 'tts');
@@ -279,6 +281,7 @@ test('expired/revoked sessions and locked encrypted profiles are denied on strea
   };
   try {
     assert.equal((await next())?.type, 'connected');
+    assert.deepEqual(await next(), { type: 'robot_speech', active: false });
     assert.equal((await next())?.type, 'prepare');
     deleteSession(liveSession.id);
     queueTTS(account.username, 'Should trigger session check.', 'conversation');
@@ -308,11 +311,68 @@ test('expired/revoked sessions and locked encrypted profiles are denied on strea
   });
   assert.equal(lockedStream.status, 423);
 
-  const lockedInterrupt = await handleTtsQueueInterrupt({
+  assert.equal((await handleTtsQueueInterrupt({
     method: 'POST',
     path: '/api/tts-queue-interrupt',
     body: { reason: 'manual-stop' },
     user: userAuth,
-  });
-  assert.equal(lockedInterrupt.status, 423);
+  })).status, 423);
+});
+
+test('tts-queue-stream projects per-item mode and resolved innerProvider on prepare and leased tts events', { timeout: 5000 }, async () => {
+  const splitOwner = 'split-queue-stream-owner';
+  const voiceCfgPath = getProfilePaths(splitOwner).voiceConfig;
+  fs.mkdirSync(path.dirname(voiceCfgPath), { recursive: true });
+  fs.writeFileSync(voiceCfgPath, JSON.stringify({
+    tts: {
+      provider: 'kokoro',
+      innerProvider: 'kiolec',
+      outputTarget: 'local',
+      speechDisabled: false,
+    },
+  }));
+
+  const convItem = queueTTS(splitOwner, 'Outward reply.', 'conversation', 'chat')!;
+  const innerItem = queueTTS(splitOwner, 'Inner thought.', 'inner', 'reflector')!;
+  const controller = new AbortController();
+  const res = await handleTtsQueueStream({
+    user: { username: splitOwner, userId: splitOwner, role: 'owner', isAuthenticated: true },
+    query: { consumerId: 'split-browser' },
+    signal: controller.signal,
+  } as unknown as UnifiedRequest);
+  const iter = res.stream![Symbol.asyncIterator]();
+  const next = async () => JSON.parse(String((await iter.next()).value).slice(6));
+  try {
+    assert.equal((await next()).type, 'connected');
+    assert.deepEqual(await next(), { type: 'robot_speech', active: false });
+    const prepare = await next();
+    assert.equal(prepare.type, 'prepare');
+    assert.deepEqual(
+      prepare.items.map((item: any) => ({ id: item.id, mode: item.mode, provider: item.provider })),
+      [
+        { id: convItem.id, mode: 'conversation', provider: 'kokoro' },
+        { id: innerItem.id, mode: 'inner', provider: 'kiolec' },
+      ],
+    );
+    const leasedFirst = await next();
+    assert.equal(leasedFirst.type, 'tts');
+    assert.equal(leasedFirst.item.id, convItem.id);
+    assert.equal(leasedFirst.item.mode, 'conversation');
+    assert.equal(leasedFirst.item.provider, 'kokoro');
+
+    await handleTtsQueueDelivery({
+      user: { username: splitOwner, userId: splitOwner, role: 'owner', isAuthenticated: true },
+      body: { itemId: convItem.id, leaseToken: leasedFirst.item.leaseToken, action: 'complete' },
+    } as unknown as UnifiedRequest);
+
+    assert.equal((await next()).type, 'prepare');
+    const leasedSecond = await next();
+    assert.equal(leasedSecond.type, 'tts');
+    assert.equal(leasedSecond.item.id, innerItem.id);
+    assert.equal(leasedSecond.item.mode, 'inner');
+    assert.equal(leasedSecond.item.provider, 'kiolec');
+  } finally {
+    controller.abort();
+    await iter.return?.();
+  }
 });

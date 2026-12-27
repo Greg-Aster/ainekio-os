@@ -15,20 +15,22 @@ import {
 } from '../../voice-service-manager.js';
 import { eventBus, EventTypes, generateRequestId } from '../../infrastructure/event-bus/index.js';
 import { getCachedAudio, cacheAudio, getCacheStats, clearCache } from '../cache.js';
-import type { ITextToSpeechService, TTSSynthesizeOptions, TTSStatus, KokoroConfig, CacheConfig } from '../interface.js';
-import { splitSpeechText } from '../speech-chunks.js';
+import {
+  TTS_PROVIDER_CAPABILITIES,
+  type CacheConfig,
+  type ITextToSpeechService,
+  type KokoroConfig,
+  type TTSRobotSpeechChunk,
+  type TTSStatus,
+  type TTSStreamChunk,
+  type TTSSynthesizeOptions,
+} from '../interface.js';
+import { combineRobotSpeechWavChunks, scaleRobotSpeechVolume } from '../robot-audio.js';
+import { ROBOT_SPEECH_CHUNK_POLICY, splitSpeechText } from '../speech-chunks.js';
 import { normalizeSpeechText } from '../text-normalizer.js';
 import type { PiperService } from './piper-service.js';
 
-export interface KokoroStreamChunk {
-  index: number;
-  total: number;
-  text: string;
-  audio: Buffer;
-  isFinal: boolean;
-  synthesisMs: number;
-  cacheHit: boolean;
-}
+export type KokoroStreamChunk = TTSStreamChunk;
 
 interface ResolvedKokoroOptions {
   langCode: string;
@@ -61,6 +63,9 @@ export function resetKokoroServerReadinessCache(): void {
 }
 
 export class KokoroService implements ITextToSpeechService {
+  readonly provider = 'kokoro' as const;
+  readonly capabilities = TTS_PROVIDER_CAPABILITIES.kokoro;
+
   constructor(
     private config: KokoroConfig,
     private cacheConfig: CacheConfig,
@@ -168,6 +173,31 @@ export class KokoroService implements ITextToSpeechService {
         actor: 'system',
       });
       throw error;
+    }
+  }
+
+  async *synthesizeRobotFrames(
+    text: string,
+    options: TTSSynthesizeOptions = {},
+  ): AsyncGenerator<TTSRobotSpeechChunk> {
+    const robotVolumePercent = options.robotVolumePercent;
+    for await (const chunk of this.synthesizeStream(text, {
+      ...options,
+      chunkPolicy: options.chunkPolicy ?? ROBOT_SPEECH_CHUNK_POLICY,
+    })) {
+      options.signal?.throwIfAborted();
+      const rawAudio = combineRobotSpeechWavChunks([chunk.audio]);
+      const pcm = robotVolumePercent === undefined
+        ? rawAudio.pcm
+        : scaleRobotSpeechVolume(rawAudio.pcm, robotVolumePercent);
+      yield {
+        format: 'pcm_s16le',
+        index: chunk.index,
+        total: chunk.total,
+        text: chunk.text,
+        pcm,
+        durationMs: rawAudio.durationMs,
+      };
     }
   }
 
