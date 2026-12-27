@@ -10,6 +10,7 @@ import {
   assistantSpeechPreference,
   applyAssistantSpeechPreference,
   resetAssistantSpeechPreference,
+  resolveEffectiveSpeechProvider,
   syncAssistantSpeechPreference,
   connectAssistantSpeechPreferenceSync,
 } from './assistant-speech-preference.js';
@@ -118,13 +119,23 @@ try {
     await olderSync;
     assert.equal(get(assistantSpeechPreference).speechOutput, 'body-control', 'stale GET cannot overwrite newer toggle');
 
-    // voice-settings-updated event with detail updates shared store synchronously.
+    // voice-settings-updated event with detail updates shared store synchronously, including kiolec + innerProvider.
     targetWindow.dispatchEvent(new CustomEvent('voice-settings-updated', {
-      detail: { speechDisabled: false, outputTarget: 'local', provider: 'piper' },
+      detail: { speechDisabled: false, outputTarget: 'local', provider: 'kokoro', innerProvider: 'kiolec' },
     }));
     assert.equal(get(assistantSpeechPreference).speechOutput, 'browser');
-    assert.equal(get(assistantSpeechPreference).provider, 'piper');
+    assert.equal(get(assistantSpeechPreference).provider, 'kokoro');
+    assert.equal(get(assistantSpeechPreference).innerProvider, 'kiolec');
+    assert.equal(resolveEffectiveSpeechProvider(get(assistantSpeechPreference), 'conversation'), 'kokoro');
+    assert.equal(resolveEffectiveSpeechProvider(get(assistantSpeechPreference), 'inner'), 'kiolec');
     assert.equal(readAssistantSpeechEnabled(), true);
+
+    targetWindow.dispatchEvent(new CustomEvent('voice-settings-updated', {
+      detail: { provider: 'kiolec', innerProvider: 'same' },
+    }));
+    assert.equal(get(assistantSpeechPreference).provider, 'kiolec');
+    assert.equal(get(assistantSpeechPreference).innerProvider, 'same');
+    assert.equal(resolveEffectiveSpeechProvider(get(assistantSpeechPreference), 'inner'), 'kiolec');
 
     // Turning off retains saved destination in store.
     applyAssistantSpeechPreference({ speechDisabled: true });

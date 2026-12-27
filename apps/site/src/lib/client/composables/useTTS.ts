@@ -13,8 +13,17 @@ interface VoiceModelsCache {
   models?: string[];
 }
 
+export interface KiolecPreviewTuning {
+  rootMidiQ2?: number;
+  tempoScaleQ6?: number;
+  warmthTiltQ7?: number;
+  affectModulation?: boolean;
+}
+
 interface VoiceProviderCache {
   provider?: string;
+  innerProvider?: string;
+  innerProviderKnown?: boolean;
 }
 
 interface AudioChunk {
@@ -27,6 +36,8 @@ interface AudioChunk {
 
 interface StreamingSpeechOptions {
   provider?: string;
+  mode?: 'conversation' | 'inner';
+  kiolec?: KiolecPreviewTuning;
   voice?: string;
   langCode?: string;
   speed?: number;
@@ -38,7 +49,9 @@ interface StreamingSpeechOptions {
 export interface PreparedSpeech {
   readonly requestId?: string;
   readonly text: string;
-  readonly result: Promise<{ streaming: boolean; provider?: string; response: Response }>;
+  readonly mode?: 'conversation' | 'inner';
+  readonly requestedProvider?: string;
+  readonly result: Promise<{ streaming: boolean; provider?: string; mode?: 'conversation' | 'inner'; response: Response }>;
   readonly finished: Promise<void>;
   readonly signal: AbortSignal;
   cancel(): void;
@@ -124,10 +137,12 @@ export function normalizeTextForSpeech(text: string): string {
   if (!text) return '';
   return text
     .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<think>[\s\S]*$/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ')
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
     .replace(/\*{1,3}([^*]+)\*{1,3}/g, '$1')
     .replace(/(^|[^\p{L}\p{N}])_{1,3}([^_\n]+?)_{1,3}(?=$|[^\p{L}\p{N}])/gu, '$1$2')
     .replace(/([\p{L}\p{N}])_+([\p{L}\p{N}])/gu, '$1 $2')
@@ -135,6 +150,7 @@ export function normalizeTextForSpeech(text: string): string {
     .replace(/^\s*[-+*]\s+/gm, '')
     .replace(/<\/?[^>]+>/g, ' ')
     .replace(/[*/]{2,}/g, ' ')
+    .replace(/[`*]+/g, '')
     .replace(EMOJI_SEQUENCE_RE, ' ')
     .replace(/\r\n?/g, '\n')
     .replace(/[ \t\f\v]+/g, ' ')
@@ -169,12 +185,22 @@ function createTTS() {
   const handleVoiceSettingsUpdated = (event: Event) => {
     voiceModelsCache = null;
     voiceModelsCacheTime = 0;
-    const detail = (event as CustomEvent<{ provider?: string; tts?: { provider?: string } } | undefined>)?.detail;
+    const detail = (event as CustomEvent<{
+      provider?: string;
+      innerProvider?: string;
+      tts?: { provider?: string; innerProvider?: string };
+    } | undefined>)?.detail;
     const nextProvider = detail && typeof detail === 'object'
       ? (detail.provider ?? detail.tts?.provider)
       : undefined;
-    if (typeof nextProvider === 'string' && nextProvider) {
-      applyVoiceSettingsCache({ provider: nextProvider });
+    const nextInnerProvider = detail && typeof detail === 'object'
+      ? (detail.innerProvider ?? detail.tts?.innerProvider)
+      : undefined;
+    if ((typeof nextProvider === 'string' && nextProvider) || (typeof nextInnerProvider === 'string' && nextInnerProvider)) {
+      applyVoiceSettingsCache({
+        ...(typeof nextProvider === 'string' && nextProvider ? { provider: nextProvider } : {}),
+        ...(typeof nextInnerProvider === 'string' && nextInnerProvider ? { innerProvider: nextInnerProvider } : {}),
+      });
     } else {
       voiceProviderCache = null;
       voiceProviderCacheTime = 0;
@@ -426,14 +452,27 @@ function createTTS() {
     return { multiVoice: false };
   }
 
+  function resolveCachedProvider(cache: VoiceProviderCache | null, mode?: 'conversation' | 'inner'): string | undefined {
+    if (!cache) return undefined;
+    if (mode === 'inner' && cache.innerProvider && cache.innerProvider !== 'same') {
+      return cache.innerProvider;
+    }
+    return cache.provider;
+  }
+
   /**
-   * Fetch voice provider from API (with caching)
+   * Fetch voice provider from API (with caching and per-mode innerProvider resolution)
    */
-  async function fetchVoiceProvider(): Promise<string | undefined> {
+  async function fetchVoiceProvider(mode?: 'conversation' | 'inner'): Promise<string | undefined> {
     ensureVoiceSettingsListener();
     const now = Date.now();
-    if (voiceProviderCache && now - voiceProviderCacheTime < VOICE_PROVIDER_CACHE_TTL) {
-      return voiceProviderCache.provider;
+    if (
+      voiceProviderCache
+      && now - voiceProviderCacheTime < VOICE_PROVIDER_CACHE_TTL
+      && (mode !== 'inner' || voiceProviderCache.innerProviderKnown)
+      && voiceProviderCache.provider !== undefined
+    ) {
+      return resolveCachedProvider(voiceProviderCache, mode);
     }
 
     try {
@@ -446,32 +485,50 @@ function createTTS() {
             : typeof settings.tts?.provider === 'string'
               ? settings.tts.provider
               : undefined;
-          voiceProviderCache = { provider };
+          const innerProvider = typeof settings.innerProvider === 'string'
+            ? settings.innerProvider
+            : typeof settings.tts?.innerProvider === 'string'
+              ? settings.tts.innerProvider
+              : 'same';
+          voiceProviderCache = { provider, innerProvider, innerProviderKnown: true };
           voiceProviderCacheTime = now;
-          return provider;
+          return resolveCachedProvider(voiceProviderCache, mode);
         }
       }
     } catch (error) {
       console.warn('[useTTS] Failed to fetch voice provider:', error);
     }
 
-    return undefined;
+    return resolveCachedProvider(voiceProviderCache, mode);
   }
 
-  function applyVoiceSettingsCache(settings?: { provider?: string; tts?: { provider?: string } }): void {
+  function applyVoiceSettingsCache(settings?: {
+    provider?: string;
+    innerProvider?: string;
+    tts?: { provider?: string; innerProvider?: string };
+  }): void {
     if (!settings) return;
-    const provider = settings.provider ?? settings.tts?.provider;
-    voiceProviderCache = { provider };
+    const provider = settings.provider ?? settings.tts?.provider ?? voiceProviderCache?.provider;
+    const rawInner = settings.innerProvider ?? settings.tts?.innerProvider;
+    const innerProvider = rawInner ?? voiceProviderCache?.innerProvider;
+    const innerProviderKnown = rawInner !== undefined || Boolean(voiceProviderCache?.innerProviderKnown);
+    voiceProviderCache = { provider, innerProvider, innerProviderKnown };
     voiceProviderCacheTime = Date.now();
   }
 
-  function refreshVoiceSettings(prefetchedSettings?: { provider?: string; tts?: { provider?: string } }): void {
+  function refreshVoiceSettings(prefetchedSettings?: {
+    provider?: string;
+    innerProvider?: string;
+    tts?: { provider?: string; innerProvider?: string };
+  }): void {
     ensureVoiceSettingsListener();
+    const priorCache = voiceProviderCache;
     voiceProviderCache = null;
     voiceProviderCacheTime = 0;
     voiceModelsCache = null;
     voiceModelsCacheTime = 0;
     if (prefetchedSettings) {
+      voiceProviderCache = priorCache;
       applyVoiceSettingsCache(prefetchedSettings);
       return;
     }
@@ -481,7 +538,11 @@ function createTTS() {
   /**
    * Prefetch voice resources (models and provider) for faster TTS
    */
-  function prefetchVoiceResources(prefetchedSettings?: { provider?: string; tts?: { provider?: string } }): void {
+  function prefetchVoiceResources(prefetchedSettings?: {
+    provider?: string;
+    innerProvider?: string;
+    tts?: { provider?: string; innerProvider?: string };
+  }): void {
     ensureVoiceSettingsListener();
     if (prefetchedSettings) {
       applyVoiceSettingsCache(prefetchedSettings);
@@ -499,19 +560,27 @@ function createTTS() {
   async function requestBatchSpeech(speechText: string, signal: AbortSignal, options: StreamingSpeechOptions = {}): Promise<Response> {
     // Fetch voice metadata for current session/profile
     console.log('[useTTS] Fetching voice metadata...');
+    const skipModels = Boolean(options.voice || options.kiolec || options.provider === 'kiolec');
     const [{ multiVoice, models: voiceModels }, provider] = await Promise.all([
-      options.voice ? Promise.resolve({ multiVoice: false } as VoiceModelsCache) : fetchVoiceModels(),
-      options.provider ?? fetchVoiceProvider(),
+      skipModels ? Promise.resolve({ multiVoice: false } as VoiceModelsCache) : fetchVoiceModels(),
+      options.provider ?? fetchVoiceProvider(options.mode),
     ]);
-    if (multiVoice && voiceModels) {
+    if (multiVoice && voiceModels && provider !== 'kiolec') {
       console.log(`[useTTS] Multi-voice mode active with ${voiceModels.length} voices`);
     }
 
     console.log('[useTTS] Fetching TTS from /api/tts...');
 
-    const ttsBody = { text: speechText, provider, voiceId: options.voice,
-      speakingRate: options.speed, langCode: options.langCode,
-      models: multiVoice ? voiceModels : undefined };
+    const ttsBody = {
+      text: speechText,
+      provider,
+      voiceId: options.voice,
+      speakingRate: options.speed,
+      langCode: options.langCode,
+      ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.kiolec ? { kiolec: options.kiolec } : {}),
+      models: multiVoice && provider !== 'kiolec' ? voiceModels : undefined,
+    };
 
     return apiFetch('/api/tts', {
       method: 'POST',
@@ -522,12 +591,16 @@ function createTTS() {
   }
 
   async function requestStreamingSpeech(text: string, options: StreamingSpeechOptions, signal: AbortSignal): Promise<Response> {
-    const provider = options.provider ?? await fetchVoiceProvider();
+    const provider = options.provider ?? await fetchVoiceProvider(options.mode);
     signal.throwIfAborted();
     return apiFetch('/api/tts-stream', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-      body: JSON.stringify({ text, provider, source: options.source, requestId: options.requestId,
-        voice: options.voice, langCode: options.langCode, speed: options.speed }),
+      body: JSON.stringify({
+        text, provider, source: options.source, requestId: options.requestId,
+        voice: options.voice, langCode: options.langCode, speed: options.speed,
+        ...(options.mode ? { mode: options.mode } : {}),
+        ...(options.kiolec ? { kiolec: options.kiolec } : {}),
+      }),
     });
   }
 
@@ -553,7 +626,7 @@ function createTTS() {
       controller.signal.addEventListener('abort', abort, { once: true });
       try {
         controller.signal.throwIfAborted();
-        const provider = options.provider ?? await fetchVoiceProvider();
+        const provider = options.provider ?? await fetchVoiceProvider(options.mode);
         controller.signal.throwIfAborted();
         const streaming = provider === 'kokoro';
         const speechText = normalizeTextForSpeech(text);
@@ -566,7 +639,7 @@ function createTTS() {
           start(value) { sink = value; },
           cancel() { controller.abort(); },
         }) : null;
-        resolve({ streaming, provider, response: new Response(body, {
+        resolve({ streaming, provider, mode: options.mode, response: new Response(body, {
           status: response.status, statusText: response.statusText, headers: response.headers,
         }) });
         if (reader) {
@@ -596,8 +669,8 @@ function createTTS() {
       } finally { controller.signal.removeEventListener('abort', abort); }
     });
     preparationTail = finished;
-    return { requestId: options.requestId, text, result, finished, signal: controller.signal,
-      cancel: () => controller.abort() };
+    return { requestId: options.requestId, text, mode: options.mode, requestedProvider: options.provider,
+      result, finished, signal: controller.signal, cancel: () => controller.abort() };
   }
 
   async function speakText(text: string, prepared?: PreparedSpeech, options: StreamingSpeechOptions = {}): Promise<TTSPlaybackOutcome> {
@@ -1013,15 +1086,15 @@ function createTTS() {
             : 'interrupted';
         }
         return prepared.streaming
-          ? await speakTextStreaming(text, { ...options, provider: prepared.provider })
-          : await speakText(text, options.prepared, options);
+          ? await speakTextStreaming(text, { ...options, provider: prepared.provider, mode: options.mode ?? prepared.mode })
+          : await speakText(text, options.prepared, { ...options, mode: options.mode ?? prepared.mode });
       }
 
       // Use server TTS - auto-select streaming for slow providers
       let useStreaming = options?.streaming;
       // If streaming not explicitly set, auto-detect based on provider
       if (useStreaming === undefined) {
-        const provider = options?.provider ?? await fetchVoiceProvider();
+        const provider = options?.provider ?? await fetchVoiceProvider(options?.mode);
         if (!playbackRequests.isActive(playbackRequest)) return 'interrupted';
         // KokoroService releases ordered phrases while later synthesis continues.
         useStreaming = provider === 'kokoro';
@@ -1034,6 +1107,8 @@ function createTTS() {
       if (useStreaming) {
         return await speakTextStreaming(text, {
           provider: options?.provider,
+          mode: options?.mode,
+          kiolec: options?.kiolec,
           voice: options?.voice,
           langCode: options?.langCode,
           speed: options?.speed,

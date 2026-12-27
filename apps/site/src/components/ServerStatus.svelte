@@ -27,7 +27,10 @@
     type LLMBackendInfo, type ModelCategories, type ModelConfigurationMode, type ModelPresetId, type ModelRoleInfo,
     type ProfileStorageSummary, type RemoteSyncConfig, type ServerInfo, type SpeechOutputState, type StorageDeviceOption, type WorkflowModelSummary,
   } from './server-status/types';
-  import { fetchProfileStorageSnapshot, fetchVoicePreferencesData, persistVoiceQuickPreference, postVoiceServiceControl } from './server-status/voice-and-storage';
+  import {
+    fetchProfileStorageSnapshot, fetchVoicePreferencesData, persistVoiceQuickPreference, postVoiceServiceControl,
+    type QuickVoiceInnerProvider, type QuickVoiceProvider,
+  } from './server-status/voice-and-storage';
   import VoiceServicesSection from './server-status/VoiceServicesSection.svelte';
 
   function optionalStore<T>(store: Readable<T> | undefined, fallback: T): Readable<T> {
@@ -46,7 +49,9 @@
   let bigBrother: BigBrotherInfo | null = null, eventBus: EventBusInfo | null = null, loading = true;
   let actionInProgress: string | null = null, actionNotice = '', actionError = '';
   let voiceActions: Record<string, boolean> = {}, voiceRemoteUrlInputs: Record<string, string> = {};
-  let voiceOutputTarget: SpeechOutputState = 'browser', voiceTtsProvider: 'kokoro' | 'piper' = 'kokoro';
+  let voiceOutputTarget: SpeechOutputState = 'browser';
+  let voiceTtsProvider: QuickVoiceProvider = 'kokoro';
+  let voiceTtsInnerProvider: QuickVoiceInnerProvider = 'same';
   let voicePrefsLoaded = false, savingVoicePref = false, ignoringSelfVoiceUpdate = false;
   let mounted = false, closed = false, isPageVisible = true, statusFetchInProgress = false;
   let statusErrors: Record<string, string> = {};
@@ -313,13 +318,14 @@
       if (current.signal.aborted || closed || !snap) return;
       voiceOutputTarget = snap.target;
       if (snap.provider) voiceTtsProvider = snap.provider;
+      if (snap.innerProvider) voiceTtsInnerProvider = snap.innerProvider;
       voicePrefsLoaded = true;
     } catch {}
   }
 
   const handleVoiceSettingsUpdated = () => { if (!ignoringSelfVoiceUpdate) void loadVoicePreferences(); };
 
-  async function saveVoiceQuickPref(patch: { outputTarget?: SpeechOutputState; provider?: 'kokoro' | 'piper' }) {
+  async function saveVoiceQuickPref(patch: { outputTarget?: SpeechOutputState; provider?: QuickVoiceProvider; innerProvider?: QuickVoiceInnerProvider }) {
     if ((typeof $safeCanWriteMemory !== 'undefined' && !$safeCanWriteMemory) || savingVoicePref) return;
     savingVoicePref = true;
     try {
@@ -331,6 +337,7 @@
       if (res.ok) {
         if (patch.outputTarget) voiceOutputTarget = patch.outputTarget;
         if (patch.provider) voiceTtsProvider = patch.provider;
+        if (patch.innerProvider) voiceTtsInnerProvider = patch.innerProvider;
         if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
           ignoringSelfVoiceUpdate = true;
           try {
@@ -476,7 +483,7 @@
         onRefreshRegistry={() => loadModelRegistry()}
       />
       <VoiceServicesSection
-        {servers} {voicePrefsLoaded} {savingVoicePref} {voiceOutputTarget} {voiceTtsProvider}
+        {servers} {voicePrefsLoaded} {savingVoicePref} {voiceOutputTarget} {voiceTtsProvider} {voiceTtsInnerProvider}
         {voiceActions} {voiceRemoteUrlInputs} isOwnerAccess={Boolean($isOwner)} canWriteAccess={Boolean($safeCanWriteMemory)}
         onOpenVoiceSettings={() => activeView.set('voice')} onSaveVoiceQuickPref={saveVoiceQuickPref}
         onControlServer={controlServer} onSetVoiceServiceTarget={setVoiceServiceTarget}

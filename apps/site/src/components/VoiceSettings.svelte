@@ -8,21 +8,10 @@
     createClientId,
   } from '../lib/client/assistant-speech-preference';
 
-  interface PiperVoice {
-    id: string;
-    name: string;
-    language: string;
-    quality: string;
-  }
-
-  interface KokoroVoice {
-    id: string;
-    name: string;
-    lang: string;
-    gender: string;
-    quality: string;
-    isCustom?: boolean;
-  }
+  interface PiperVoice { id: string; name: string; language: string; quality: string; }
+  interface KokoroVoice { id: string; name: string; lang: string; gender: string; quality: string; isCustom?: boolean; }
+  interface KiolecSettings { rootMidiQ2: number; tempoScaleQ6: number; warmthTiltQ7: number; affectModulation: boolean; }
+  type InnerVoiceProvider = 'same' | 'piper' | 'kokoro' | 'kiolec';
 
   interface VoiceConfig {
     systemVoiceControl?: {
@@ -32,14 +21,12 @@
       kokoroActiveDevice?: 'cpu' | 'cuda' | null;
       kokoroFallbackReason?: string | null;
     };
-    provider: 'piper' | 'kokoro';
+    provider: 'piper' | 'kokoro' | 'kiolec';
+    innerProvider?: InnerVoiceProvider;
     outputTarget: 'local' | 'robot';
     speechDisabled?: boolean;
-    piper?: {
-      voices: PiperVoice[];
-      currentVoice: string;
-      speakingRate: number;
-    };
+    kiolec?: KiolecSettings;
+    piper?: { voices: PiperVoice[]; currentVoice: string; speakingRate: number; };
     kokoro?: {
       langCode: string;
       voice: string;
@@ -55,11 +42,7 @@
       computeType: 'int8' | 'float16' | 'float32';
       language: string;
       useServer: boolean;
-      vad: {
-        voiceThreshold: number;
-        silenceDelay: number;
-        minDuration: number;
-      };
+      vad: { voiceThreshold: number; silenceDelay: number; minDuration: number; };
     };
   }
 
@@ -100,23 +83,42 @@
   let vadCapture: VADCapture | null = null;
 
   const providerInfo = {
-    piper: {
-      name: 'Piper TTS',
-      icon: '🎙️',
-      description: 'Fast, neural text-to-speech with multiple voice models',
-      color: '#3b82f6',
-    },
-    kokoro: {
-      name: 'Kokoro TTS',
-      icon: '🫀',
-      description: 'Multilingual synthesis with built-in and imported voicepacks',
-      color: '#f59e0b',
-    },
+    kokoro: { name: 'Kokoro', icon: '🫀', description: 'Multilingual synthesis with built-in and imported voicepacks', color: '#f59e0b' },
+    kiolec: { name: 'Kiolec (Melodic Formant — Zero-Daemon)', icon: '🎹', description: 'Deterministic Vocaloid-inspired melodic formant voice (in-process & ESP32-P4)', color: '#10b981' },
+    piper: { name: 'Piper', icon: '🎙️', description: 'Fast local neural text-to-speech with ONNX voice models', color: '#3b82f6' },
   };
 
   type Provider = keyof typeof providerInfo;
   type ProviderInfo = (typeof providerInfo)[Provider];
   const providerEntries = Object.entries(providerInfo) as [Provider, ProviderInfo][];
+
+  const KIOLEC_NOTE_NAMES = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
+  const KIOLEC_PRESETS = [
+    { id: 'spec-alto-bb3', label: 'Spec Alto B♭3', rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64 },
+    { id: 'oliver-puppycat-c4', label: 'Oliver / PuppyCat C4', rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70 },
+  ] as const;
+
+  function defaultKiolecSettings(): KiolecSettings {
+    return { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: true };
+  }
+
+  function formatKiolecPitch(rootMidiQ2: number): string {
+    const q2 = Math.max(0, Math.min(160, Math.round(Number(rootMidiQ2) || 0)));
+    const midiFloat = 36 + q2 / 4;
+    const nearestMidi = Math.round(midiFloat);
+    const cents = Math.round((midiFloat - nearestMidi) * 100);
+    const note = KIOLEC_NOTE_NAMES[((nearestMidi % 12) + 12) % 12];
+    const octave = Math.floor(nearestMidi / 12) - 1;
+    const hz = 220 * Math.pow(2, (q2 - 84) / 48);
+    const centsSuffix = cents === 0 ? '' : ` ${cents > 0 ? '+' : ''}${cents}¢`;
+    return `${note}${octave}${centsSuffix} · ${hz.toFixed(1)} Hz`;
+  }
+
+  function applyKiolecPreset(preset: { rootMidiQ2: number; tempoScaleQ6: number; warmthTiltQ7: number }) {
+    if (!config) return;
+    const current = config.kiolec ?? defaultKiolecSettings();
+    config = { ...config, kiolec: { ...current, rootMidiQ2: preset.rootMidiQ2, tempoScaleQ6: preset.tempoScaleQ6, warmthTiltQ7: preset.warmthTiltQ7 } };
+  }
 
   async function parseJsonSafe(response: Response): Promise<any> {
     const contentType = response.headers?.get?.('content-type') || '';
@@ -127,9 +129,20 @@
   }
 
   function normalizeLoadedConfig(raw: any): VoiceConfig {
-    const provider: 'piper' | 'kokoro' = (raw.provider ?? raw.tts?.provider) === 'kokoro' ? 'kokoro' : 'piper';
+    const rawProvider = raw.provider ?? raw.tts?.provider;
+    const provider: Provider = rawProvider === 'kokoro' || rawProvider === 'kiolec' ? rawProvider : 'piper';
+    const rawInner = raw.innerProvider ?? raw.tts?.innerProvider;
+    const innerProvider: InnerVoiceProvider =
+      rawInner === 'piper' || rawInner === 'kokoro' || rawInner === 'kiolec' ? rawInner : 'same';
     const outputTarget: 'local' | 'robot' = (raw.outputTarget ?? raw.tts?.outputTarget) === 'robot' ? 'robot' : 'local';
     const speechDisabled = Boolean(raw.speechDisabled ?? raw.tts?.speechDisabled ?? false);
+    const kiolecRaw = raw.kiolec ?? raw.tts?.kiolec;
+    const kiolec: KiolecSettings = {
+      rootMidiQ2: typeof kiolecRaw?.rootMidiQ2 === 'number' ? Math.max(0, Math.min(160, Math.round(kiolecRaw.rootMidiQ2))) : 88,
+      tempoScaleQ6: typeof kiolecRaw?.tempoScaleQ6 === 'number' ? Math.max(32, Math.min(128, Math.round(kiolecRaw.tempoScaleQ6))) : 64,
+      warmthTiltQ7: typeof kiolecRaw?.warmthTiltQ7 === 'number' ? Math.max(0, Math.min(128, Math.round(kiolecRaw.warmthTiltQ7))) : 64,
+      affectModulation: typeof kiolecRaw?.affectModulation === 'boolean' ? kiolecRaw.affectModulation : true,
+    };
     const piperRaw = raw.piper ?? raw.tts?.piper;
     const piperVoices = Array.isArray(piperRaw?.voices)
       ? piperRaw.voices
@@ -145,16 +158,13 @@
     return {
       ...raw,
       provider,
+      innerProvider,
       outputTarget,
       speechDisabled,
+      kiolec,
       ...(piperRaw ? {
         piper: {
-          voices: piperVoices.map((v: any) => ({
-            id: v.id,
-            name: v.name,
-            language: v.language,
-            quality: v.quality,
-          })),
+          voices: piperVoices.map((v: any) => ({ id: v.id, name: v.name, language: v.language, quality: v.quality })),
           currentVoice: piperRaw.currentVoice ?? piperRaw.voiceId ?? '',
           speakingRate: typeof piperRaw.speakingRate === 'number' ? piperRaw.speakingRate : 1.0,
         },
@@ -169,12 +179,8 @@
           ...(kokoroRaw.device ? { device: kokoroRaw.device } : {}),
           ...(kokoroVoices ? {
             voices: kokoroVoices.map((v: any) => ({
-              id: v.id,
-              name: v.name,
-              lang: v.lang ?? 'Custom Trained',
-              gender: v.gender ?? 'Custom',
-              quality: v.quality ?? 'User Trained',
-              isCustom: v.isCustom,
+              id: v.id, name: v.name, lang: v.lang ?? 'Custom Trained',
+              gender: v.gender ?? 'Custom', quality: v.quality ?? 'User Trained', isCustom: v.isCustom,
             })),
           } : {}),
         },
@@ -200,6 +206,7 @@
           speechDisabled: config.speechDisabled,
           outputTarget: config.outputTarget,
           provider: config.provider,
+          innerProvider: config.innerProvider,
         });
       }
 
@@ -218,6 +225,7 @@
       const nextDisabled = detail.speechDisabled ?? detail.tts?.speechDisabled;
       const nextTarget = detail.outputTarget ?? detail.tts?.outputTarget;
       const nextProvider = detail.provider ?? detail.tts?.provider;
+      const nextInner = detail.innerProvider ?? detail.tts?.innerProvider;
       let changed = false;
       const patched: VoiceConfig = { ...config };
       if (typeof nextDisabled === 'boolean') {
@@ -230,8 +238,14 @@
         savedOutputTarget = nextTarget;
         changed = true;
       }
-      if (nextProvider === 'piper' || nextProvider === 'kokoro') {
+      if (nextProvider === 'piper' || nextProvider === 'kokoro' || nextProvider === 'kiolec') {
         patched.provider = nextProvider;
+        if (nextProvider === 'kiolec' && !patched.kiolec) patched.kiolec = defaultKiolecSettings();
+        changed = true;
+      }
+      if (nextInner === 'same' || nextInner === 'piper' || nextInner === 'kokoro' || nextInner === 'kiolec') {
+        patched.innerProvider = nextInner;
+        if (nextInner === 'kiolec' && !patched.kiolec) patched.kiolec = defaultKiolecSettings();
         changed = true;
       }
       if (changed) {
@@ -253,8 +267,10 @@
       config = {
         ...config,
         provider: synced.provider,
+        innerProvider: synced.innerProvider,
         outputTarget: synced.outputTarget,
         speechDisabled: synced.speechDisabled,
+        kiolec: synced.kiolec ?? config.kiolec,
       };
     } catch {
       // Non-fatal background sync
@@ -270,8 +286,17 @@
       error = null;
       const settings = config ? {
         provider: config.provider,
+        ...(config.innerProvider ? { innerProvider: config.innerProvider } : {}),
         outputTarget: config.outputTarget,
         speechDisabled: Boolean(config.speechDisabled),
+        ...(config.kiolec ? {
+          kiolec: {
+            rootMidiQ2: Number(config.kiolec.rootMidiQ2),
+            tempoScaleQ6: Number(config.kiolec.tempoScaleQ6),
+            warmthTiltQ7: Number(config.kiolec.warmthTiltQ7),
+            affectModulation: Boolean(config.kiolec.affectModulation),
+          },
+        } : {}),
         ...(config.piper ? {
           piper: {
             currentVoice: config.piper.currentVoice,
@@ -301,27 +326,18 @@
       } : null;
 
       const response = await apiFetch('/api/voice-settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(settings),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings),
       });
-
       const result = await parseJsonSafe(response);
-
-      if (!response.ok) {
-        throw new Error(result?.error || `Failed to save settings (${response.status})`);
-      }
-
+      if (!response.ok) throw new Error(result?.error || `Failed to save settings (${response.status})`);
       if (config?.kokoro && (result?.kokoroDevice === 'cpu' || result?.kokoroDevice === 'cuda' || result?.kokoroDevice === 'auto')) {
         config.kokoro.device = result.kokoroDevice;
       }
       if (config?.systemVoiceControl) {
-        config.systemVoiceControl.kokoroActiveDevice = result?.kokoroActiveDevice === 'cpu' || result?.kokoroActiveDevice === 'cuda'
-          ? result.kokoroActiveDevice
-          : null;
-        config.systemVoiceControl.kokoroFallbackReason = typeof result?.kokoroFallbackReason === 'string'
-          ? result.kokoroFallbackReason
-          : null;
+        config.systemVoiceControl.kokoroActiveDevice =
+          result?.kokoroActiveDevice === 'cpu' || result?.kokoroActiveDevice === 'cuda' ? result.kokoroActiveDevice : null;
+        config.systemVoiceControl.kokoroFallbackReason =
+          typeof result?.kokoroFallbackReason === 'string' ? result.kokoroFallbackReason : null;
       }
       if (config?.stt && (result?.whisperDevice === 'cpu' || result?.whisperDevice === 'cuda')) {
         config.stt.device = result.whisperDevice;
@@ -347,6 +363,7 @@
             speechDisabled: nextSpeechDisabled,
             outputTarget: nextOutputTarget,
             provider: config.provider,
+            ...(config.innerProvider ? { innerProvider: config.innerProvider } : {}),
           });
         }
         if (typeof localStorage !== 'undefined') {
@@ -372,7 +389,10 @@
             body: JSON.stringify({ reason: 'manual-stop' }),
           }).catch(() => {});
         }
-        ttsApi.refreshVoiceSettings?.({ provider: config.provider });
+        ttsApi.refreshVoiceSettings?.({
+          provider: config.provider,
+          ...(config.innerProvider ? { innerProvider: config.innerProvider } : {}),
+        });
       }
 
       successMessage = result?.message || 'Settings saved successfully!';
@@ -381,6 +401,7 @@
         try {
           const detail = config ? {
             provider: config.provider,
+            ...(config.innerProvider ? { innerProvider: config.innerProvider } : {}),
             outputTarget: config.outputTarget,
             speechDisabled: Boolean(config.speechDisabled),
           } : undefined;
@@ -402,9 +423,12 @@
     }
   }
 
-  async function testVoice(forceProvider?: Provider) {
+  async function testVoice(forceProvider?: Provider, previewMode?: 'conversation' | 'inner') {
     if (!config) return;
-    const provider = forceProvider || config.provider;
+    const provider: Provider = forceProvider
+      || (previewMode === 'inner' && config.innerProvider && config.innerProvider !== 'same'
+        ? config.innerProvider
+        : config.provider);
     if (previewRequestId) ttsApi.interruptPlaybackRequest(previewRequestId, 'superseded');
     const id = typeof createClientId === 'function' ? createClientId() : crypto.randomUUID();
     const requestId = `voice-preview-${id}`;
@@ -414,7 +438,10 @@
     successMessage = null;
     try {
       const options: Parameters<typeof ttsApi.speak>[1] = {
-        streaming: provider === 'kokoro', provider, requestId,
+        streaming: provider === 'kokoro',
+        provider,
+        requestId,
+        ...(previewMode ? { mode: previewMode } : {}),
       };
       if (provider === 'piper' && config.piper) {
         const piper = config.piper;
@@ -427,6 +454,13 @@
         options.voice = config.kokoro.voice;
         options.langCode = config.kokoro.langCode;
         options.speed = config.kokoro.speed;
+      } else if (provider === 'kiolec' && config.kiolec) {
+        options.kiolec = {
+          rootMidiQ2: Number(config.kiolec.rootMidiQ2),
+          tempoScaleQ6: Number(config.kiolec.tempoScaleQ6),
+          warmthTiltQ7: Number(config.kiolec.warmthTiltQ7),
+          affectModulation: Boolean(config.kiolec.affectModulation),
+        };
       }
       if (previewRequestId !== requestId) return;
       const outcome = await ttsApi.speak(testText, options);
@@ -443,8 +477,21 @@
 
   function switchProvider(newProvider: Provider) {
     if (config) {
-      config = { ...config, provider: newProvider };
+      config = {
+        ...config,
+        provider: newProvider,
+        ...(newProvider === 'kiolec' && !config.kiolec ? { kiolec: defaultKiolecSettings() } : {}),
+      };
     }
+  }
+
+  function handleInnerProviderChange(next: InnerVoiceProvider) {
+    if (!config) return;
+    config = {
+      ...config,
+      innerProvider: next,
+      ...(next === 'kiolec' && !config.kiolec ? { kiolec: defaultKiolecSettings() } : {}),
+    };
   }
 
   function selectVADRecorderFormat(): { mimeType?: string; contentType: string; queryFormat: 'webm' | 'wav' | 'mp3' } {
@@ -709,10 +756,11 @@
 
     <!-- Provider Selection -->
     <div class="mb-6">
-      <div class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Voice Provider</div>
+      <div class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Conversation Voice Provider</div>
       <div class="grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-4">
         {#each providerEntries as [key, info]}
           <button
+            type="button"
             class="p-5 border-2 rounded-xl bg-white dark:bg-gray-800 cursor-pointer transition-all text-center hover:translate-y-[-2px] hover:shadow-lg disabled:opacity-50 disabled:cursor-not-allowed {config.provider === key ? 'bg-gradient-to-br from-violet-500/15 dark:from-violet-500/25' : 'border-gray-200 dark:border-gray-700'}"
             style="border-color: {config.provider === key ? info.color : ''}"
             on:click={() => switchProvider(key)}
@@ -725,6 +773,102 @@
         {/each}
       </div>
     </div>
+
+    <!-- Inner Dialogue / Reasoning Voice Provider -->
+    <div class="mb-6">
+      <label for="inner-voice-provider" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">
+        Inner Dialogue / Reasoning Voice Provider
+      </label>
+      <select
+        id="inner-voice-provider"
+        value={config.innerProvider ?? 'same'}
+        on:change={(e) => handleInnerProviderChange(e.currentTarget.value as InnerVoiceProvider)}
+        disabled={saving}
+        class="select-field"
+      >
+        <option value="same">Same as Conversation</option>
+        <option value="kiolec">Kiolec (Melodic Murmur)</option>
+        <option value="kokoro">Kokoro</option>
+        <option value="piper">Piper</option>
+      </select>
+      <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+        <code>tts-thinking-out</code> defaults to <code>muted: true</code> on cognitive graphs and can be unmuted (<code>muted: false</code>) in the Flow Editor when audible inner reasoning is wanted.
+      </p>
+    </div>
+
+    <!-- Kiolec Tuning Panel (shown whenever Conversation or Inner Dialogue uses Kiolec) -->
+    {#if (config.provider === 'kiolec' || config.innerProvider === 'kiolec') && config.kiolec}
+      <div class="bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-500/30 rounded-xl p-6 mb-6">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <div>
+            <h4 class="m-0 text-lg text-gray-800 dark:text-gray-100">🎹 Kiolec Melodic Formant Tuning</h4>
+            <p class="m-0 mt-0.5 text-xs text-gray-500 dark:text-gray-400">Zero-daemon deterministic pentatonic formant voice (in-process &amp; ESP32-P4)</p>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            {#each KIOLEC_PRESETS as preset (preset.id)}
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-lg text-xs font-semibold border border-emerald-500/40 bg-white dark:bg-gray-800 text-emerald-700 dark:text-emerald-300 cursor-pointer hover:bg-emerald-500/10 disabled:opacity-50"
+                disabled={saving}
+                on:click={() => applyKiolecPreset(preset)}
+              >
+                {preset.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="mb-5">
+          <label for="kiolec-root-midi" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">
+            Base Pitch: {formatKiolecPitch(config.kiolec.rootMidiQ2)}
+          </label>
+          <input id="kiolec-root-midi" type="range" min="0" max="160" step="1" bind:value={config.kiolec.rootMidiQ2} disabled={saving} class="range-slider" />
+          <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400 mt-1">
+            <span>C2 (65.4 Hz)</span><span>B♭3 (233.1 Hz)</span><span>E5 (659.3 Hz)</span>
+          </div>
+        </div>
+
+        <div class="mb-5">
+          <label for="kiolec-tempo-scale" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">
+            Tempo: {(config.kiolec.tempoScaleQ6 / 64).toFixed(2)}x
+          </label>
+          <input id="kiolec-tempo-scale" type="range" min="32" max="128" step="1" bind:value={config.kiolec.tempoScaleQ6} disabled={saving} class="range-slider" />
+          <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400 mt-1">
+            <span>0.50x (Slower)</span><span>1.00x (Nominal)</span><span>2.00x (Faster)</span>
+          </div>
+        </div>
+
+        <div class="mb-5">
+          <label for="kiolec-warmth-tilt" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">
+            Vowel Brightness / Warmth: {Math.round((config.kiolec.warmthTiltQ7 / 128) * 100)}%
+          </label>
+          <input id="kiolec-warmth-tilt" type="range" min="0" max="128" step="1" bind:value={config.kiolec.warmthTiltQ7} disabled={saving} class="range-slider" />
+          <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400 mt-1">
+            <span>Warm / Mellow</span><span>Balanced (50%)</span><span>Bright / Clear</span>
+          </div>
+        </div>
+
+        <div class="mb-5">
+          <label class="flex items-center gap-2 cursor-pointer font-normal text-sm text-gray-700 dark:text-gray-300">
+            <input id="kiolec-affect-modulation" type="checkbox" bind:checked={config.kiolec.affectModulation} disabled={saving} />
+            <span>Mood / Affect pitch &amp; tempo coupling</span>
+          </label>
+        </div>
+
+        <div class="pt-5 border-t border-emerald-500/25">
+          <label for="kiolec-test-text" class="block text-[0.95rem] font-semibold text-gray-800 dark:text-gray-100 mb-2">Live Preview (Browser Audio — Does Not Interrupt Body Control)</label>
+          <textarea id="kiolec-test-text" bind:value={testText} rows="2" placeholder="Enter text to preview Conversation or Inner Dialogue voice..." disabled={testingVoice || saving} class="input-field"></textarea>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+            <button type="button" class="py-2.5 px-4 border-none rounded-lg font-semibold cursor-pointer transition-all bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => testVoice(undefined, 'conversation')} disabled={testingVoice || saving}>
+              {testingVoice ? '🔊 Playing...' : '▶️ Test Conversation Voice'}
+            </button>
+            <button type="button" class="py-2.5 px-4 border-none rounded-lg font-semibold cursor-pointer transition-all bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed" on:click={() => testVoice(undefined, 'inner')} disabled={testingVoice || saving}>
+              {testingVoice ? '🔊 Playing...' : '💭 Test Inner Dialogue Voice'}
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
 
     <!-- Provider-Specific Settings -->
     {#if config.provider === 'piper' && config.piper}
@@ -799,14 +943,10 @@
         <div class="mb-6">
           <label for="kokoro-lang" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Language Code</label>
           <select id="kokoro-lang" bind:value={config.kokoro.langCode} disabled={saving} class="select-field">
-            <option value="a">American English</option>
-            <option value="b">British English</option>
-            <option value="j">Japanese</option>
-            <option value="z">Mandarin Chinese</option>
-            <option value="e">Spanish</option>
-            <option value="f">French</option>
-            <option value="h">Hindi</option>
-            <option value="i">Italian</option>
+            <option value="a">American English</option><option value="b">British English</option>
+            <option value="j">Japanese</option><option value="z">Mandarin Chinese</option>
+            <option value="e">Spanish</option><option value="f">French</option>
+            <option value="h">Hindi</option><option value="i">Italian</option>
             <option value="p">Brazilian Portuguese</option>
           </select>
           <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Choose the language of the text. Voice and pronunciation language are separate settings.</p>
@@ -929,15 +1069,9 @@
         <div class="mb-6">
           <label for="stt-language" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Language</label>
           <select id="stt-language" bind:value={config.stt.language} disabled={saving} class="select-field">
-            <option value="en">English</option>
-            <option value="es">Spanish</option>
-            <option value="fr">French</option>
-            <option value="de">German</option>
-            <option value="it">Italian</option>
-            <option value="pt">Portuguese</option>
-            <option value="ja">Japanese</option>
-            <option value="ko">Korean</option>
-            <option value="zh">Chinese</option>
+            <option value="en">English</option><option value="es">Spanish</option><option value="fr">French</option>
+            <option value="de">German</option><option value="it">Italian</option><option value="pt">Portuguese</option>
+            <option value="ja">Japanese</option><option value="ko">Korean</option><option value="zh">Chinese</option>
           </select>
         </div>
 
@@ -1051,21 +1185,9 @@
 </div>
 
 <style>
-  .range-slider {
-    @apply w-full h-1.5 rounded-sm bg-gray-200 dark:bg-gray-700 outline-none appearance-none;
-  }
-  .range-slider::-webkit-slider-thumb {
-    @apply appearance-none w-5 h-5 rounded-full bg-violet-600 cursor-pointer;
-  }
-  .range-slider::-moz-range-thumb {
-    @apply w-5 h-5 rounded-full bg-violet-600 cursor-pointer border-none;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.6; }
-  }
-  .animate-pulse {
-    animation: pulse 1s infinite;
-  }
+  .range-slider { @apply w-full h-1.5 rounded-sm bg-gray-200 dark:bg-gray-700 outline-none appearance-none; }
+  .range-slider::-webkit-slider-thumb { @apply appearance-none w-5 h-5 rounded-full bg-violet-600 cursor-pointer; }
+  .range-slider::-moz-range-thumb { @apply w-5 h-5 rounded-full bg-violet-600 cursor-pointer border-none; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
+  .animate-pulse { animation: pulse 1s infinite; }
 </style>

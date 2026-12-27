@@ -31,39 +31,66 @@ export async function postVoiceServiceControl(params: {
   return { ok: true };
 }
 
+export type QuickVoiceProvider = 'kokoro' | 'kiolec' | 'piper';
+export type QuickVoiceInnerProvider = 'same' | QuickVoiceProvider;
+
+export function allVoiceLanesUseKiolec(
+  provider: QuickVoiceProvider,
+  innerProvider: QuickVoiceInnerProvider = 'same',
+): boolean {
+  const effectiveInner = innerProvider === 'same' ? provider : innerProvider;
+  return provider === 'kiolec' && effectiveInner === 'kiolec';
+}
+
+export function anyVoiceLaneUsesKokoro(
+  provider: QuickVoiceProvider,
+  innerProvider: QuickVoiceInnerProvider = 'same',
+): boolean {
+  const effectiveInner = innerProvider === 'same' ? provider : innerProvider;
+  return provider === 'kokoro' || effectiveInner === 'kokoro';
+}
+
 export async function fetchVoicePreferencesData(params: {
   apiFetch: ApiFetchFn;
   readJson: ReadJsonFn;
   signal: AbortSignal;
   speechOutputState: (data: any) => SpeechOutputState;
   applyAssistantSpeechPreference?: (data: any) => void;
-}): Promise<{ target: SpeechOutputState; provider?: 'kokoro' | 'piper' } | null> {
+}): Promise<{ target: SpeechOutputState; provider?: QuickVoiceProvider; innerProvider?: QuickVoiceInnerProvider } | null> {
   const response = await params.apiFetch('/api/voice-settings', { signal: params.signal });
   if (!response.ok) return null;
   const data = await params.readJson(response);
   if (params.signal.aborted || !data || typeof data !== 'object') return null;
   const target = params.speechOutputState(data);
   const rawProvider = data.provider ?? data.tts?.provider;
-  const provider = rawProvider === 'kokoro' || rawProvider === 'piper' ? rawProvider : undefined;
+  const provider: QuickVoiceProvider | undefined =
+    rawProvider === 'kokoro' || rawProvider === 'kiolec' || rawProvider === 'piper' ? rawProvider : undefined;
+  const rawInner = data.innerProvider ?? data.tts?.innerProvider;
+  const innerProvider: QuickVoiceInnerProvider | undefined =
+    rawInner === 'same' || rawInner === 'kokoro' || rawInner === 'kiolec' || rawInner === 'piper' ? rawInner : undefined;
   if (typeof params.applyAssistantSpeechPreference === 'function') {
     params.applyAssistantSpeechPreference(data);
   }
-  return { target, provider };
+  return { target, provider, innerProvider };
 }
 
 export async function persistVoiceQuickPreference(params: {
   apiFetch: ApiFetchFn;
-  patch: { outputTarget?: SpeechOutputState; provider?: 'kokoro' | 'piper' };
+  patch: { outputTarget?: SpeechOutputState; provider?: QuickVoiceProvider; innerProvider?: QuickVoiceInnerProvider };
   previousTarget: SpeechOutputState;
   speechOutputSettings: (target: SpeechOutputState) => Record<string, unknown>;
   applyAssistantSpeechPreference?: (settings: Record<string, unknown>) => void;
-  ttsApi?: { interruptPlayback?: (reason?: 'disabled') => void; refreshVoiceSettings?: (patch: { provider: 'kokoro' | 'piper' }) => void } | null;
+  ttsApi?: {
+    interruptPlayback?: (reason?: 'disabled') => void;
+    refreshVoiceSettings?: (patch: { provider?: QuickVoiceProvider; innerProvider?: QuickVoiceInnerProvider }) => void;
+  } | null;
   storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
 }): Promise<{ ok: boolean; payload: Record<string, unknown> }> {
   const { apiFetch, patch, previousTarget, speechOutputSettings, applyAssistantSpeechPreference, ttsApi, storage } = params;
   const payload: Record<string, unknown> = {};
   if (patch.outputTarget) Object.assign(payload, speechOutputSettings(patch.outputTarget));
   if (patch.provider) payload.provider = patch.provider;
+  if (patch.innerProvider) payload.innerProvider = patch.innerProvider;
 
   const response = await apiFetch('/api/voice-settings', {
     method: 'POST',
@@ -98,7 +125,12 @@ export async function persistVoiceQuickPreference(params: {
       }).catch(() => {});
     }
   }
-  if (patch.provider) ttsApi?.refreshVoiceSettings?.({ provider: patch.provider });
+  if (patch.provider || patch.innerProvider) {
+    ttsApi?.refreshVoiceSettings?.({
+      ...(patch.provider ? { provider: patch.provider } : {}),
+      ...(patch.innerProvider ? { innerProvider: patch.innerProvider } : {}),
+    });
+  }
   if (typeof applyAssistantSpeechPreference === 'function') applyAssistantSpeechPreference(payload);
   return { ok: true, payload };
 }

@@ -1565,6 +1565,175 @@ test('Voice Settings previews preserve draft options, failed saves and request o
   assert.equal(vm.runInContext('error', state), 'Error: Authentication required', 'expired authentication is not relabeled as a guest role');
   save = async () => Response.json({ success: true });
   assert.equal(await state.saveSettings(), true, 'the preserved draft can be saved after authentication recovers');
+
+  // Split-mode Kiolec presets, innerProvider routing, and unsaved slider live-previews (Conversation vs Inner Dialogue).
+  vm.runInContext(`config = normalizeLoadedConfig({
+    provider: 'kokoro',
+    innerProvider: 'kiolec',
+    outputTarget: 'robot',
+    kokoro: { voice: 'af_heart', langCode: 'a', speed: 1.0 },
+    kiolec: { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: true }
+  })`, state);
+  assert.equal(state.formatKiolecPitch(88), 'B♭3 · 233.1 Hz');
+  state.applyKiolecPreset({ rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70 });
+  assert.equal(state.formatKiolecPitch(100), 'C♯4 · 277.2 Hz');
+  const savesBeforePreview = saved.length;
+  playback = async () => 'completed';
+  await state.testVoice(undefined, 'conversation');
+  assert.equal(saved.length, savesBeforePreview, 'conversation live preview must not save unsaved drafts');
+  assert.deepEqual(JSON.parse(JSON.stringify(spoken.at(-1))), {
+    text: 'Hello! This is a test of the text to speech system.',
+    options: {
+      streaming: true,
+      provider: 'kokoro',
+      mode: 'conversation',
+      requestId: 'voice-preview-4',
+      voice: 'af_heart',
+      langCode: 'a',
+      speed: 1.0,
+    },
+  });
+  await state.testVoice(undefined, 'inner');
+  assert.equal(saved.length, savesBeforePreview, 'inner dialogue live preview must not save unsaved drafts');
+  assert.deepEqual(JSON.parse(JSON.stringify(spoken.at(-1))), {
+    text: 'Hello! This is a test of the text to speech system.',
+    options: {
+      streaming: false,
+      provider: 'kiolec',
+      mode: 'inner',
+      requestId: 'voice-preview-5',
+      kiolec: { rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70, affectModulation: true },
+    },
+  });
+  assert.equal(await state.saveSettings(), true);
+  assert.equal((saved.at(-1) as Record<string, any>).innerProvider, 'kiolec');
+  assert.deepEqual((saved.at(-1) as Record<string, any>).kiolec, {
+    rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70, affectModulation: true,
+  });
+});
+
+test('Voice Settings renders Kiolec tuning panel, presets, inner dialogue note, and Server Status displays Kiolec active in-process', () => {
+  const { render } = componentRequire('svelte/server');
+  const voiceComponent = renderedComponent('./VoiceSettings.svelte', {
+    '../lib/client/composables/useTTS': { useTTS: () => ({}) },
+    '../lib/client/api-config': { apiFetch() { throw new Error('Rendering must not fetch'); } },
+  }, {}, {
+    loading: false,
+    config: {
+      provider: 'kokoro',
+      innerProvider: 'kiolec',
+      outputTarget: 'local',
+      kiolec: { rootMidiQ2: 88, tempoScaleQ6: 64, warmthTiltQ7: 64, affectModulation: true },
+      kokoro: { voice: 'af_heart', langCode: 'a', speed: 1.0, autoFallbackToPiper: true },
+    },
+  });
+  const voiceBody = render(voiceComponent).body;
+  assert.match(voiceBody, /Conversation Voice Provider/);
+  assert.match(voiceBody, /Kiolec \(Melodic Formant — Zero-Daemon\)/);
+  assert.match(voiceBody, /id="inner-voice-provider"/);
+  assert.match(voiceBody, /tts-thinking-out[\s\S]*?muted: true[\s\S]*?Flow Editor/);
+  assert.match(voiceBody, /Spec Alto B♭3/);
+  assert.match(voiceBody, /Oliver \/ PuppyCat C4/);
+  assert.match(voiceBody, /B♭3 · 233\.1 Hz/);
+  assert.match(voiceBody, /Test Conversation Voice/);
+  assert.match(voiceBody, /Test Inner Dialogue Voice/);
+
+  // ServerStatus / VoiceServicesSection: when all lanes resolve to Kiolec, show active in-process Kiolec TTS
+  // and mark stopped/offline Kokoro daemon as Standby without a false banner-error.
+  const statusDeps = { '../lib/client/api-config': { apiFetch() { throw new Error('Rendering must not issue a request'); } } };
+  const statusComponent = renderedComponent('./ServerStatus.svelte', statusDeps, {}, {
+    loading: false,
+    voicePrefsLoaded: true,
+    voiceTtsProvider: 'kiolec',
+    voiceTtsInnerProvider: 'same',
+    servers: [
+      { name: 'whisper', displayName: 'Whisper STT', endpoint: '/api/whisper-server', status: 'running', healthy: true, installed: true },
+      { name: 'kokoro', displayName: 'Kokoro TTS', endpoint: '/api/kokoro-server', status: 'stopped', healthy: false, installed: true, details: { error: 'Connection refused' } },
+    ],
+  });
+  const statusBody = render(statusComponent).body;
+  assert.match(statusBody, /Kiolec TTS/);
+  assert.match(statusBody, /In-Process • Zero-Daemon/);
+  assert.match(statusBody, /No external Kokoro daemon required/);
+  assert.match(statusBody, /Standby \(not required while Kiolec is active\)/);
+  assert.doesNotMatch(statusBody, /Connection refused/);
+});
+
+test('TTSQueueConsumer forwards per-item mode and provider across split-mode preparation and playback', async () => {
+  const script = read('./TTSQueueConsumer.svelte').match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
+  const source = ts.createSourceFile('TTSQueueConsumer.ts', script, ts.ScriptTarget.Latest, true);
+  const preparedCalls: Array<{ text: string; options: Record<string, unknown> }> = [];
+  const spokenCalls: Array<{ text: string; options: Record<string, unknown> }> = [];
+  const deliveries: Array<Record<string, unknown>> = [];
+  let mounted!: () => void, destroyed!: () => void;
+  let stream!: { closed: boolean; onmessage?: (event: { data: string }) => void; close: () => void };
+  const browser = Object.assign(new EventTarget(), {
+    setInterval: () => 1,
+    clearInterval: () => {},
+  });
+  const state = vm.createContext({
+    window: browser,
+    crypto: { randomUUID: () => 'consumer-1' },
+    console: { log() {}, warn() {}, error() {} },
+    readAssistantSpeechEnabled: () => true,
+    normalizeTextForSpeech: (s: string) => s,
+    onMount(cb: () => void) { mounted = cb; },
+    onDestroy(cb: () => void) { destroyed = cb; },
+    useTTS: () => ({
+      ensureAudioUnlocked: async () => true,
+      prepareSpeech(text: string, options: Record<string, unknown>) {
+        const handle = { requestId: options.requestId, mode: options.mode, requestedProvider: options.provider, cancelled: false, cancel() { this.cancelled = true; } };
+        preparedCalls.push({ text, options });
+        return handle;
+      },
+      async speak(text: string, options: Record<string, unknown>) {
+        spokenCalls.push({ text, options });
+        return 'completed';
+      },
+      interruptPlaybackRequest: () => false,
+      cleanup() {},
+    }),
+    apiEventSource() {
+      stream = { closed: false, close() { this.closed = true; } };
+      return stream;
+    },
+    apiFetch: async (_url: string, init: RequestInit) => {
+      deliveries.push(JSON.parse(String(init.body)));
+      return Response.json({ ok: true });
+    },
+  });
+  vm.runInContext(transpile(source.statements.filter(s => !ts.isImportDeclaration(s)).map(s => s.getText(source)).join('\n')), state);
+  mounted();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const innerItem = { id: 'item-inner-1', text: 'Checking balance.', mode: 'inner', provider: 'kiolec', source: 'dual-inner', leaseToken: 'lease-1', generation: 1 };
+  const convItem = { id: 'item-conv-1', text: 'Ready to step forward.', mode: 'conversation', provider: 'kokoro', source: 'dual-conv', leaseToken: 'lease-2', generation: 1 };
+  stream.onmessage?.({ data: JSON.stringify({ type: 'prepare', items: [innerItem, convItem] }) });
+  assert.equal(preparedCalls.length, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(preparedCalls[0])), {
+    text: 'Checking balance.',
+    options: { source: 'dual-inner', requestId: 'item-inner-1', mode: 'inner', provider: 'kiolec' },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(preparedCalls[1])), {
+    text: 'Ready to step forward.',
+    options: { source: 'dual-conv', requestId: 'item-conv-1', mode: 'conversation', provider: 'kokoro' },
+  });
+
+  // Re-preparing with changed provider invalidates the stale preparation key and creates a new one.
+  stream.onmessage?.({ data: JSON.stringify({ type: 'prepare', items: [{ ...innerItem, provider: 'kokoro' }, convItem] }) });
+  assert.equal(preparedCalls.length, 3, 'changing resolved provider on a queued item must re-prepare under the new (id, mode, provider) key');
+
+  await state.playAdmittedItem({ ...innerItem, provider: 'kokoro' });
+  await state.playAdmittedItem(convItem);
+  assert.equal(spokenCalls.length, 2);
+  assert.equal(spokenCalls[0]!.options.mode, 'inner');
+  assert.equal(spokenCalls[0]!.options.provider, 'kokoro');
+  assert.ok(spokenCalls[0]!.options.prepared, 'matching (id, mode, provider) preparation handle is consumed');
+  assert.equal(spokenCalls[1]!.options.mode, 'conversation');
+  assert.equal(spokenCalls[1]!.options.provider, 'kokoro');
+  assert.ok(spokenCalls[1]!.options.prepared);
+  assert.deepEqual(deliveries.map(d => d.action), ['complete', 'complete']);
+  destroyed();
 });
 
 test('Voice Settings preserves the loaded draft and controls when an action fails', () => {

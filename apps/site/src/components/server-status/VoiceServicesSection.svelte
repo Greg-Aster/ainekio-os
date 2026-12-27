@@ -1,19 +1,21 @@
 <script lang="ts">
   import { getStatusIcon, getStatusText } from './status-helpers';
   import type { ServerInfo, SpeechOutputState } from './types';
+  import { allVoiceLanesUseKiolec, anyVoiceLaneUsesKokoro, type QuickVoiceInnerProvider, type QuickVoiceProvider } from './voice-and-storage';
 
   export let servers: ServerInfo[] = [];
   export let voicePrefsLoaded = false;
   export let savingVoicePref = false;
   export let voiceOutputTarget: SpeechOutputState = 'browser';
-  export let voiceTtsProvider: 'kokoro' | 'piper' = 'kokoro';
+  export let voiceTtsProvider: QuickVoiceProvider = 'kokoro';
+  export let voiceTtsInnerProvider: QuickVoiceInnerProvider = 'same';
   export let voiceActions: Record<string, boolean> = {};
   export let voiceRemoteUrlInputs: Record<string, string> = {};
   export let isOwnerAccess = false;
   export let canWriteAccess = true;
 
   export let onOpenVoiceSettings: () => void;
-  export let onSaveVoiceQuickPref: (patch: { outputTarget?: SpeechOutputState; provider?: 'kokoro' | 'piper' }) => void;
+  export let onSaveVoiceQuickPref: (patch: { outputTarget?: SpeechOutputState; provider?: QuickVoiceProvider; innerProvider?: QuickVoiceInnerProvider }) => void;
   export let onControlServer: (server: ServerInfo, action: 'start' | 'stop') => void;
   export let onSetVoiceServiceTarget: (server: ServerInfo, target: 'local' | 'remote', customRemoteUrl?: string) => void;
   export let onUpdateVoiceRemoteUrlInput: (serverName: string, value: string) => void;
@@ -24,10 +26,16 @@
     { id: 'off', label: 'Off' },
   ];
 
-  const ttsEngines: Array<{ id: 'kokoro' | 'piper'; label: string }> = [
+  const ttsEngines: Array<{ id: QuickVoiceProvider; label: string }> = [
     { id: 'kokoro', label: 'Kokoro' },
+    { id: 'kiolec', label: 'Kiolec' },
     { id: 'piper', label: 'Piper' },
   ];
+
+  $: effectiveInnerProvider = voiceTtsInnerProvider === 'same' ? voiceTtsProvider : voiceTtsInnerProvider;
+  $: kiolecOwnsAllLanes = voicePrefsLoaded && allVoiceLanesUseKiolec(voiceTtsProvider, voiceTtsInnerProvider);
+  $: kiolecActiveOnAnyLane = voicePrefsLoaded && (voiceTtsProvider === 'kiolec' || effectiveInnerProvider === 'kiolec');
+  $: kokoroRequired = !voicePrefsLoaded || anyVoiceLaneUsesKokoro(voiceTtsProvider, voiceTtsInnerProvider);
 </script>
 
 <!-- 3. Voice Services (Whisper STT & Kokoro/Piper TTS) -->
@@ -74,14 +82,39 @@
       </div>
     </div>
   {/if}
+  {#if kiolecActiveOnAnyLane}
+    <div class="border border-emerald-500/30 rounded-lg p-3 bg-emerald-50/50 dark:bg-emerald-950/25">
+      <div class="flex items-start gap-2.5">
+        <span class="text-lg leading-none">🟢</span>
+        <div class="flex-1 min-w-0">
+          <div class="flex items-center justify-between gap-2">
+            <div class="font-semibold text-sm text-gray-900 dark:text-gray-100">Kiolec TTS</div>
+            <span class="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[0.65rem] font-semibold">
+              In-Process • Zero-Daemon
+            </span>
+          </div>
+          <div class="text-xs text-gray-600 dark:text-gray-300 mt-0.5">
+            {#if kiolecOwnsAllLanes}
+              Active (Conversation &amp; Inner Dialogue) • No external Kokoro daemon required
+            {:else if voiceTtsProvider === 'kiolec'}
+              Active for Conversation • Inner Dialogue uses {effectiveInnerProvider}
+            {:else}
+              Active for Inner Dialogue • Conversation uses {voiceTtsProvider}
+            {/if}
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
 {/if}
 
 {#each servers as server (server.name)}
   {@const currentTarget = server.details?.target === 'remote' ? 'remote' : 'local'}
+  {@const kokoroStandby = server.name === 'kokoro' && !kokoroRequired && server.status !== 'running'}
   <div class="border border-black/10 dark:border-white/10 rounded-lg p-3 bg-white dark:bg-gray-800 transition-all">
     <div class="mb-2">
       <div class="flex items-start gap-2.5">
-        <span class="text-lg leading-none">{getStatusIcon(server)}</span>
+        <span class="text-lg leading-none">{kokoroStandby ? '⚪' : getStatusIcon(server)}</span>
         <div class="flex-1 min-w-0">
           <div class="flex items-center justify-between gap-2">
             <div class="font-semibold text-sm text-gray-900 dark:text-gray-100">{server.displayName}</div>
@@ -107,9 +140,13 @@
             </div>
           </div>
           <div class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-            {getStatusText(server)}
-            {#if server.status === 'running' && server.details?.pid}
-              • PID: {server.details.pid}
+            {#if kokoroStandby}
+              Standby (not required while Kiolec is active)
+            {:else}
+              {getStatusText(server)}
+              {#if server.status === 'running' && server.details?.pid}
+                • PID: {server.details.pid}
+              {/if}
             {/if}
           </div>
           {#if server.details?.url}
@@ -154,7 +191,7 @@
       <div class="text-xs text-gray-500 dark:text-gray-400 italic p-2 text-center bg-black/5 dark:bg-white/5 rounded-md">Not installed locally (switch to Remote to use remote host)</div>
     {/if}
 
-    {#if server.details?.error || (server.details?.readiness === 'error' && server.details.health?.message)}
+    {#if !kokoroStandby && (server.details?.error || (server.details?.readiness === 'error' && server.details.health?.message))}
       <div class="banner banner-error mt-2">{server.details.error || server.details.health.message}</div>
     {/if}
 

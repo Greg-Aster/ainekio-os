@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { useTTS } from './useTTS.js';
+import { normalizeTextForSpeech, useTTS } from './useTTS.js';
 
 // Exercise the actual preparation and playback owners with controlled transport
 // and an inaudible AudioContext. No model, service, profile or robot is invoked.
@@ -45,9 +45,10 @@ function finish(id: string) {
   emit(id, { event: 'complete', total_chunks: 1 });
   requests.get(id)!.close();
 }
+let voiceSettingsFixture: Record<string, unknown> = { provider: 'piper' };
 globalThis.window = Object.assign(new EventTarget(), { AudioContext: Context }) as unknown as Window & typeof globalThis;
 globalThis.fetch = async (url, init) => {
-  if (String(url) === '/api/voice-settings') return Response.json({ provider: 'piper' });
+  if (String(url) === '/api/voice-settings') return Response.json(voiceSettingsFixture);
   if (String(url) === '/api/voice-models') return Response.json({ multiVoice: true, models: ['en_US-amy-medium', 'en_US-ryan-high'] });
   if (String(url) === '/api/tts') {
     syntheses++;
@@ -143,7 +144,54 @@ try {
   await draft.finished;
   assert.deepEqual(batchBodies.at(-1), { text: 'Prepared preview.', provider: 'piper', voiceId: 'en_US-joe-medium', speakingRate: 0.8 });
   draft.cancel();
-  console.log('useTTS-preparation.spec.ts: overlapping preparation, ordered playback, cancellation, failure and batch audio passed');
+
+  // Prosody punctuation (.,?!:;) must survive speech normalization while unclosed <think> and markdown syntax strip cleanly.
+  assert.equal(
+    normalizeTextForSpeech('Wait, really? Yes: step 1, step 2; done! `code` **bold** ~~old~~ <think>unclosed'),
+    'Wait, really? Yes: step 1, step 2; done! code bold old',
+  );
+
+  // Split-mode (provider: 'kokoro', innerProvider: 'kiolec') routes inner mode to batch /api/tts Kiolec WAV
+  // while conversation mode uses streaming /api/tts-stream Kokoro, and unsaved kiolec slider previews pass through.
+  voiceSettingsFixture = { provider: 'kokoro', innerProvider: 'kiolec' };
+  tts.refreshVoiceSettings({ provider: 'kokoro', innerProvider: 'kiolec' });
+  const innerPrep = tts.prepareSpeech('Quiet inner reasoning: check joint 3, then step?', {
+    mode: 'inner',
+    requestId: 'inner-kiolec-1',
+  });
+  await innerPrep.finished;
+  const innerRes = await innerPrep.result;
+  assert.equal(innerRes.streaming, false, 'kiolec inner mode uses fast single-WAV batch playback');
+  assert.equal(innerRes.provider, 'kiolec');
+  assert.equal(innerRes.mode, 'inner');
+  assert.deepEqual(batchBodies.at(-1), {
+    text: 'Quiet inner reasoning: check joint 3, then step?',
+    provider: 'kiolec',
+    mode: 'inner',
+  });
+  const innerPlay = tts.speak(innerPrep.text, { requestId: 'inner-kiolec-1', mode: 'inner', prepared: innerPrep });
+  await until(() => sources.length === 5);
+  sources[4]!.onended?.();
+  assert.equal(await innerPlay, 'completed');
+
+  const kiolecPreview = tts.speak('Previewing Oliver C4 preset!', {
+    provider: 'kiolec',
+    streaming: false,
+    mode: 'inner',
+    kiolec: { rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70, affectModulation: false },
+    requestId: 'kiolec-live-preview',
+  });
+  await until(() => sources.length === 6);
+  assert.deepEqual(batchBodies.at(-1), {
+    text: 'Previewing Oliver C4 preset!',
+    provider: 'kiolec',
+    mode: 'inner',
+    kiolec: { rootMidiQ2: 100, tempoScaleQ6: 66, warmthTiltQ7: 70, affectModulation: false },
+  });
+  sources[5]!.onended?.();
+  assert.equal(await kiolecPreview, 'completed');
+
+  console.log('useTTS-preparation.spec.ts: overlapping preparation, ordered playback, cancellation, failure, split innerProvider and kiolec preview passed');
 } finally {
   tts.cleanup();
   globalThis.fetch = originalFetch;

@@ -106,13 +106,16 @@
       void loadVoiceStatus();
     });
     const foreground = () => { if (!document.hidden) void loadVoiceStatus(); };
+    const handleVoiceUpdated = () => { void loadVoiceStatus(); };
     window.addEventListener('focus', foreground);
     document.addEventListener('visibilitychange', foreground);
+    window.addEventListener('voice-settings-updated', handleVoiceUpdated);
     return () => {
       voiceRead?.abort();
       unsubscribe();
       window.removeEventListener('focus', foreground);
       document.removeEventListener('visibilitychange', foreground);
+      window.removeEventListener('voice-settings-updated', handleVoiceUpdated);
     };
   });
 
@@ -187,7 +190,7 @@
             </div>
             <div class="text-lg font-semibold capitalize">{voiceStatus.tts.provider}</div>
             <div class="text-xs text-gray-500 dark:text-gray-400 mt-1">
-              {voiceStatus.tts.available ? 'Ready' : 'Unavailable'}
+              {voiceStatus.tts.available ? (voiceStatus.tts.provider === 'kiolec' ? 'Active · In-process (zero-daemon)' : 'Ready') : 'Unavailable'}
               {#if voiceStatus.tts.error}<span class="block text-red-600 dark:text-red-400">{voiceStatus.tts.error}</span>{/if}
             </div>
           </div>

@@ -16,6 +16,7 @@
     id?: string;
     text?: string;
     mode?: string;
+    provider?: 'piper' | 'kokoro' | 'kiolec';
     source?: string;
     generation?: number;
     leaseToken?: string;
@@ -87,21 +88,61 @@
     preparations.clear();
   }
 
-  function prepareItems(items: TTSQueueItem[]): void {
-    const admitted = new Set(items.map(item => item.id));
-    for (const [id, prepared] of preparations) {
-      if (!admitted.has(id) && id !== activeDeliveryId) {
+  function normalizeQueueItemMode(mode?: string): 'conversation' | 'inner' {
+    return mode === 'inner' ? 'inner' : 'conversation';
+  }
+
+  function normalizeQueueItemProvider(provider?: string): 'piper' | 'kokoro' | 'kiolec' | undefined {
+    return provider === 'piper' || provider === 'kokoro' || provider === 'kiolec' ? provider : undefined;
+  }
+
+  function buildPreparationKey(id: string, mode: 'conversation' | 'inner', provider?: string): string {
+    return `${id}::${mode}::${provider ?? 'auto'}`;
+  }
+
+  function releaseItemPreparations(itemId: string, exactKey?: string): void {
+    if (exactKey) {
+      preparations.get(exactKey)?.cancel();
+      preparations.delete(exactKey);
+    }
+    for (const [key, prepared] of preparations) {
+      if (prepared.requestId === itemId) {
         prepared.cancel();
-        preparations.delete(id);
+        preparations.delete(key);
+      }
+    }
+  }
+
+  function prepareItems(items: TTSQueueItem[]): void {
+    const admittedKeys = new Set(
+      items
+        .filter((item): item is TTSQueueItem & { id: string } => Boolean(item.id))
+        .map(item => buildPreparationKey(
+          item.id,
+          normalizeQueueItemMode(item.mode),
+          normalizeQueueItemProvider(item.provider),
+        )),
+    );
+    for (const [key, prepared] of preparations) {
+      if (!admittedKeys.has(key) && prepared.requestId !== activeDeliveryId) {
+        prepared.cancel();
+        preparations.delete(key);
       }
     }
     for (const item of items) {
-      if (!item.id || !item.text || preparations.has(item.id)) continue;
+      if (!item.id || !item.text) continue;
+      const itemMode = normalizeQueueItemMode(item.mode);
+      const itemProvider = normalizeQueueItemProvider(item.provider);
+      const prepKey = buildPreparationKey(item.id, itemMode, itemProvider);
+      if (preparations.has(prepKey)) continue;
       if (!normalizeTextForSpeech(item.text)) continue;
       if (!readAssistantSpeechEnabled()) continue;
       if (typeof item.generation === 'number' && item.generation < queueGeneration) continue;
-      preparations.set(item.id, ttsApi.prepareSpeech(item.text, {
-        source: item.source || item.mode, requestId: item.id,
+      preparations.set(prepKey, ttsApi.prepareSpeech(item.text, {
+        source: item.source || item.mode,
+        requestId: item.id,
+        mode: itemMode,
+        ...(itemProvider ? { provider: itemProvider } : {}),
       }));
     }
   }
@@ -109,6 +150,9 @@
   async function playAdmittedItem(item: TTSQueueItem): Promise<void> {
     const text = item.text?.trim();
     const source = item.source || item.mode || 'unknown';
+    const itemMode = normalizeQueueItemMode(item.mode);
+    const itemProvider = normalizeQueueItemProvider(item.provider);
+    const prepKey = item.id ? buildPreparationKey(item.id, itemMode, itemProvider) : '';
 
     if (typeof item.generation === 'number' && item.generation < queueGeneration) {
       console.log(`[tts-queue] Skipping superseded delivery ${item.id}`);
@@ -173,7 +217,13 @@
         await updateDelivery(item, 'suppress');
         return;
       }
-      const outcome = await ttsApi.speak(text, { source, requestId: item.id, prepared: preparations.get(item.id) });
+      const outcome = await ttsApi.speak(text, {
+        source,
+        requestId: item.id,
+        mode: itemMode,
+        ...(itemProvider ? { provider: itemProvider } : {}),
+        prepared: preparations.get(prepKey),
+      });
       if (!mounted) return;
       if (queueInterruptedDeliveries.delete(item.id)) return;
       const action: DeliveryAction = outcome === 'completed'
@@ -193,8 +243,7 @@
     } finally {
       queueInterruptedDeliveries.delete(item.id);
       if (activeDeliveryId === item.id) activeDeliveryId = '';
-      preparations.get(item.id)?.cancel();
-      preparations.delete(item.id);
+      releaseItemPreparations(item.id, prepKey);
       window.clearInterval(renewInterval);
     }
   }
@@ -346,10 +395,13 @@
       releasePreferenceSync = connectAssistantSpeechPreferenceSync();
     }
     if (typeof assistantSpeechPreference !== 'undefined' && assistantSpeechPreference?.subscribe) {
-      unsubscribeSpeechPref = assistantSpeechPreference.subscribe(() => {
-        if (!readAssistantSpeechEnabled()) {
+      let lastProviderSig: string | undefined;
+      unsubscribeSpeechPref = assistantSpeechPreference.subscribe((pref) => {
+        const providerSig = `${pref?.provider ?? ''}:${pref?.innerProvider ?? ''}`;
+        if (!readAssistantSpeechEnabled() || (lastProviderSig !== undefined && providerSig !== lastProviderSig)) {
           cancelPreparations();
         }
+        lastProviderSig = providerSig;
       });
     }
     if (typeof currentUserStore !== 'undefined' && currentUserStore?.subscribe && typeof userKeyForSpeechPreference === 'function') {

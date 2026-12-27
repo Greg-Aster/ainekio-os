@@ -34,15 +34,19 @@ export function assistantSpeechEnabledFromPrefs(prefs: unknown): boolean {
 }
 
 export type SpeechOutputState = 'off' | 'browser' | 'body-control';
+export type ClientTTSProvider = 'piper' | 'kokoro' | 'kiolec';
+export type ClientTTSInnerProvider = 'same' | ClientTTSProvider;
 
 export interface VoiceSettingsSpeechPayload {
   speechDisabled?: boolean;
   outputTarget?: string;
   provider?: string;
+  innerProvider?: string;
   tts?: {
     speechDisabled?: boolean;
     outputTarget?: string;
     provider?: string;
+    innerProvider?: string;
   };
 }
 
@@ -52,7 +56,8 @@ export interface AssistantSpeechPreference {
   speechDisabled: boolean;
   outputTarget: 'local' | 'robot';
   speechOutput: SpeechOutputState;
-  provider?: 'piper' | 'kokoro';
+  provider?: ClientTTSProvider;
+  innerProvider?: ClientTTSInnerProvider;
 }
 
 const DEFAULT_PREFERENCE: AssistantSpeechPreference = {
@@ -101,8 +106,24 @@ export function speechOutputSettings(state: SpeechOutputState): { speechDisabled
   };
 }
 
-function normalizeProvider(value: unknown): 'piper' | 'kokoro' | undefined {
-  return value === 'piper' || value === 'kokoro' ? value : undefined;
+function normalizeProvider(value: unknown): ClientTTSProvider | undefined {
+  return value === 'piper' || value === 'kokoro' || value === 'kiolec' ? value : undefined;
+}
+
+function normalizeInnerProvider(value: unknown): ClientTTSInnerProvider | undefined {
+  return value === 'same' || value === 'piper' || value === 'kokoro' || value === 'kiolec'
+    ? value
+    : undefined;
+}
+
+export function resolveEffectiveSpeechProvider(
+  pref: { provider?: ClientTTSProvider; innerProvider?: ClientTTSInnerProvider },
+  mode: 'conversation' | 'inner' = 'conversation',
+): ClientTTSProvider | undefined {
+  if (mode === 'inner' && pref.innerProvider && pref.innerProvider !== 'same') {
+    return pref.innerProvider;
+  }
+  return pref.provider;
 }
 
 function computeNextPreference(
@@ -113,6 +134,7 @@ function computeNextPreference(
   const rawDisabled = settings.speechDisabled ?? settings.tts?.speechDisabled;
   const rawTarget = settings.outputTarget ?? settings.tts?.outputTarget;
   const rawProvider = settings.provider ?? settings.tts?.provider;
+  const rawInnerProvider = settings.innerProvider ?? settings.tts?.innerProvider;
 
   const speechDisabled = typeof rawDisabled === 'boolean' ? rawDisabled : current.speechDisabled;
   const outputTarget: 'local' | 'robot' = rawTarget === 'robot'
@@ -121,6 +143,7 @@ function computeNextPreference(
       ? 'local'
       : current.outputTarget;
   const provider = normalizeProvider(rawProvider) ?? current.provider;
+  const innerProvider = normalizeInnerProvider(rawInnerProvider) ?? current.innerProvider;
 
   return {
     loaded: true,
@@ -129,6 +152,7 @@ function computeNextPreference(
     outputTarget,
     speechOutput: speechOutputState({ speechDisabled, outputTarget }),
     ...(provider ? { provider } : {}),
+    ...(innerProvider ? { innerProvider } : {}),
   };
 }
 
@@ -265,6 +289,7 @@ function hasSpeechSettingsDetail(detail: unknown): detail is VoiceSettingsSpeech
     'speechDisabled' in detail
     || 'outputTarget' in detail
     || 'provider' in detail
+    || 'innerProvider' in detail
     || 'tts' in detail
   );
 }
