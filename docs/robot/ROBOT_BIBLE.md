@@ -205,14 +205,19 @@ owner-confirmed and non-negotiable:
      to Core [`local-playback-state.ts`](../../packages/core/src/tts/local-playback-state.ts)
      for `+650 ms` reverb-tail robot-mic echo suppression and Bridge
      `environment.external_speech` → Body Control per-socket `set_external_speech`
-     duplex leases), or **`Body Control`** (`outputTarget: "robot"`). Per-card
-     in-tab **Speak** replay plays locally in the browser tab regardless of the
-     Stage-1 setting without interrupting active `Body Control` speech.
+     duplex leases), or **`Body Control`** (`outputTarget: "robot"`), with
+     per-mode voice selection (`tts.provider` for `conversation` and
+     `tts.innerProvider` for `inner`: `'same' | 'kokoro' | 'kiolec' | 'piper'`).
+     Per-card in-tab **Speak** replay and Voice Settings previews play locally in
+     the browser tab regardless of the Stage-1 setting without interrupting active
+     `Body Control` speech.
    - **Switch Stage 2 — Body Control Speech Output switch (Ainekio `speech-output.json`):**
      When routed to `Body Control`, directs playback to either **`robot`**
-     (physical robot I2S speaker via `gateway.tts_speak`) or **`computer`**
-     (host computer audio device via `_process_computer_speech`, while driving
-     simulated robot speech state via `set_external_speech`).
+     (physical robot I2S speaker via `gateway.tts_speak` for streamed PCM or
+     `gateway.kiolec_speak` for single-packet `"kiolec_v1"` `KLC1` melodic-formant
+     synthesis) or **`computer`** (host computer audio device via
+     `_process_computer_speech`, while driving simulated robot speech state via
+     `set_external_speech`).
 5. **Three distinct autonomy modes (`Reactive`, `Semi-Auto`, `Full Auto`):**
    - **`Reactive`:** Human input and immediate physical events (`wake`, `tipped`,
      `rapid_movement`, `servo_stall`) only. Never initiates self-directed loops.

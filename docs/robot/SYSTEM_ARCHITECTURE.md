@@ -690,17 +690,36 @@ earlier movement's outcome. See
   intact while spoken inner thoughts stay off by default on open microphones and
   toggle non-destructively in the Flow Editor, plus visible `TTS Output` nodes in
   speaking workflows) →
-  Switch Stage 1 (MetaHuman profile `etc/voice.json`: `Off`, `Browser`, or
-  `Body Control`) → for `Body Control`, Core
+  Switch Stage 1 (MetaHuman profile `etc/voice.json` / `VoiceSettings.svelte`:
+  `Off`, `Browser`, or `Body Control`, resolving per-mode providers via
+  `resolveEffectiveTTSProvider(settings, mode)` across `tts.provider` and
+  `tts.innerProvider`: `'kokoro' | 'kiolec' | 'piper'`, `'same'` default for
+  `innerProvider`) → for `Body Control`, Core
   [robot speech delivery](../../packages/core/src/tts/robot-speech.ts)
-  (`tts.robot-speech` Coordinator playback, directly admitting chunks to Environment
-  Bridge without a `robot-speech-mode.json` wrapper) and configured Kokoro TTS →
-  Bridge → Switch Stage 2 (Body Control `speech-output.json`: `robot` physical I2S
-  speaker via `gateway.tts_speak` or `computer` host audio device via
-  `_process_computer_speech` with `set_external_speech`). Playback receipts return
-  to the originating work. For `Browser` audio (`<TTSQueueConsumer />`) and
-  independent per-card in-tab **Speak** replay (which plays locally in the tab
-  without interrupting active `Body Control` speech), [`useTTS.ts`](../../apps/site/src/lib/client/composables/useTTS.ts)
+  (`tts.robot-speech` Coordinator playback, normalizing markdown/`<think>` text
+  via canonical [`text-normalizer.ts`](../../packages/core/src/tts/text-normalizer.ts)
+  and dispatching through unified [`ITTSService`](../../packages/core/src/tts/interface.ts):
+  `'kiolec'` stages compact `KLC1` melodic-formant packets inline in memory as
+  `klc1:<base64>` + `metadata.speechKiolecBase64` with zero `.klc` disk writes
+  and optional Layer-3 affect scalars + `innerMode: true` on `mode: "inner"`,
+  while `'kokoro'` and `'piper'` spool 16 kHz mono s16le `.pcm` artifacts) →
+  Environment Bridge [`AIKSPK01`](../../brain/agents/environment-bridge/speech-transport.ts)
+  binary framing (`format: "kiolec_v1" | "pcm_s16le"`) → Switch Stage 2 (Body
+  Control `speech-output.json`: `robot` physical I2S speaker—single-packet
+  `protocol-v1` `{"t":"tts","op":"kiolec","seq":N,"klc":"..."}` via
+  `gateway.kiolec_speak` failing closed with `GatewayError("robot does not support kiolec_v1")`
+  if `"kiolec_v1"` is absent from `hello.features`, or streamed 20 ms `0x01` PCM
+  frames via `gateway.tts_speak`, holding `UtteranceCoarticulator` across real
+  playback duration on both physical V2 and `VirtualBody`/simulator sessions—or
+  `computer` host audio device via `_process_computer_speech`, rendering `KLC1`
+  to 16 kHz s16le PCM through [`kiolec_native.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/software/protocol/kiolec_native.py)
+  `ctypes` into the shared `paplay` + `set_external_speech` path). Playback
+  receipts return to the originating work. For `Browser` audio
+  (`<TTSQueueConsumer />`, forwarding per-item `mode` and resolved `provider`
+  into `/api/tts` and `/api/tts-stream` 16 kHz WAV responses) and independent
+  per-card in-tab **Speak** / Voice Settings live previews (which play locally in
+  the tab without interrupting active `Body Control` speech),
+  [`useTTS.ts`](../../apps/site/src/lib/client/composables/useTTS.ts)
   reports Web Audio `playback_state` start/end transitions to `/api/tts-queue-delivery` →
   Core [`tts/local-playback-state.ts`](../../packages/core/src/tts/local-playback-state.ts)
   suppresses echoed robot-mic utterances (`local_tts_echo`, active window + `650 ms`
@@ -741,6 +760,7 @@ Paths below are implementation owners, not proposed replacement services.
 | ER2-inspired VLM vision navigation, 2D-to-3D `MoGe-2` grounding and obstacle clearance | Core [`vlm-image.ts`](../../packages/core/src/environment-interface/vlm-image.ts) (`projectVlmJpegDataUrl`, `buildPointTargetGeometry`, `projectPointsFromDepthSpatial`, `computeVisualFrameChange`), [`active-task.ts`](../../packages/core/src/environment-interface/active-task.ts) (`hasFreshDepthSpatial`, `summarizeDepthSpatialClearance`, `evaluateLocomotionGoal`, `trackLocomotionProgress`), [`embodied-tool-dispatch.node.ts`](../../packages/core/src/nodes/environment/embodied-tool-dispatch.node.ts), and [`embodied-tool-wait.node.ts`](../../packages/core/src/nodes/environment/embodied-tool-wait.node.ts); Body Control [`depth_motion.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/depth_motion.py), [`ground_plane.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/ground_plane.py), and [`detector_backend.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/detector_backend.py) (optional manual/diagnostic `OWLv2` only; CPU `YuNet/SFace` + `RT-DETRv2` for `5 Hz` ambient tracks). See [Body capabilities](BODY_CAPABILITIES.md#camera-perception-recognition-and-tracking) |
 | Cognitive composition and node behavior | [`etc/cognitive-graphs/`](../../etc/cognitive-graphs/README.md) connects registered [`Core nodes`](../../packages/core/src/nodes/); graph JSON is composition, not a second implementation |
 | Model role resolution and transport | Core [`model-router.ts`](../../packages/core/src/model-router.ts), `model-roles.ts`, `llm-backend.ts`, [`providers/bridge.ts`](../../packages/core/src/providers/bridge.ts) |
+| Unified TTS synthesis, Kiolec (`KLC1`) codec/synth, per-mode `innerProvider`, and `AIKSPK01` speech transport | Core [`packages/core/src/tts/`](../../packages/core/src/tts/) (`interface.ts`, `text-normalizer.ts`, `kiolec-codec.ts`, `kiolec-coalescer.ts`, `kiolec-synth.ts`, `providers/{kokoro,kiolec,piper}-service.ts`, `robot-speech.ts`, `robot-audio.ts`) and [`tts.ts`](../../packages/core/src/tts.ts); Bridge [`speech-transport.ts`](../../brain/agents/environment-bridge/speech-transport.ts); Ainekio [`Slave/software/core/src/kiolec.c`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/software/core/src/kiolec.c), [`kiolec_native.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/software/protocol/kiolec_native.py), [`speech_transport.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/environment_adapter/speech_transport.py), and P4 [`media.c`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Slave/firmware/esp32p4-wifi6/components/ainekio_p4_media/media.c) |
 | Sleep Workflow, Psychotherapist review, and Persona LoRA evolution | Core [`queue/sleep-workflow.ts`](../../packages/core/src/queue/sleep-workflow.ts), [`persona-learning.ts`](../../packages/core/src/persona-learning.ts), [`training-dataset.ts`](../../packages/core/src/training-dataset.ts), [`brain/agents/psychoanalyzer/core.ts`](../../brain/agents/psychoanalyzer/core.ts), and [`docker/runpod-trainer/train_unsloth.py`](../../docker/runpod-trainer/train_unsloth.py) |
 | Subconscious neural governance, multimodal state tokens and learned pacing | Core [`subconscious-governor/`](../../packages/core/src/subconscious-governor/) (`token-bus.ts`, `foreground-mind.ts`, `live-runtime.ts`, `neural-kernel.ts`) and training pipeline [`brain/training/subconscious-governor/`](../../brain/training/subconscious-governor/); awake connected-body autonomy governs short-term embodied goals, `dt`-scaled stillness boredom/curiosity (`evolveHomeostaticAffect`), natural conversation, waking inner life (`daydreamer`, `curiosity`, `inner-curiosity`, `train-of-thought`, `reflector`, `mood`), and `approved` desire execution, while behavioral choice and pacing defects belong in token attribution or neural/LoRA training data rather than hardcoded TypeScript gates |
 | Short-term embodied objectives vs. long-horizon Agency desires | Awake connected-body short-term room pursuits, environment transitions, boredom/curiosity, conversation, waking inner life, and `approved` desire execution: [`ForegroundMindState`](../../packages/core/src/subconscious-governor/foreground-mind.ts) (which also passively notes unapproved cue resonance in `cueRecalledDesires`) and [`durable-execution/`](../../packages/core/src/durable-execution/) (`ExecutionObjective`); unapproved (`nascent`/`pending`/etc.) multi-day recurring desire synthesis, nurturing, planning, review and approval run during `Sleep Workflow` (`run-desire-agent`), offline/disconnected-body downtime (`bodyConnected: false`), or manual invocation via Core [`agency/`](../../packages/core/src/agency/) and [`brain/agents/desire-generator/`](../../brain/agents/desire-generator/) + [`desire-planner/`](../../brain/agents/desire-planner/) |
