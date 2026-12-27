@@ -26,6 +26,7 @@ import type { EnvironmentAction } from '../environment-interface/types.js';
 export interface SpeechOutputSettings {
   provider: string;
   innerProvider?: string;
+  speakInnerDialogue?: boolean;
   outputTarget: 'local' | 'robot';
   speechDisabled: boolean;
 }
@@ -123,9 +124,19 @@ export function getSpeechOutputSettings(username: string): SpeechOutputSettings 
   return {
     provider: typeof config.tts?.provider === 'string' ? config.tts.provider : 'kokoro',
     ...(typeof rawInner === 'string' && rawInner.trim() ? { innerProvider: rawInner.trim() } : {}),
+    speakInnerDialogue: config.tts?.speakInnerDialogue === true,
     outputTarget: config.tts?.outputTarget === 'robot' ? 'robot' : 'local',
     speechDisabled: config.tts?.speechDisabled === true,
   };
+}
+
+export function isInnerDialogueSpeechEnabled(username: string): boolean {
+  if (!username || username === 'anonymous' || username === 'guest') return false;
+  try {
+    return getSpeechOutputSettings(username).speakInnerDialogue === true;
+  } catch {
+    return false;
+  }
 }
 
 async function assertRobotSpeechEnabled(

@@ -1,7 +1,8 @@
 {
   "tts": {
     "provider": "kokoro",
-    "innerProvider": "same",
+    "innerProvider": "kiolec",
+    "speakInnerDialogue": false,
     "piper": {
       "binary": "./bin/piper/piper",
       "model": "./out/voices/en_US-ryan-high.onnx",
@@ -20,9 +21,9 @@
       "autoFallbackToPiper": true
     },
     "kiolec": {
-      "rootMidiQ2": 88,
-      "tempoScaleQ6": 64,
-      "warmthTiltQ7": 64,
+      "rootMidiQ2": 100,
+      "tempoScaleQ6": 46,
+      "warmthTiltQ7": 70,
       "affectModulation": true,
       "outputFormat": "wav"
     }

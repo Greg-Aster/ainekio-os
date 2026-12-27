@@ -19,6 +19,7 @@ import { registerLocalTTSUtteranceCorrelation } from '../../tts/local-playback-s
 import {
   getSpeechOutputSettings,
   getRobotSpeakerSession,
+  isInnerDialogueSpeechEnabled,
   normalizeRobotSpeechText,
   renderRobotSpeech,
   type RobotSpeechDelivery,
@@ -319,8 +320,11 @@ export const TTSNode: NodeDefinition = defineNode({
   description: 'Delivers text through local playback or the Environment Mode robot speaker.',
 
   execute: async (inputs, context, properties) => {
-    if (properties?.muted === true) {
-      const mutedUser = resolveTargetUsername(context);
+    // Use profile username (never a raw unmapped userId UUID)
+    const username = resolveTargetUsername(context);
+    const unmutedByVoiceSetting = properties?.defaultMode === 'inner' && isInnerDialogueSpeechEnabled(username);
+    if (properties?.muted === true && !unmutedByVoiceSetting) {
+      const mutedUser = username;
       const rawMutedBeats = Array.isArray(inputs?.speechBeats) ? inputs.speechBeats : [];
       for (const entry of rawMutedBeats) {
         if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>).utteranceId === 'string') {
@@ -346,9 +350,6 @@ export const TTSNode: NodeDefinition = defineNode({
         reason: 'TTS node is muted',
       };
     }
-
-    // Use profile username (never a raw unmapped userId UUID)
-    const username = resolveTargetUsername(context);
 
     console.log('[TTS Node] Execute called:', {
       username,

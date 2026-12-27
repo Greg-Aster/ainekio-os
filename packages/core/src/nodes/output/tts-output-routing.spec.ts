@@ -757,7 +757,7 @@ test('split innerProvider (provider=kokoro, innerProvider=kiolec) and all-kiolec
   });
 
   try {
-    // Muted inner TTSNode suppresses cleanly with zero effects
+    // Muted inner TTSNode suppresses cleanly with zero effects when speakInnerDialogue is false (default)
     const mutedEffects: any[] = [];
     const mutedRes = await TTSNode.execute(
       { innerDialogue: 'Silent inner thought.', sessionId: 'split-mode-body' },
@@ -769,6 +769,47 @@ test('split innerProvider (provider=kokoro, innerProvider=kiolec) and all-kiolec
     );
     assert.equal(mutedRes.queued, false);
     assert.equal(mutedEffects.length, 0);
+
+    // Enabling speakInnerDialogue: true in voice.json unmutes defaultMode='inner' (muted: true) without editing graph JSON,
+    // while keeping muted defaultMode='conversation' nodes muted.
+    fs.writeFileSync(splitCfgPath, JSON.stringify({
+      tts: {
+        provider: 'kokoro',
+        innerProvider: 'kiolec',
+        speakInnerDialogue: true,
+        outputTarget: 'robot',
+        speechDisabled: false,
+        kokoro: { langCode: 'a', voice: 'af_heart', speed: 1, autoFallbackToPiper: false },
+        kiolec: { rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true },
+      },
+      cache: { enabled: false, directory: path.join(isolatedRoot, 'cache') },
+    }));
+    const unmutedViaSettingEffects: any[] = [];
+    const unmutedViaSettingRes = await TTSNode.execute(
+      { innerDialogue: 'Audible via speakInnerDialogue setting!', sessionId: 'split-mode-body' },
+      {
+        username: splitUser,
+        graphExecution: {
+          occurrenceId: 'split-setting-unmuted',
+          dispatch: (e: unknown) => { unmutedViaSettingEffects.push(e); return { effectId: 'eff-setting-1' }; },
+        },
+      } as any,
+      { source: 'environment-mode-inner', defaultMode: 'inner', muted: true },
+    );
+    assert.equal(unmutedViaSettingRes.queued, true);
+    assert.equal(unmutedViaSettingRes.innerQueued, true);
+    assert.equal(unmutedViaSettingEffects.length, 1);
+    assert.equal(unmutedViaSettingEffects[0].payload.input.innerMode, true);
+
+    const stillMutedConvRes = await TTSNode.execute(
+      { conversation: 'Explicitly muted conversation node.', sessionId: 'split-mode-body' },
+      {
+        username: splitUser,
+        graphExecution: { occurrenceId: 'conv-muted', dispatch: () => ({ effectId: 'x' }) },
+      } as any,
+      { source: 'environment-mode', defaultMode: 'conversation', muted: true },
+    );
+    assert.equal(stillMutedConvRes.queued, false, 'speakInnerDialogue must never override muted conversation nodes');
 
     // Outward conversation -> Kokoro pcm_s16le
     const convChunks = [];

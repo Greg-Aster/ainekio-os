@@ -188,6 +188,7 @@ type VoiceConfig = {
   tts: {
     provider: string;
     innerProvider?: string;
+    speakInnerDialogue?: boolean;
     outputTarget: 'local' | 'robot';
     speechDisabled?: boolean;
     piper: {
@@ -250,6 +251,7 @@ function buildDefaultVoiceConfig(
     tts: {
       provider: 'piper',
       innerProvider: 'same',
+      speakInnerDialogue: false,
       outputTarget: 'local',
       speechDisabled: false,
       piper: {
@@ -268,9 +270,9 @@ function buildDefaultVoiceConfig(
         normalizeCustomVoicepacks: true,
       },
       kiolec: {
-        rootMidiQ2: 88,
-        tempoScaleQ6: 64,
-        warmthTiltQ7: 64,
+        rootMidiQ2: 100,
+        tempoScaleQ6: 46,
+        warmthTiltQ7: 70,
         affectModulation: true,
         outputFormat: 'wav',
       },
@@ -398,13 +400,13 @@ function normalizeVoiceConfig(
   config.tts.kiolec = {
     rootMidiQ2: typeof rawKiolec.rootMidiQ2 === 'number' && Number.isFinite(rawKiolec.rootMidiQ2)
       ? Math.round(clamp(rawKiolec.rootMidiQ2, 0, 160))
-      : 88,
+      : 100,
     tempoScaleQ6: typeof rawKiolec.tempoScaleQ6 === 'number' && Number.isFinite(rawKiolec.tempoScaleQ6)
       ? Math.round(clamp(rawKiolec.tempoScaleQ6, 32, 128))
-      : 64,
+      : 46,
     warmthTiltQ7: typeof rawKiolec.warmthTiltQ7 === 'number' && Number.isFinite(rawKiolec.warmthTiltQ7)
       ? Math.round(clamp(rawKiolec.warmthTiltQ7, 0, 128))
-      : 64,
+      : 70,
     affectModulation: typeof rawKiolec.affectModulation === 'boolean' ? rawKiolec.affectModulation : true,
     outputFormat: 'wav',
   };
@@ -588,6 +590,7 @@ export async function handleGetVoiceSettings(req: UnifiedRequest): Promise<Unifi
       },
       provider: providerForUI,
       innerProvider: config.tts.innerProvider ?? 'same',
+      speakInnerDialogue: config.tts.speakInnerDialogue === true,
       outputTarget: config.tts.outputTarget,
       speechDisabled: config.tts.speechDisabled === true,
       piper: {
@@ -610,9 +613,9 @@ export async function handleGetVoiceSettings(req: UnifiedRequest): Promise<Unifi
         customVoicepacks,
       },
       kiolec: {
-        rootMidiQ2: config.tts.kiolec?.rootMidiQ2 ?? 88,
-        tempoScaleQ6: config.tts.kiolec?.tempoScaleQ6 ?? 64,
-        warmthTiltQ7: config.tts.kiolec?.warmthTiltQ7 ?? 64,
+        rootMidiQ2: config.tts.kiolec?.rootMidiQ2 ?? 100,
+        tempoScaleQ6: config.tts.kiolec?.tempoScaleQ6 ?? 46,
+        warmthTiltQ7: config.tts.kiolec?.warmthTiltQ7 ?? 70,
         affectModulation: config.tts.kiolec?.affectModulation ?? true,
       },
       stt: {
@@ -651,6 +654,7 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
     const ttsInput = body.tts && typeof body.tts === 'object' ? body.tts as Record<string, any> : undefined;
     const provider = body.provider ?? ttsInput?.provider;
     const innerProvider = body.innerProvider ?? ttsInput?.innerProvider;
+    const speakInnerDialogue = body.speakInnerDialogue ?? ttsInput?.speakInnerDialogue;
     const outputTarget = body.outputTarget ?? ttsInput?.outputTarget;
     const speechDisabled = body.speechDisabled ?? ttsInput?.speechDisabled;
     const piper = body.piper ?? ttsInput?.piper;
@@ -693,6 +697,9 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
     if (speechDisabled !== undefined && typeof speechDisabled !== 'boolean') {
       return errorResponse('speechDisabled must be boolean', 400);
     }
+    if (speakInnerDialogue !== undefined && typeof speakInnerDialogue !== 'boolean') {
+      return errorResponse('speakInnerDialogue must be boolean', 400);
+    }
 
     // Reject direct customVoicepackPath injection from request bodies
     if (
@@ -719,6 +726,9 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
     }
     if (innerProvider !== undefined) {
       config.tts.innerProvider = innerProvider;
+    }
+    if (typeof speakInnerDialogue === 'boolean') {
+      config.tts.speakInnerDialogue = speakInnerDialogue;
     }
     if (outputTarget === 'local' || outputTarget === 'robot') {
       config.tts.outputTarget = outputTarget;
@@ -825,9 +835,9 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
     // Update Kiolec settings
     if (kiolec && typeof kiolec === 'object') {
       const kiolecCfg = config.tts.kiolec || {
-        rootMidiQ2: 88,
-        tempoScaleQ6: 64,
-        warmthTiltQ7: 64,
+        rootMidiQ2: 100,
+        tempoScaleQ6: 46,
+        warmthTiltQ7: 70,
         affectModulation: true,
         outputFormat: 'wav',
       };

@@ -109,7 +109,8 @@ assert.doesNotMatch(addonsHandler, /server_defaults\.py/, 'addons handler must n
 
 const voiceTemplate = JSON.parse(read('etc/voice.json.template'))
 assert.equal(voiceTemplate.tts?.provider, 'kokoro', 'voice template must default tts.provider to kokoro')
-assert.equal(voiceTemplate.tts?.innerProvider, 'same', 'voice template must default tts.innerProvider to same')
+assert.equal(voiceTemplate.tts?.innerProvider, 'kiolec', 'voice template must default tts.innerProvider to kiolec')
+assert.equal(voiceTemplate.tts?.speakInnerDialogue, false, 'voice template must default tts.speakInnerDialogue to false')
 assert.match(
   voiceSettings,
   /ttsSettingsRequireExternalDaemon\(next,\s*'kokoro'\)/,
@@ -123,9 +124,9 @@ assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kiolec', innerProvide
 assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kiolec', innerProvider: 'same' }, 'kokoro'), false)
 assert.equal(ttsSettingsRequireExternalDaemon({ provider: 'kiolec', innerProvider: 'piper' }, 'kokoro'), false)
 assert.deepEqual(voiceTemplate.tts?.kiolec, {
-  rootMidiQ2: 88,
-  tempoScaleQ6: 64,
-  warmthTiltQ7: 64,
+  rootMidiQ2: 100,
+  tempoScaleQ6: 46,
+  warmthTiltQ7: 70,
   affectModulation: true,
   outputFormat: 'wav',
 }, 'voice template must document canonical tts.kiolec defaults while keeping kokoro as template default')
