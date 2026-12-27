@@ -693,8 +693,9 @@ earlier movement's outcome. See
   Switch Stage 1 (MetaHuman profile `etc/voice.json` / `VoiceSettings.svelte`:
   `Off`, `Browser`, or `Body Control`, resolving per-mode providers via
   `resolveEffectiveTTSProvider(settings, mode)` across `tts.provider` and
-  `tts.innerProvider`: `'kokoro' | 'kiolec' | 'piper'`, `'same'` default for
-  `innerProvider`) → for `Body Control`, Core
+  `tts.innerProvider`: `'kokoro' | 'kiolec' | 'piper'`, plus
+  `tts.speakInnerDialogue: boolean` to toggle `defaultMode: "inner"`
+  `tts-thinking-out` nodes aloud without editing graph JSON) → for `Body Control`, Core
   [robot speech delivery](../../packages/core/src/tts/robot-speech.ts)
   (`tts.robot-speech` Coordinator playback, normalizing markdown/`<think>` text
   via canonical [`text-normalizer.ts`](../../packages/core/src/tts/text-normalizer.ts)

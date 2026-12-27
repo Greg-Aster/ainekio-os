@@ -197,8 +197,10 @@ owner-confirmed and non-negotiable:
      passthrough edge intact on the workflow canvas so private inner thoughts and
      background reflections stay silent by default (preventing unsolicited analytical
      monologues and acoustic self-hearing loops on open microphones) and can be
-     toggled on (`muted: false`) or off non-destructively in the Flow Editor at
-     any time (disconnecting or removing the node remains optional).
+     toggled on (`tts.speakInnerDialogue: true` — **Speak Inner Dialogue Aloud**
+     in Voice Settings, or per-node `muted: false` in the Flow Editor) or off
+     non-destructively at any time (disconnecting or removing the node remains
+     optional).
    - **Switch Stage 1 — MetaHuman Chat Interface speaker control (profile `etc/voice.json`):**
      Selects **`Off`** (`speechDisabled: true`), **`Browser`** (`outputTarget: "local"`,
      reporting Web Audio `playback_state` transitions via `/api/tts-queue-delivery`
