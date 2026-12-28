@@ -12,6 +12,7 @@ import {
   trainingPersonaContext,
   readTrainingDatasetHistory,
 } from '../../training-dataset.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
 import { readTrainingDataSettings } from '../../training-config.js';
 import type { CognitiveMode } from '../../training-schema.js';
 import {
@@ -100,6 +101,7 @@ export async function handleGetTrainingDatasetStats(req: UnifiedRequest): Promis
       recentDays: recentDays.value,
       olderSamples: olderSamples.value ?? oldSamples.value,
       modeFilter,
+      graduatedPersonaStage: !isPersonaPromptInjectionEnabled(username),
       personaContexts: {
         'human-continuation': trainingPersonaContext(username, settings, 'human-continuation'),
         'assistant-continuation': trainingPersonaContext(username, settings, 'assistant-continuation'),

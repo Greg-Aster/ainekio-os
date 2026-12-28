@@ -25,17 +25,17 @@
     "includePersona": true,
     "memoryTypes": {
       "percentages": {
-        "conversation": 60,
-        "therapy_session": 20,
+        "conversation": 45,
+        "therapy_session": 15,
         "reflection": 10,
-        "observation": 5,
-        "dream": 5,
+        "inner_dialogue": 10,
+        "curiosity_question": 8,
+        "daydream": 5,
+        "dream": 4,
+        "observation": 3,
         "decision": 0,
         "journal": 0,
         "reflection_summary": 0,
-        "inner_dialogue": 0,
-        "daydream": 0,
-        "curiosity_question": 0,
         "summary": 0
       }
     },

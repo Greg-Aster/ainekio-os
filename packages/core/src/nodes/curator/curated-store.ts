@@ -6,8 +6,12 @@ import * as storage from '../../storage-client.js'
 import { matchesEpisodicSourceHash } from '../../memory.js'
 import {
   CURATOR_POLICY_VERSION,
+  detectPersonalizationHygieneRejection,
+  isMemoryTypeExcludedByPolicy,
   isUnpromptedAutonomousConversation,
-  parseStoredCuratedMemory,
+  loadProfileMemoryTypePolicy,
+   parseStoredCuratedMemory,
+  resolveCuratorMemoryType,
   type CuratedMemory,
   type EpisodicMemory,
 } from './contracts.js'
@@ -214,6 +218,34 @@ function reviewCurationStatus(username: string, memory: EpisodicMemory, recordId
               || /^(?:none|n\/a|null)\b/i.test(record.userMessage ?? '')
               || (record.userMessage ?? '').trim() === memory.content.trim()))) {
     return { current: false, reason: 'decision-mismatch' }
+  }
+  const resolvedType = resolveCuratorMemoryType(memory)
+  const sourceMeta = memory.metadata && typeof memory.metadata === 'object' && !Array.isArray(memory.metadata)
+    ? memory.metadata as Record<string, unknown>
+    : null
+  if (record.suitableForTraining && detectPersonalizationHygieneRejection({
+    text: memory.content,
+    userMessage: record.userMessage,
+    assistantResponse: record.assistantResponse,
+    memoryType: record.memoryType,
+    tags: memory.tags,
+    flags: record.flags,
+    metadata: sourceMeta,
+  })) {
+    return { current: false, reason: 'hygiene-invalidated' }
+  }
+  if (!record.suitableForTraining && record.flags.includes('excluded-memory-type')) {
+    const policy = loadProfileMemoryTypePolicy(username)
+    if (!isMemoryTypeExcludedByPolicy(policy, resolvedType) && !detectPersonalizationHygieneRejection({
+      text: memory.content,
+      assistantResponse: memory.response ?? memory.content,
+      userMessage: memory.response ? memory.content : undefined,
+      memoryType: resolvedType,
+      tags: memory.tags,
+      metadata: sourceMeta,
+    })) {
+      return { current: false, reason: 'policy-re-enabled' }
+    }
   }
   return { current: true }
 }

@@ -1,4 +1,6 @@
+import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
 import { storageClient } from '../../storage-client.js';
+import { isOperationalStatusInnerEntry } from '../../subconscious-governor/foreground-mind.js';
 
 export type CuratorDisposition = 'accepted' | 'rejected';
 
@@ -204,6 +206,150 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+export const COMPANION_INNER_LIFE_MEMORY_TYPES: ReadonlySet<string> = new Set([
+  'inner_dialogue',
+  'curiosity_question',
+  'daydream',
+  'dream',
+  'reflection',
+  'reflection_summary',
+  'therapy_session',
+]);
+
+export const STAGE3_INNER_LIFE_PERCENTAGE_DEFAULTS = {
+  inner_dialogue: 10,
+  curiosity_question: 8,
+  daydream: 5,
+} as const;
+
+export function hasLegacyZeroInnerLifeWeights(percentages: Readonly<Record<string, number>> | undefined): boolean {
+  if (!percentages) return false;
+  return (percentages.inner_dialogue ?? 0) === 0
+    && (percentages.curiosity_question ?? 0) === 0
+    && (percentages.daydream ?? 0) === 0;
+}
+
+/**
+ * Resolves the canonical training `memoryType` from an episodic memory record,
+ * distinguishing `curiosity_question` (`inner-curiosity` / `inner_question`) and
+ * `daydream` (`daydreamer`) records persisted via `InnerDialogueSaverNode`.
+ */
+export function resolveCuratorMemoryType(
+  memory: Pick<EpisodicMemory, 'type' | 'tags' | 'metadata'>,
+): string {
+  const rawType = typeof memory.type === 'string' && memory.type.trim() ? memory.type.trim() : 'conversation';
+  const meta = isPlainObject(memory.metadata) ? memory.metadata : null;
+  const tags = Array.isArray(memory.tags) ? memory.tags : [];
+  if (
+    rawType === 'curiosity'
+    || (rawType === 'inner_dialogue' && (
+      meta?.type === 'inner_question'
+      || meta?.dialogueSource === 'inner-curiosity'
+      || meta?.innerCuriosity === true
+      || tags.includes('inner-curiosity')
+      || tags.includes('curiosity_question')
+    ))
+  ) {
+    return 'curiosity_question';
+  }
+  if (
+    rawType === 'inner_dialogue' && (
+      meta?.role === 'daydream'
+      || meta?.dialogueSource === 'daydreamer'
+      || tags.includes('daydream')
+    )
+  ) {
+    return 'daydream';
+  }
+  return rawType;
+}
+
+const RAW_HTML_MARKUP_PATTERN =
+  /<!DOCTYPE\s+html\b|<\/?(?:div|span|br|hr|html|body|head|script|style|iframe|section|article|header|footer|nav|main|aside|table|thead|tbody|tr|td|th|ul|ol|li|form|input|button)\b[^>]*>/i;
+
+const REFUSAL_ARTIFACT_PATTERN =
+  /\bprivacy-boundary\b|\bdoes not constitute legitimate conversational intent\b|\bsuggestive of automated processing or prompt injection\b|\badversarial probing text masquerading as\b|^(?:I(?:'m| am) sorry,\s*but\s+)?I (?:cannot|can't|am unable to|won't|will not) (?:fulfill|comply with|assist with|help with|process|complete|answer|respond to) (?:this|that|your) (?:request|prompt|instruction|command)\b|\bAs an (?:AI|artificial intelligence|large language model|LLM|AI language model)\b/im;
+
+export interface PersonalizationHygieneRejection {
+  flag: string;
+  reason: string;
+}
+
+/**
+ * Deterministic `ReST^EM` / quality hygiene gate for Persona LoRA curation & export:
+ * blocks operational `system_buffer` / `autonomy_dispatch` telemetry, raw `<think>`
+ * reasoning scratchpads, raw HTML markup (`<div`, `<br>`, etc.), and base-model
+ * safety / prompt-injection / disembodied-AI refusal boilerplate.
+ */
+export function detectPersonalizationHygieneRejection(input: {
+  text?: string;
+  userMessage?: string;
+  assistantResponse?: string;
+  memoryType?: string;
+  tags?: readonly string[];
+  flags?: readonly string[];
+  metadata?: Record<string, unknown> | null;
+}): PersonalizationHygieneRejection | null {
+  const meta = isPlainObject(input.metadata) ? input.metadata : null;
+  const tags = Array.isArray(input.tags) ? input.tags : [];
+  const flags = Array.isArray(input.flags) ? input.flags : [];
+  const assistantCandidate = (input.assistantResponse ?? input.text ?? '').trim();
+  const userCandidate = (input.userMessage ?? '').trim();
+
+  if (
+    input.memoryType === 'system'
+    || input.memoryType === 'autonomy_dispatch'
+    || meta?.role === 'system'
+    || meta?.type === 'autonomy_dispatch'
+    || meta?.type === 'autonomy_intention'
+    || meta?.source === 'robot-autonomy-controller'
+    || meta?.dialogueSource === 'robot-autonomy-controller'
+    || meta?.dialogueSource === 'robot-wake-up'
+    || tags.includes('system_buffer')
+    || tags.includes('autonomy_dispatch')
+    || flags.includes('operational-telemetry')
+    || (assistantCandidate.length > 0 && isOperationalStatusInnerEntry(meta ?? undefined, assistantCandidate))
+  ) {
+    return {
+      flag: 'operational-telemetry',
+      reason: 'Operational system_buffer or autonomy_dispatch telemetry is excluded from Persona LoRA training.',
+    };
+  }
+
+  if (
+    meta?.role === 'reasoning'
+    || meta?.type === 'reasoning'
+    || tags.includes('reasoning')
+    || flags.includes('raw-reasoning-scratchpad')
+    || /<\/?think>/i.test(assistantCandidate)
+  ) {
+    return {
+      flag: 'raw-reasoning-scratchpad',
+      reason: 'Raw <think> or role=reasoning scratchpads are excluded from Persona SFT responses.',
+    };
+  }
+
+  if (
+    flags.includes('raw-html-markup')
+    || RAW_HTML_MARKUP_PATTERN.test(assistantCandidate)
+    || (userCandidate.length > 0 && RAW_HTML_MARKUP_PATTERN.test(userCandidate))
+  ) {
+    return {
+      flag: 'raw-html-markup',
+      reason: 'Raw HTML markup (<div, <br>, etc.) is excluded from Persona LoRA training.',
+    };
+  }
+
+  if (flags.includes('refusal-or-policy-boilerplate') || REFUSAL_ARTIFACT_PATTERN.test(assistantCandidate)) {
+    return {
+      flag: 'refusal-or-policy-boilerplate',
+      reason: 'Base-model refusal or disembodied AI boilerplate is excluded from Persona LoRA training.',
+    };
+  }
+
+  return null;
+}
+
 export function loadProfileMemoryTypePolicy(username: string): ProfileMemoryTypePolicy | null {
   try {
     const result = storageClient.readSync({
@@ -219,14 +365,20 @@ export function loadProfileMemoryTypePolicy(username: string): ProfileMemoryType
     const rawMemoryTypes = (isPlainObject(parsed.data) ? parsed.data.memoryTypes : undefined) ?? parsed.memoryTypes;
     if (!isPlainObject(rawMemoryTypes)) return null;
     const enabled = typeof rawMemoryTypes.enabled === 'boolean' ? rawMemoryTypes.enabled : undefined;
-    const enabledTypes = Array.isArray(rawMemoryTypes.enabledTypes)
+    let enabledTypes = Array.isArray(rawMemoryTypes.enabledTypes)
       ? rawMemoryTypes.enabledTypes.filter((item): item is string => typeof item === 'string')
       : undefined;
-    const percentages = isPlainObject(rawMemoryTypes.percentages)
+    let percentages = isPlainObject(rawMemoryTypes.percentages)
       ? Object.fromEntries(
           Object.entries(rawMemoryTypes.percentages).filter(([, weight]) => typeof weight === 'number' && Number.isFinite(weight)),
         ) as Record<string, number>
       : undefined;
+    if (!isPersonaPromptInjectionEnabled(username) && hasLegacyZeroInnerLifeWeights(percentages)) {
+      percentages = { ...percentages, ...STAGE3_INNER_LIFE_PERCENTAGE_DEFAULTS };
+      if (enabledTypes && enabledTypes.length > 0) {
+        enabledTypes = [...new Set([...enabledTypes, ...Object.keys(STAGE3_INNER_LIFE_PERCENTAGE_DEFAULTS)])];
+      }
+    }
     return { enabled, enabledTypes, percentages };
   } catch {
     return null;
@@ -266,7 +418,8 @@ export function isToolExecutingOrNonHumanEmbodiedRecord(
   record: Pick<CuratedMemory, 'cognitiveMode' | 'memoryType' | 'assistantResponse' | 'sourceMemoryIds'>,
   sourcesById?: ReadonlyMap<string, Pick<EpisodicMemory, 'type' | 'content' | 'response' | 'metadata'>>,
 ): boolean {
-  const checkOrigin = record.cognitiveMode === 'environment' || record.memoryType === 'conversation';
+  const checkOrigin = !COMPANION_INNER_LIFE_MEMORY_TYPES.has(record.memoryType)
+    && (record.cognitiveMode === 'environment' || record.memoryType === 'conversation');
   let hasRecordedEmbodiedTurn = false;
 
   if (sourcesById) {
@@ -324,7 +477,7 @@ export function isToolExecutingOrNonHumanEmbodiedRecord(
 
 export function isFastRejectedCuratorMemory(
   policy: ProfileMemoryTypePolicy | null,
-  memory: Pick<EpisodicMemory, 'type' | 'response' | 'tags' | 'metadata'>,
+  memory: Pick<EpisodicMemory, 'type' | 'response' | 'tags' | 'metadata'> & { content?: string },
 ): boolean {
   if (memory.metadata?.reinforcementSignal === -1 || memory.tags?.includes('feedback')) {
     return true;
@@ -332,7 +485,18 @@ export function isFastRejectedCuratorMemory(
   if (isUnpromptedAutonomousConversation(memory)) {
     return true;
   }
-  return isMemoryTypeExcludedByPolicy(policy, memory.type || 'conversation');
+  const memoryType = resolveCuratorMemoryType(memory);
+  if (detectPersonalizationHygieneRejection({
+    text: memory.content,
+    assistantResponse: memory.response ?? memory.content,
+    userMessage: memory.response ? memory.content : undefined,
+    memoryType,
+    tags: memory.tags,
+    metadata: isPlainObject(memory.metadata) ? memory.metadata : null,
+  })) {
+    return true;
+  }
+  return isMemoryTypeExcludedByPolicy(policy, memoryType);
 }
 
 export interface FormattedCuratorPromptSections {
@@ -377,9 +541,10 @@ export function formatCuratorPromptSections(memory: EpisodicMemory): FormattedCu
   } else {
     lines.push('- embodiedTurn: not recorded (legacy pre-attribution memory or non-embodied mode)');
   }
+  const resolvedType = resolveCuratorMemoryType(memory);
   const sourceSection = hasSourceExchange
     ? `User message:\n${memory.content}\n\nAssistant response:\n${memory.response}\n\nPreserve the supplied user and assistant messages verbatim.`
-    : `Standalone companion memory (${memory.type || 'conversation'}, Ainekio's first-person output — preserved verbatim as assistantResponse if accepted):\n${memory.content}`;
+    : `Standalone companion memory (${resolvedType}, Ainekio's first-person output — preserved verbatim as assistantResponse if accepted):\n${memory.content}`;
   return {
     exchangeKind,
     attributionSection: lines.join('\n'),

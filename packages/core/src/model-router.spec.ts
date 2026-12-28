@@ -5,11 +5,11 @@ import path from 'node:path'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { after, afterEach, test } from 'node:test'
-import { EMBODIED_NATIVE_TOOLS } from './environment-interface/tool-loop.js'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-model-router-'))
 process.env.METAHUMAN_ROOT = root
 
+const { EMBODIED_NATIVE_TOOLS } = await import('./environment-interface/tool-loop.js')
 const { setAuditEnabled } = await import('./audit.js')
 setAuditEnabled(false)
 const { eventBus } = await import('./infrastructure/event-bus/client.js')
@@ -19,6 +19,7 @@ const { callLLM } = await import('./model-router.js')
 const { clearLlamaCppCaches } = await import('./providers/llama-cpp.js')
 const { invalidateModelCache } = await import('./model-resolver.js')
 const { getProfilePaths } = await import('./path-builder.js')
+const { systemPaths } = await import('./paths.js')
 
 const seenCompletions: any[] = []
 const loadedAdapters: Array<{ id: number; path: string; scale: number }> = []
@@ -193,4 +194,124 @@ test('model-router scales tool-loop LoRA to 0 for non-embodied 2-tool subsets wh
     messages: [{ role: 'user', content: 'Just chat' }],
   })
   assert.deepEqual(seenCompletions.at(-1).lora, [{ id: 9, scale: 0 }])
+})
+
+test('model-router records actual wire-bound LoRA adapters and scales (including zero-scale suppression) in llm_call audit logs', async () => {
+  const username = 'wire-lora-audit-owner'
+  const personaPath = path.join(root, 'fixtures', 'persona-lora', 'persona-v1.F16.gguf')
+  const toolLoopPath = path.join(root, 'out', 'environment-action-selector', 'tool-loop-audit', 'adapter.F16.gguf')
+  fs.mkdirSync(path.dirname(personaPath), { recursive: true })
+  fs.mkdirSync(path.dirname(toolLoopPath), { recursive: true })
+  fs.writeFileSync(personaPath, 'PERSONA_FIXTURE')
+  fs.writeFileSync(toolLoopPath, 'TOOL_LOOP_FIXTURE')
+
+  loadedAdapters.push(
+    { id: 3, path: personaPath, scale: 0 },
+    { id: 9, path: toolLoopPath, scale: 0 },
+  )
+
+  const etcDir = getProfilePaths(username).etc
+  fs.mkdirSync(etcDir, { recursive: true })
+  fs.writeFileSync(path.join(etcDir, 'models.json'), JSON.stringify({
+    version: '1.0.0',
+    description: 'Wire LoRA audit fixture',
+    globalSettings: { includePersonaSummary: false },
+    defaults: {
+      persona: 'persona-lora',
+      autonomy: 'persona-lora',
+      lightweight: 'base-unadapted',
+    },
+    models: {
+      'base-unadapted': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Base Qwen4-35B-A3B',
+        roles: ['persona', 'autonomy', 'lightweight'],
+        adapters: [],
+        capabilities: ['text'],
+        options: { endpoint },
+      },
+      'persona-lora': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Persona LoRA',
+        roles: ['persona', 'autonomy'],
+        adapters: [personaPath],
+        capabilities: ['text'],
+        options: { endpoint, lora: [{ path: personaPath, scale: 1 }] },
+        metadata: {
+          source: 'personalization-training',
+          personaLoraPath: personaPath,
+        },
+      },
+      'tool-loop-coloaded': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Co-loaded Persona + Tool-loop specialist',
+        roles: ['persona', 'autonomy'],
+        adapters: [personaPath, toolLoopPath],
+        capabilities: ['text'],
+        options: {
+          endpoint,
+          lora: [
+            { path: personaPath, scale: 1 },
+            { path: toolLoopPath, scale: 1 },
+          ],
+        },
+        metadata: {
+          specialist: 'tool-loop',
+          artifactPath: toolLoopPath,
+          personaLoraPath: personaPath,
+        },
+      },
+    },
+    cognitiveModeMappings: {
+      environment: { persona: 'tool-loop-coloaded', autonomy: 'persona-lora' },
+    },
+  }))
+
+  const auditDir = systemPaths.logs ? path.join(systemPaths.logs, 'audit') : path.join(root, 'logs', 'audit')
+  fs.rmSync(auditDir, { recursive: true, force: true })
+  setAuditEnabled(true)
+  try {
+    await callLLM({
+      role: 'persona',
+      userId: username,
+      cognitiveMode: 'environment',
+      messages: [{ role: 'user', content: 'Inspect the workbench' }],
+      options: { tools: [...EMBODIED_NATIVE_TOOLS] },
+    })
+    await callLLM({
+      role: 'persona',
+      userId: username,
+      cognitiveMode: 'environment',
+      messages: [{ role: 'user', content: 'Reflect quietly without tools' }],
+    })
+    await callLLM({
+      role: 'lightweight',
+      userId: username,
+      messages: [{ role: 'user', content: 'Classify greeting' }],
+    })
+  } finally {
+    setAuditEnabled(false)
+  }
+
+  const auditFiles = fs.readdirSync(auditDir).filter(file => file.endsWith('.ndjson'))
+  assert.ok(auditFiles.length > 0, 'expected audit ndjson file')
+  const entries = auditFiles
+    .flatMap(file => fs.readFileSync(path.join(auditDir, file), 'utf8').trim().split('\n'))
+    .filter(Boolean)
+    .map(line => JSON.parse(line))
+    .filter(entry => entry.event === 'llm_call')
+
+  assert.equal(entries.length, 3)
+  assert.deepEqual(entries[0].details.wireLora, [
+    { id: 3, path: personaPath, scale: 1 },
+    { id: 9, path: toolLoopPath, scale: 1 },
+  ])
+  assert.deepEqual(entries[1].details.wireLora, [
+    { id: 3, path: personaPath, scale: 1 },
+    { id: 9, path: toolLoopPath, scale: 0 },
+  ])
+  assert.deepEqual(entries[2].details.wireLora, [])
 })

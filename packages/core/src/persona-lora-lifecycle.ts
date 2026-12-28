@@ -1,15 +1,9 @@
 /**
  * Robot Persona LoRA Lifecycle & Prompt-Injection Owner
  *
- * Single authoritative owner for the 4-stage Persona LoRA handoff contract:
- *   1. bootstrap_prompt          — zero trainable samples, no active Persona LoRA (prompt injection ON)
- *   2. accumulating_experience   — trainable samples > 0, no active Persona LoRA yet (prompt injection ON)
- *   3. lora_graduated            — first Persona LoRA active on `persona` (prompt injection OFF)
- *   4. continual_sleep_evolution — subsequent Sleep-cycle Persona LoRA active on `persona` (prompt injection OFF)
- *
- * Also owns request-local llama.cpp LoRA composition so Environment Mode's
- * `tool-loop` specialist co-loads an active Persona LoRA without zeroing it
- * out on non-tool calls.
+ * Owns the 4-stage Persona LoRA lifecycle (`bootstrap_prompt`, `accumulating_experience`,
+ * `lora_graduated`, `continual_sleep_evolution`), symmetric role promotion/rollback across
+ * `persona` + `autonomy`, and request-local `llama.cpp` multi-LoRA composition.
  */
 
 import fs from 'node:fs';
@@ -49,12 +43,7 @@ export interface PersonaLoraLifecycleState {
 }
 
 const ENVIRONMENT_ONLY_SPECIALISTS = new Set([
-  'tool-loop',
-  'triage',
-  'task',
-  'task_action',
-  'intent',
-  'intent_router',
+  'tool-loop', 'triage', 'task', 'task_action', 'intent', 'intent_router',
 ]);
 
 const ADAPTER_DATE_DIR_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -86,9 +75,7 @@ function isPersonalizationAdapterGgufPath(value: string): boolean {
   );
 }
 
-/**
- * Normalize raw `options.lora` entries into validated ProviderOptions['lora'].
- */
+/** Normalize raw `options.lora` entries into validated ProviderOptions['lora']. */
 export function normalizeLoraOptions(rawLora: unknown): ProviderOptions['lora'] {
   if (rawLora === undefined) return undefined;
   if (!Array.isArray(rawLora)) {
@@ -117,37 +104,26 @@ export function normalizeLoraOptions(rawLora: unknown): ProviderOptions['lora'] 
   });
 }
 
-/**
- * Classifies the 4-stage Robot Persona LoRA lifecycle from factual experience
- * and active Persona LoRA deployment state.
- */
+/** Classifies the 4-stage Robot Persona LoRA lifecycle from experience and active LoRA state. */
 export function resolvePersonaLoraLifecycleStage(params: {
   trainableSamples: number;
   activePersonaLora: ActivePersonaLoraDescriptor | null;
   acceptedPersonaLoraCount?: number;
 }): PersonaLoraLifecycleState {
   const trainableSamples = Number.isFinite(params.trainableSamples) && params.trainableSamples > 0
-    ? Math.floor(params.trainableSamples)
-    : 0;
+    ? Math.floor(params.trainableSamples) : 0;
   const acceptedPersonaLoraCount = typeof params.acceptedPersonaLoraCount === 'number'
-    && Number.isFinite(params.acceptedPersonaLoraCount)
-    && params.acceptedPersonaLoraCount > 0
-    ? Math.floor(params.acceptedPersonaLoraCount)
-    : (params.activePersonaLora ? 1 : 0);
-
+    && Number.isFinite(params.acceptedPersonaLoraCount) && params.acceptedPersonaLoraCount > 0
+    ? Math.floor(params.acceptedPersonaLoraCount) : (params.activePersonaLora ? 1 : 0);
   if (params.activePersonaLora) {
-    const stage: PersonaLoraLifecycleStage = acceptedPersonaLoraCount > 1
-      ? 'continual_sleep_evolution'
-      : 'lora_graduated';
     return {
-      stage,
+      stage: acceptedPersonaLoraCount > 1 ? 'continual_sleep_evolution' : 'lora_graduated',
       includePersonaSummary: false,
       trainableSamples,
       activePersonaLora: params.activePersonaLora,
       acceptedPersonaLoraCount,
     };
   }
-
   return {
     stage: trainableSamples > 0 ? 'accumulating_experience' : 'bootstrap_prompt',
     includePersonaSummary: true,
@@ -157,26 +133,15 @@ export function resolvePersonaLoraLifecycleStage(params: {
   };
 }
 
-/**
- * Returns true when a model definition carries an active personalization /
- * Persona LoRA (`metadata.trainingRunLabel` or `metadata.personaLoraPath`),
- * and NOT merely an environment specialist (`tool-loop`, `triage`, `task`,
- * `intent`) without personalization metadata.
- */
+/** True when a model definition carries an active Persona LoRA (`trainingRunLabel` or `personaLoraPath`). */
 export function isPersonaLoraModelDefinition(
   definition: Pick<ModelDefinition, 'metadata' | 'options' | 'adapters'> | ResolvedModel | null | undefined,
 ): boolean {
   if (!definition || typeof definition !== 'object') return false;
   const metadata = definition.metadata as Record<string, unknown> | undefined;
-  const hasTrainingRunLabel = Boolean(nonEmptyString(metadata?.trainingRunLabel));
-  const hasPersonaLoraPath = Boolean(nonEmptyString(metadata?.personaLoraPath));
-  if (hasTrainingRunLabel || hasPersonaLoraPath) {
-    return true;
-  }
+  if (nonEmptyString(metadata?.trainingRunLabel) || nonEmptyString(metadata?.personaLoraPath)) return true;
   const specialist = nonEmptyString(metadata?.specialist);
-  if (specialist && ENVIRONMENT_ONLY_SPECIALISTS.has(specialist)) {
-    return false;
-  }
+  if (specialist && ENVIRONMENT_ONLY_SPECIALISTS.has(specialist)) return false;
   return false;
 }
 
@@ -216,71 +181,215 @@ function extractPersonaLoraDescriptor(definition: ModelDefinition): ActivePerson
   };
 }
 
-/**
- * Inspects a profile's `models.json` for an active llama.cpp Persona LoRA
- * assigned to `persona` (checking `cognitiveModeMappings[cognitiveMode].persona`
- * when provided, then `defaults.persona`, `cognitiveModeMappings.dual.persona`,
- * and `cognitiveModeMappings.environment.persona`).
- */
+export const PERSONA_LORA_COGNITIVE_MODES = ['dual', 'environment', 'agent', 'emulation'] as const;
+export const PERSONA_LORA_ROLES = ['persona', 'autonomy'] as const;
+
+function normalizePosixAdapterPath(value: string): string {
+  return path.resolve(value).replace(/\\/g, '/');
+}
+
+function isProfileOwnedPersonaAdapterPath(
+  candidatePath: string,
+  profileAdaptersRoots: readonly string[],
+  previousPersonaLoraPath?: string,
+): boolean {
+  const normalized = normalizePosixAdapterPath(candidatePath);
+  if (previousPersonaLoraPath && normalized === normalizePosixAdapterPath(previousPersonaLoraPath)) return true;
+  if (!normalized.endsWith('/adapter.gguf')) return false;
+  return profileAdaptersRoots.some(root => normalized.startsWith(`${normalizePosixAdapterPath(root)}/`));
+}
+
 export function resolveActivePersonaLoraDescriptor(
   registry: ModelRegistry,
   cognitiveMode?: string,
 ): ActivePersonaLoraDescriptor | null {
   if (!registry || !registry.models) return null;
-  if (cognitiveMode && registry.cognitiveModeMappings?.[cognitiveMode]?.persona === null) {
-    return null;
-  }
+  if (cognitiveMode && registry.cognitiveModeMappings?.[cognitiveMode]?.persona === null) return null;
 
   const candidateIds: string[] = [];
   const pushId = (value: string | null | undefined) => {
     const id = nonEmptyString(value);
-    if (id && !candidateIds.includes(id)) {
-      candidateIds.push(id);
-    }
+    if (id && !candidateIds.includes(id)) candidateIds.push(id);
   };
-
   if (cognitiveMode) {
     pushId(registry.cognitiveModeMappings?.[cognitiveMode]?.persona);
+    pushId(registry.cognitiveModeMappings?.[cognitiveMode]?.autonomy);
   }
   pushId(registry.defaults?.persona);
-  pushId(registry.cognitiveModeMappings?.dual?.persona);
-  pushId(registry.cognitiveModeMappings?.environment?.persona);
-
+  pushId(registry.defaults?.autonomy);
+  for (const mode of PERSONA_LORA_COGNITIVE_MODES) {
+    pushId(registry.cognitiveModeMappings?.[mode]?.persona);
+    pushId(registry.cognitiveModeMappings?.[mode]?.autonomy);
+  }
   for (const modelId of candidateIds) {
     const definition = registry.models[modelId];
-    if (!definition) continue;
-    const descriptor = extractPersonaLoraDescriptor(definition);
-    if (descriptor) {
-      return descriptor;
-    }
+    const descriptor = definition ? extractPersonaLoraDescriptor(definition) : null;
+    if (descriptor) return descriptor;
   }
   return null;
 }
 
-/**
- * Synchronizes `registry.globalSettings.includePersonaSummary` whenever a
- * `persona` role assignment changes:
- * - Persona LoRA active on `defaults.persona` or `cognitiveModeMappings.{dual,environment}.persona`
- *   => `includePersonaSummary: false` (Stage 3/4 graduation)
- * - No Persona LoRA active on `persona`
- *   => `includePersonaSummary: true` (Stage 1/2 bootstrap prompt injection)
- *
- * Returns the resulting `includePersonaSummary` value.
- */
+/** Synchronizes `globalSettings.includePersonaSummary` from `persona`/`autonomy` assignments across all modes. */
 export function syncPersonaPromptInjectionOnRoleChange(registry: ModelRegistry): boolean {
   const assignedIds = [
     registry.defaults?.persona,
-    registry.cognitiveModeMappings?.dual?.persona,
-    registry.cognitiveModeMappings?.environment?.persona,
+    registry.defaults?.autonomy,
+    ...PERSONA_LORA_COGNITIVE_MODES.flatMap(mode => [
+      registry.cognitiveModeMappings?.[mode]?.persona,
+      registry.cognitiveModeMappings?.[mode]?.autonomy,
+    ]),
   ].filter((id): id is string => Boolean(nonEmptyString(id)));
-
-  const hasActivePersonaLora = assignedIds.some(id => isPersonaLoraModelDefinition(registry.models?.[id]));
-  const includePersonaSummary = !hasActivePersonaLora;
-  registry.globalSettings = {
-    ...registry.globalSettings,
-    includePersonaSummary,
-  };
+  const includePersonaSummary = !assignedIds.some(id => isPersonaLoraModelDefinition(registry.models?.[id]));
+  registry.globalSettings = { ...registry.globalSettings, includePersonaSummary };
   return includePersonaSummary;
+}
+
+function mapPersonaAutonomySlots(
+  registry: ModelRegistry,
+  transform: (currentId: string | null | undefined) => string,
+): void {
+  registry.defaults = registry.defaults ?? {};
+  for (const role of PERSONA_LORA_ROLES) {
+    registry.defaults[role] = transform(registry.defaults[role]);
+  }
+  registry.cognitiveModeMappings = registry.cognitiveModeMappings ?? {};
+  for (const mode of PERSONA_LORA_COGNITIVE_MODES) {
+    const modeMap = { ...(registry.cognitiveModeMappings[mode] ?? {}) };
+    for (const role of PERSONA_LORA_ROLES) {
+      if (modeMap[role] !== null) modeMap[role] = transform(modeMap[role]);
+    }
+    registry.cognitiveModeMappings[mode] = modeMap;
+  }
+}
+
+/**
+ * Promotes `personaModelId` across `defaults.{persona,autonomy}` and
+ * `cognitiveModeMappings.{dual,environment,agent,emulation}.{persona,autonomy}`,
+ * preserving and co-loading orthogonal `tool-loop` or `coder` specialist definitions.
+ */
+export function applyPersonaLoraRoleMappings(params: {
+  registry: ModelRegistry;
+  personaModelId: string;
+  adapterGgufPath: string;
+  llamaModelName: string;
+  runLabel: string;
+  activatedAt: string;
+  profileAdaptersRoots: readonly string[];
+}): void {
+  const { registry, personaModelId, adapterGgufPath, llamaModelName, runLabel, activatedAt, profileAdaptersRoots } = params;
+  const normalizedNext = normalizePosixAdapterPath(adapterGgufPath);
+  const updatedSpecialists = new Set<string>();
+
+  mapPersonaAutonomySlots(registry, currentId => {
+    const id = nonEmptyString(currentId);
+    const def = id ? registry.models?.[id] : undefined;
+    if (!id || !def || id === personaModelId) return personaModelId;
+
+    const existingLoras = Array.isArray(def.options?.lora)
+      ? (def.options.lora as Array<{ path?: string; scale?: number }>) : [];
+    const prevPersonaPath = nonEmptyString((def.metadata as Record<string, unknown> | undefined)?.personaLoraPath);
+    const preservedLoras = existingLoras.filter(entry =>
+      typeof entry?.path === 'string' && entry.path.trim().length > 0
+      && normalizePosixAdapterPath(entry.path) !== normalizedNext
+      && !isProfileOwnedPersonaAdapterPath(entry.path, profileAdaptersRoots, prevPersonaPath),
+    );
+    const specialistTag = nonEmptyString((def.metadata as Record<string, unknown> | undefined)?.specialist);
+    const isOrthogonalSpecialist = def.provider === 'llama-cpp' && def.model === llamaModelName
+      && (specialistTag === 'tool-loop' || specialistTag === 'coder' || preservedLoras.length > 0);
+    if (!isOrthogonalSpecialist) return personaModelId;
+
+    if (!updatedSpecialists.has(id)) {
+      updatedSpecialists.add(id);
+      const preservedAdapters = (def.adapters ?? []).filter(entry =>
+        typeof entry === 'string' && entry.trim().length > 0
+        && normalizePosixAdapterPath(entry) !== normalizedNext
+        && !isProfileOwnedPersonaAdapterPath(entry, profileAdaptersRoots, prevPersonaPath),
+      );
+      def.adapters = [adapterGgufPath, ...preservedAdapters];
+      def.options = {
+        ...def.options,
+        lora: [{ path: adapterGgufPath, scale: 1 }, ...preservedLoras.map(e => ({ path: e.path!, scale: e.scale ?? 1 }))],
+      };
+      def.metadata = {
+        ...(def.metadata ?? {}),
+        personaLoraPath: adapterGgufPath,
+        personaLoraSource: 'sleep-workflow',
+        trainingRunLabel: runLabel,
+        trainingActivatedAt: activatedAt,
+      };
+    }
+    return id;
+  });
+  syncPersonaPromptInjectionOnRoleChange(registry);
+}
+
+/**
+ * Symmetrically restores `restoredModelId` / `restoredAdapterPath` across all 10
+ * `persona` + `autonomy` slots while preserving orthogonal `tool-loop` / `coder` specialists.
+ */
+export function rollbackPersonaLoraRoleMappings(params: {
+  registry: ModelRegistry;
+  rolledBackModelId: string;
+  rolledBackAdapterPath: string;
+  restoredModelId: string;
+  restoredAdapterPath: string | null;
+  llamaModelName: string;
+}): void {
+  const { registry, rolledBackModelId, rolledBackAdapterPath, restoredModelId, restoredAdapterPath, llamaModelName } = params;
+  const normalizedBad = normalizePosixAdapterPath(rolledBackAdapterPath);
+  const normalizedRestored = restoredAdapterPath ? normalizePosixAdapterPath(restoredAdapterPath) : null;
+  const restoredMeta = (registry.models?.[restoredModelId]?.metadata ?? {}) as Record<string, unknown>;
+  const updatedSpecialists = new Set<string>();
+
+  mapPersonaAutonomySlots(registry, currentId => {
+    const id = nonEmptyString(currentId);
+    const def = id ? registry.models?.[id] : undefined;
+    if (!id || !def || id === rolledBackModelId) return restoredModelId;
+
+    const specialistTag = nonEmptyString((def.metadata as Record<string, unknown> | undefined)?.specialist);
+    const existingLoras = Array.isArray(def.options?.lora)
+      ? (def.options.lora as Array<{ path?: string; scale?: number }>) : [];
+    const preservedLoras = existingLoras.filter(
+      entry => typeof entry?.path === 'string' && normalizePosixAdapterPath(entry.path) !== normalizedBad,
+    );
+    const isOrthogonalSpecialist = def.provider === 'llama-cpp' && def.model === llamaModelName
+      && (specialistTag === 'tool-loop' || specialistTag === 'coder' || preservedLoras.length > 0);
+    if (!isOrthogonalSpecialist) return restoredModelId;
+
+    if (!updatedSpecialists.has(id)) {
+      updatedSpecialists.add(id);
+      const preservedAdapters = (def.adapters ?? []).filter(
+        entry => typeof entry === 'string' && normalizePosixAdapterPath(entry) !== normalizedBad,
+      );
+      def.adapters = restoredAdapterPath
+        ? [restoredAdapterPath, ...preservedAdapters.filter(p => normalizePosixAdapterPath(p) !== normalizedRestored)]
+        : preservedAdapters;
+      def.options = {
+        ...def.options,
+        lora: restoredAdapterPath
+          ? [{ path: restoredAdapterPath, scale: 1 }, ...preservedLoras.filter(e => normalizePosixAdapterPath(e.path!) !== normalizedRestored).map(e => ({ path: e.path!, scale: e.scale ?? 1 }))]
+          : preservedLoras.map(e => ({ path: e.path!, scale: e.scale ?? 1 })),
+      };
+      const nextMeta: Record<string, unknown> = { ...(def.metadata ?? {}) };
+      if (restoredAdapterPath) {
+        nextMeta.personaLoraPath = restoredAdapterPath;
+        const restoredRunLabel = nonEmptyString(restoredMeta.trainingRunLabel);
+        if (restoredRunLabel) nextMeta.trainingRunLabel = restoredRunLabel;
+        else if (nextMeta.personaLoraSource === 'sleep-workflow') delete nextMeta.trainingRunLabel;
+      } else {
+        if (nextMeta.personaLoraSource === 'sleep-workflow') {
+          delete nextMeta.trainingRunLabel;
+          delete nextMeta.trainingActivatedAt;
+        }
+        delete nextMeta.personaLoraPath;
+        delete nextMeta.personaLoraSource;
+      }
+      def.metadata = nextMeta;
+    }
+    return id;
+  });
+  if (rolledBackModelId !== restoredModelId) delete registry.models?.[rolledBackModelId];
+  syncPersonaPromptInjectionOnRoleChange(registry);
 }
 
 function isMissingRegistryError(error: unknown): boolean {
@@ -567,20 +676,7 @@ export function matchesToolLoopToolContract(toolNames: readonly string[]): boole
   return seen.size === CANONICAL_TOOL_LOOP_TOOL_NAMES.length;
 }
 
-/**
- * Composes the request-local `lora` list for a model call:
- * 1. Explicit `callOptions.options.lora` is normalized and returned unchanged.
- * 2. For `llama-cpp`:
- *    - On `specialist === 'tool-loop'` when native tools are absent (`!hasNativeTools`)
- *      OR the supplied toolset does not match the 6-tool embodied contract
- *      (`matchesToolLoopContract === false` or non-matching `toolNames`),
- *      sets `scale: 0` ONLY on the `tool-loop` specialist adapter entry —
- *      never zeroing out any co-loaded Persona LoRA.
- *    - When `role === 'persona' || role === 'autonomy'` and the profile has an
- *      active `llama-cpp` Persona LoRA on the same `resolved.model` and
- *      endpoint, prepends `{ path: personaDescriptor.adapterPath, scale: 1 }`
- *      if not already present.
- */
+/** Composes the request-local `lora` list for a model call without zeroing co-loaded Persona LoRAs. */
 export function composeRequestLoraAdapters(params: {
   resolved: ResolvedModel;
   username?: string;

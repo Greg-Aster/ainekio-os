@@ -2398,3 +2398,151 @@ test('Nightly 3-LoRA Sleep runners enforce stage ownership, benchmark integrity,
   assert.match(String(rollbackOnNextSleep.reason), /Post-wake canary rollback executed/)
   assert.equal(JSON.parse(fs.readFileSync(modelsJsonPath, 'utf8')).defaults.coder, 'llama-cpp.qwen4-35b-a3b')
 })
+
+test('promoteSleepPersonaLoraCandidate and evaluatePostWakeCanaryAndRollback map and restore persona+autonomy symmetrically across defaults and all 4 modes', async t => {
+  const username = `persona-symmetry-${process.pid}`
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-persona-symmetry-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  registerProfileStorageConfigGetter(candidate => candidate === username ? { path: root, type: 'internal' } : undefined)
+
+  const toolLoopPath = path.join(root, 'tool-loop.F16.gguf')
+  const coderPath = path.join(root, 'coder.F16.gguf')
+  fs.writeFileSync(toolLoopPath, 'tool-loop')
+  fs.writeFileSync(coderPath, 'coder')
+
+  const etcDir = path.join(root, 'etc')
+  fs.mkdirSync(etcDir, { recursive: true })
+  const modelsJsonPath = path.join(etcDir, 'models.json')
+  fs.writeFileSync(modelsJsonPath, JSON.stringify({
+    version: '1.0.0',
+    description: '10-slot symmetry fixture',
+    globalSettings: { includePersonaSummary: true },
+    defaults: {
+      persona: 'llama-cpp.qwen4-35b-a3b',
+      autonomy: 'llama-cpp.qwen4-35b-a3b',
+      coder: 'llama-cpp-lora.coder',
+    },
+    models: {
+      'llama-cpp.qwen4-35b-a3b': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        baseModel: 'unsloth/Qwen4-35B-A3B',
+        adapters: [],
+        roles: ['persona', 'autonomy'],
+        capabilities: ['text', 'image'],
+        options: { endpoint: 'http://127.0.0.1:8080', model: 'qwen4-35b-a3b', lora: [] },
+      },
+      'llama-cpp-lora.tool-loop': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        baseModel: 'unsloth/Qwen4-35B-A3B',
+        adapters: [toolLoopPath],
+        roles: ['persona', 'autonomy', 'planner'],
+        capabilities: ['text', 'image'],
+        options: { endpoint: 'http://127.0.0.1:8080', model: 'qwen4-35b-a3b', lora: [{ path: toolLoopPath, scale: 1 }] },
+        metadata: { specialist: 'tool-loop', artifactPath: toolLoopPath },
+      },
+      'llama-cpp-lora.coder': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        baseModel: 'unsloth/Qwen4-35B-A3B',
+        adapters: [coderPath],
+        roles: ['coder'],
+        capabilities: ['text'],
+        options: { endpoint: 'http://127.0.0.1:8080', model: 'qwen4-35b-a3b', lora: [{ path: coderPath, scale: 1 }] },
+        metadata: { specialist: 'coder', artifactPath: coderPath },
+      },
+    },
+    cognitiveModeMappings: {
+      dual: { persona: 'llama-cpp.qwen4-35b-a3b', autonomy: 'llama-cpp.qwen4-35b-a3b' },
+      environment: { persona: 'llama-cpp-lora.tool-loop', autonomy: 'llama-cpp.qwen4-35b-a3b' },
+      agent: { persona: 'llama-cpp.qwen4-35b-a3b', autonomy: 'llama-cpp.qwen4-35b-a3b', coder: 'llama-cpp-lora.coder' },
+      emulation: { persona: 'llama-cpp.qwen4-35b-a3b', autonomy: 'llama-cpp.qwen4-35b-a3b' },
+    },
+  }, null, 2))
+
+  const modelsIniPath = path.join(root, 'models.ini')
+  fs.writeFileSync(modelsIniPath, [
+    'version = 1',
+    '[qwen4-35b-a3b]',
+    'model = /models/Qwen4-35B-A3B.gguf',
+    `lora-scaled = ${toolLoopPath}:0,${coderPath}:0`,
+    '',
+  ].join('\n'))
+
+  const runLabel = '2026-12-21T21-21-17-450Z'
+  const runDir = path.join(root, 'out', 'adapters', '2026-12-21', runLabel)
+  const candidateDir = path.join(runDir, 'adapter')
+  fs.mkdirSync(candidateDir, { recursive: true })
+  const adapterGgufPath = path.join(candidateDir, 'adapter.gguf')
+  fs.writeFileSync(adapterGgufPath, 'gguf-persona-v1')
+  const realPersonaPath = fs.realpathSync(adapterGgufPath)
+  fs.writeFileSync(path.join(candidateDir, 'training-result.json'), JSON.stringify({
+    version: 1,
+    status: 'candidate',
+    datasetId: 'c'.repeat(64),
+    baseModel: 'unsloth/Qwen4-35B-A3B',
+    qualityGate: 'passed',
+    baselineLoss: 1.5,
+    candidateLoss: 1.1,
+  }, null, 2))
+  fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
+    version: 2,
+    runLabel,
+    username,
+    method: 'local-lora',
+    trainingTarget: 'llama-cpp',
+    baseModel: 'unsloth/Qwen4-35B-A3B',
+    status: 'candidate',
+    candidateDirectory: candidateDir,
+    datasetId: 'c'.repeat(64),
+    qualityGate: 'passed',
+  }, null, 2))
+
+  const noopSystemctl = async () => ({ stdout: 'inactive', exitCode: 3 })
+  const promoted = await promoteSleepPersonaLoraCandidate(username, runLabel, {
+    modelsIniPath,
+    systemctl: noopSystemctl,
+    now: () => Date.parse('2026-12-21T21:43:56.894Z'),
+  })
+  assert.equal(promoted.activation, 'activated')
+
+  const afterPromote = JSON.parse(fs.readFileSync(modelsJsonPath, 'utf8'))
+  const personaModelId = afterPromote.defaults.persona
+  assert.match(personaModelId, /^llama-cpp-lora\.[a-f0-9]{16}$/)
+  assert.equal(afterPromote.globalSettings.includePersonaSummary, false)
+  assert.equal(afterPromote.defaults.autonomy, personaModelId)
+  assert.equal(afterPromote.defaults.coder, 'llama-cpp-lora.coder')
+  for (const mode of ['dual', 'environment', 'agent', 'emulation']) {
+    const expectedPersona = mode === 'environment' ? 'llama-cpp-lora.tool-loop' : personaModelId
+    assert.equal(afterPromote.cognitiveModeMappings[mode].persona, expectedPersona)
+    assert.equal(afterPromote.cognitiveModeMappings[mode].autonomy, personaModelId)
+  }
+  assert.equal(afterPromote.cognitiveModeMappings.agent.coder, 'llama-cpp-lora.coder')
+  assert.deepEqual(afterPromote.models['llama-cpp-lora.tool-loop'].options.lora, [
+    { path: realPersonaPath, scale: 1 },
+    { path: toolLoopPath, scale: 1 },
+  ])
+
+  const rollback = await evaluatePostWakeCanaryAndRollback(
+    username,
+    'persona',
+    { totalTurns: 20, invalidToolCalls: 4, unhandledErrors: 2, unrecoveredStalls: 0 },
+    { modelsIniPath, systemctl: noopSystemctl, now: () => Date.parse('2026-12-22T09:00:00.000Z') },
+  )
+  assert.equal(rollback.rolledBack, true)
+
+  const afterRollback = JSON.parse(fs.readFileSync(modelsJsonPath, 'utf8'))
+  assert.equal(afterRollback.globalSettings.includePersonaSummary, true)
+  assert.equal(afterRollback.defaults.persona, 'llama-cpp.qwen4-35b-a3b')
+  assert.equal(afterRollback.defaults.autonomy, 'llama-cpp.qwen4-35b-a3b')
+  assert.equal(afterRollback.defaults.coder, 'llama-cpp-lora.coder')
+  for (const mode of ['dual', 'environment', 'agent', 'emulation']) {
+    const expectedPersona = mode === 'environment' ? 'llama-cpp-lora.tool-loop' : 'llama-cpp.qwen4-35b-a3b'
+    assert.equal(afterRollback.cognitiveModeMappings[mode].persona, expectedPersona)
+    assert.equal(afterRollback.cognitiveModeMappings[mode].autonomy, 'llama-cpp.qwen4-35b-a3b')
+  }
+  assert.deepEqual(afterRollback.models['llama-cpp-lora.tool-loop'].options.lora, [
+    { path: toolLoopPath, scale: 1 },
+  ])
+})

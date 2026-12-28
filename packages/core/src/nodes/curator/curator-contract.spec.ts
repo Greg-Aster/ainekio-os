@@ -996,3 +996,97 @@ test('UncuratedMemoryLoaderNode drains 0%-policy memory types without consuming 
   assert.equal(loaded.memories.filter((m: EpisodicMemory) => m.type !== 'inner_dialogue').length, 2)
   assert.equal(loaded.hasMore, true)
 })
+
+test('Curator deterministically blocks operational dispatches, HTML markup, and refusals while re-admitting inner-life types upon Stage-3 graduation', async t => {
+  const { root, username, episodic } = profile(t)
+  const etcDir = path.join(root, 'etc')
+  fs.mkdirSync(etcDir, { recursive: true })
+  fs.writeFileSync(path.join(etcDir, 'training.json'), JSON.stringify({
+    data: {
+      memoryTypes: {
+        percentages: {
+          conversation: 60,
+          inner_dialogue: 0,
+          curiosity_question: 0,
+          daydream: 0,
+        },
+      },
+    },
+  }))
+
+  const curiosityMem: EpisodicMemory = {
+    id: 'curiosity-requeue-1',
+    timestamp: '2026-12-28T10:00:00.000Z',
+    type: 'inner_dialogue',
+    content: 'I wonder why the afternoon sun hits the eastern bookshelf first in winter.',
+    tags: ['inner-curiosity'],
+    metadata: { type: 'inner_question', dialogueSource: 'inner-curiosity' },
+  }
+  const htmlMem: EpisodicMemory = {
+    id: 'polluted-html-1',
+    timestamp: '2026-12-28T10:01:00.000Z',
+    type: 'inner_dialogue',
+    content: '<div class="privacy-boundary">Input does not constitute legitimate conversational intent.</div>',
+    metadata: { type: 'inner_question', dialogueSource: 'inner-curiosity' },
+  }
+  const dispatchMem: EpisodicMemory = {
+    id: 'polluted-dispatch-1',
+    timestamp: '2026-12-28T10:02:00.000Z',
+    type: 'inner_dialogue',
+    content: 'Decide whether to inspect the table.',
+    metadata: { type: 'autonomy_dispatch', source: 'robot-autonomy-controller' },
+  }
+  const refusalMem: EpisodicMemory = {
+    id: 'polluted-refusal-1',
+    timestamp: '2026-12-28T10:03:00.000Z',
+    type: 'daydream',
+    content: 'I cannot fulfill this request. As an AI language model, I do not daydream.',
+    metadata: {},
+  }
+  for (const item of [curiosityMem, htmlMem, dispatchMem, refusalMem]) {
+    fs.writeFileSync(path.join(episodic, `${item.id}.json`), JSON.stringify(item))
+  }
+
+  // Stage 1/2 (includePersonaSummary: true, 0% weights): all 4 fast-rejected without calling LLM
+  const loadedStage1 = await UncuratedMemoryLoaderNode.execute({}, { userId: username }, {})
+  assert.equal(loadedStage1.count, 4)
+  const reviewedStage1 = await CuratorLLMNode.execute(
+    { memories: loadedStage1, personaSummary: 'Synthetic persona' },
+    { username, userId: username },
+    {},
+  )
+  assert.equal(reviewedStage1.rejectedCount, 4)
+  const byId = new Map<string, any>(reviewedStage1.curatedMemories.map((r: any) => [r.memoryId, r.curated]))
+  assert.equal(byId.get('curiosity-requeue-1')?.memoryType, 'curiosity_question')
+  assert.deepEqual(byId.get('curiosity-requeue-1')?.flags, ['excluded-memory-type'])
+  assert.deepEqual(byId.get('polluted-html-1')?.flags, ['raw-html-markup'])
+  assert.deepEqual(byId.get('polluted-dispatch-1')?.flags, ['operational-telemetry'])
+  assert.deepEqual(byId.get('polluted-refusal-1')?.flags, ['refusal-or-policy-boilerplate'])
+
+  saveCuratedResults(reviewedStage1.curatedMemories, username)
+  markCuratedResults(reviewedStage1.curatedMemories, username)
+  assert.equal((await UncuratedMemoryLoaderNode.execute({}, { userId: username }, {})).count, 0)
+
+  // Graduate profile to Stage 3 (includePersonaSummary: false): genuine curiosity_question re-queues, polluted ones stay permanently rejected!
+  const adapterPath = path.join(root, 'out', 'adapters', '2026-12-28', '2026-12-28T11-00-00-000Z', 'adapter', 'adapter.gguf')
+  fs.writeFileSync(path.join(etcDir, 'models.json'), JSON.stringify({
+    version: '1.0.0',
+    description: 'Stage 3 fixture',
+    globalSettings: { includePersonaSummary: false },
+    defaults: { persona: 'llama-cpp-lora.graduated', autonomy: 'llama-cpp-lora.graduated' },
+    models: {
+      'llama-cpp-lora.graduated': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        roles: ['persona', 'autonomy'],
+        adapters: [adapterPath],
+        capabilities: ['text'],
+        options: { endpoint: 'http://127.0.0.1:8080', lora: [{ path: adapterPath, scale: 1 }] },
+        metadata: { trainingRunLabel: '2026-12-28T11-00-00-000Z', personaLoraPath: adapterPath },
+      },
+    },
+  }))
+
+  const loadedStage3 = await UncuratedMemoryLoaderNode.execute({}, { userId: username }, {})
+  assert.deepEqual(loadedStage3.memories.map((m: EpisodicMemory) => m.id), ['curiosity-requeue-1'])
+})

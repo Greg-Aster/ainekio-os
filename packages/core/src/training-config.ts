@@ -3,7 +3,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { acquireLock } from './locks.js'
+import { hasLegacyZeroInnerLifeWeights, STAGE3_INNER_LIFE_PERCENTAGE_DEFAULTS } from './nodes/curator/contracts.js'
 import { systemPaths } from './paths.js'
+import { isPersonaPromptInjectionEnabled } from './persona-lora-lifecycle.js'
 import { storageClient } from './storage-client.js'
 import { parseTrainingDataSettings, type TrainingDataSettings } from './training-schema.js'
 
@@ -131,9 +133,33 @@ export function readProfileTrainingConfig(username: string): Record<string, unkn
   return mergeSafeObjects(seed, stored.data, `Training configuration for ${username}`)
 }
 
+/**
+ * Upgrades Stage-3/4 graduated Persona LoRA training settings (`includePersonaSummary: false`)
+ * so both `dual` and `environment` conversations train `assistant-continuation` and legacy
+ * all-zero `{ inner_dialogue, curiosity_question, daydream }` weights admit inner-life samples.
+ */
+export function applyGraduatedPersonaTrainingDataDefaults(settings: TrainingDataSettings): TrainingDataSettings {
+  const percentages = hasLegacyZeroInnerLifeWeights(settings.memoryTypes.percentages)
+    ? { ...settings.memoryTypes.percentages, ...STAGE3_INNER_LIFE_PERCENTAGE_DEFAULTS }
+    : { ...settings.memoryTypes.percentages }
+  return {
+    ...settings,
+    objective: 'assistant-continuation',
+    objectivesByMode: {
+      dual: 'assistant-continuation',
+      environment: 'assistant-continuation',
+    },
+    memoryTypes: { percentages },
+  }
+}
+
 export function readTrainingDataSettings(username: string): TrainingDataSettings {
   const config = readProfileTrainingConfig(username)
-  return parseTrainingDataSettings(Object.hasOwn(config, 'data') ? config.data : {})
+  const settings = parseTrainingDataSettings(Object.hasOwn(config, 'data') ? config.data : {})
+  if (!isGuestOrAnonymous(username) && !isPersonaPromptInjectionEnabled(username)) {
+    return applyGraduatedPersonaTrainingDataDefaults(settings)
+  }
+  return settings
 }
 
 export function updateTrainingDataSettings(username: string, value: unknown): TrainingDataSettings {

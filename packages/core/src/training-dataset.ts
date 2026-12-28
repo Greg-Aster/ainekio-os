@@ -6,11 +6,9 @@ import { loadPersonaCore } from './identity.js'
 import { buildPersonaSummary } from './persona-summary.js'
 import { episodicSourceHash, matchesEpisodicSourceHash, scanEpisodicMemoryRecords, type EpisodicEvent } from './memory.js'
 import {
-  CURATOR_POLICY_VERSION,
-  isToolExecutingOrNonHumanEmbodiedRecord,
-  isTrainingCuratedMemory,
-  isUnpromptedAutonomousConversation,
-  type CuratedMemory,
+  COMPANION_INNER_LIFE_MEMORY_TYPES, CURATOR_POLICY_VERSION, detectPersonalizationHygieneRejection,
+  isToolExecutingOrNonHumanEmbodiedRecord, isTrainingCuratedMemory, isUnpromptedAutonomousConversation,
+  resolveCuratorMemoryType, type CuratedMemory,
 } from './nodes/curator/contracts.js'
 import { scanCuratedMemories, sourceCurationStatus } from './nodes/curator/curated-store.js'
 import { assembleCuratorSources } from './nodes/curator/source-assembler.js'
@@ -36,28 +34,23 @@ export function isContaminatedPersonalizationRecord(
   record: CuratedMemory,
   sourcesById?: ReadonlyMap<string, EpisodicEvent>,
 ): boolean {
-  if (record.flags.some(flag => HARNESS_TAGS.has(flag.trim().toLowerCase()))) {
-    return true
-  }
+  if (record.flags.some(flag => HARNESS_TAGS.has(flag.trim().toLowerCase()))) return true
   const userText = typeof record.userMessage === 'string' ? record.userMessage.trim() : ''
   const assistantText = typeof record.assistantResponse === 'string' ? record.assistantResponse.trim() : ''
-  if (
-    record.provenance?.kind === 'synthetic-exchange'
-    && (/^(?:none|n\/a|null)\b/i.test(userText) || userText === assistantText)
-  ) {
-    return true
-  }
-  if (isToolExecutingOrNonHumanEmbodiedRecord(record, sourcesById)) {
-    return true
-  }
+  if (record.provenance?.kind === 'synthetic-exchange' && (/^(?:none|n\/a|null)\b/i.test(userText) || userText === assistantText)) return true
+  if (detectPersonalizationHygieneRejection({ userMessage: userText, assistantResponse: assistantText, memoryType: record.memoryType, flags: record.flags })) return true
+  if (isToolExecutingOrNonHumanEmbodiedRecord(record, sourcesById)) return true
   if (sourcesById) {
     for (const sourceId of record.sourceMemoryIds) {
       const source = sourcesById.get(sourceId)
       if (!source) continue
-      if (Array.isArray(source.tags) && source.tags.some(tag => typeof tag === 'string' && HARNESS_TAGS.has(tag.trim().toLowerCase()))) {
-        return true
-      }
+      if (Array.isArray(source.tags) && source.tags.some(tag => typeof tag === 'string' && HARNESS_TAGS.has(tag.trim().toLowerCase()))) return true
       const meta = source.metadata
+      if (detectPersonalizationHygieneRejection({
+        text: source.content, assistantResponse: source.response ?? source.content,
+        userMessage: source.response ? source.content : undefined, memoryType: resolveCuratorMemoryType(source),
+        tags: source.tags, metadata: meta && typeof meta === 'object' ? (meta as Record<string, unknown>) : null,
+      })) return true
       if (meta && typeof meta === 'object') {
         if (
           meta.testHarness === true
@@ -203,6 +196,7 @@ export interface PersonalizationDatasetOptions {
   history?: TrainingDatasetHistory
   maxSamples?: number | null
   modeFilter?: CognitiveMode
+  graduatedPersonaStage?: boolean
   recentDays?: number
   olderSamples?: number
   personaContext?: string
@@ -371,10 +365,9 @@ function sessionSplitGroup(sessionId: string, timestamp: string, multiDaySession
 }
 function sample(
   record: CuratedMemory, sourceIds: string[], hashes: Record<string, string>,
-  prompt: string, response: string, group: string, settings: TrainingDataSettings,
+  prompt: string, response: string, group: string, objective: TrainingObjective,
   curatedRecordIds = [record.id],
 ): PersonalizationSample {
-  const objective = objectiveForMode(settings, record.cognitiveMode)
   return {
     id: digest(JSON.stringify([objective, sourceIds, hashes])).slice(0, 32),
     messages: [{ role: 'user', content: prompt }, { role: 'assistant', content: response }],
@@ -445,12 +438,22 @@ export function selectPersonalizationDataset(
   const excluded: Record<string, number> = {}
   const exclude = (reason: string, count = 1) => { excluded[reason] = (excluded[reason] ?? 0) + count }
   const sourcesById = new Map(inspection.sources.map(source => [source.id, source] as const))
-  const eligible = inspection.records.filter(record => {
+  const normalizedRecords = inspection.records.map(record => {
+    if (record.memoryType !== 'inner_dialogue' || record.sourceMemoryIds.length !== 1) return record
+    const source = sourcesById.get(record.sourceMemoryIds[0]!)
+    const resolvedType = source ? resolveCuratorMemoryType(source) : record.memoryType
+    return resolvedType !== record.memoryType ? { ...record, memoryType: resolvedType } : record
+  })
+  const eligible = normalizedRecords.filter(record => {
     if (record.provenance?.policyVersion !== CURATOR_POLICY_VERSION) { exclude('obsolete-review'); return false }
     if (!isTrainingCuratedMemory(record)) { exclude('rejected'); return false }
     if (isContaminatedPersonalizationRecord(record, sourcesById)) { exclude('contaminated-harness-or-meta'); return false }
-    if (record.cognitiveModeSource !== 'metadata') { exclude('unknown-mode'); return false }
-    if (options.modeFilter && record.cognitiveMode !== options.modeFilter) { exclude('mode-filter'); return false }
+    const isCompanionInnerLife = COMPANION_INNER_LIFE_MEMORY_TYPES.has(record.memoryType)
+    if (!isCompanionInnerLife && record.cognitiveModeSource !== 'metadata') { exclude('unknown-mode'); return false }
+    if (options.modeFilter && record.cognitiveMode !== options.modeFilter) {
+      const allowGraduatedDual = options.graduatedPersonaStage === true && options.modeFilter === 'environment' && record.cognitiveMode === 'dual'
+      if (!isCompanionInnerLife && !allowGraduatedDual) { exclude('mode-filter'); return false }
+    }
     return true
   }).filter(isTrainingCuratedMemory)
   const candidates: PersonalizationSample[] = []
@@ -470,7 +473,11 @@ export function selectPersonalizationDataset(
   const multiDaySessions = new Set(
     [...sessionDays.entries()].filter(([, daySet]) => daySet.size > 1).map(([sessionId]) => sessionId),
   )
-  const objectiveFor = (record: CuratedMemory) => objectiveForMode(settings, record.cognitiveMode)
+  const objectiveFor = (record: CuratedMemory): TrainingObjective =>
+    COMPANION_INNER_LIFE_MEMORY_TYPES.has(record.memoryType)
+      || (options.graduatedPersonaStage === true && (record.cognitiveMode === 'dual' || record.cognitiveMode === 'environment'))
+      ? 'assistant-continuation'
+      : objectiveForMode(settings, record.cognitiveMode)
   const assistantRecords = eligible.filter(record => objectiveFor(record) === 'assistant-continuation')
   const humanRecords = eligible.filter(record => objectiveFor(record) === 'human-continuation')
   for (const record of assistantRecords) candidates.push(sample(
@@ -479,7 +486,7 @@ export function selectPersonalizationDataset(
     record.provenance!.sessionId
       ? sessionSplitGroup(record.provenance!.sessionId, record.originalTimestamp, multiDaySessions)
       : 'source:' + record.sourceMemoryIds[0],
-    settings,
+    objectiveFor(record),
   ))
   {
     const bySource = new Map(humanRecords.flatMap(record => record.sourceMemoryIds.map(id => [id, record] as const)))
@@ -507,7 +514,7 @@ export function selectPersonalizationDataset(
             || record.cognitiveMode !== previous.cognitiveMode || Date.parse(preceding.timestamp) >= Date.parse(human.timestamp)) continue
         candidates.push(sample(record, [preceding.id, human.id], {
           [preceding.id]: episodicSourceHash(preceding), [human.id]: episodicSourceHash(human),
-        }, previous.assistantResponse, record.userMessage, sessionSplitGroup(sessionId, record.originalTimestamp, multiDaySessions), settings, [previous.id, record.id]))
+        }, previous.assistantResponse, record.userMessage, sessionSplitGroup(sessionId, record.originalTimestamp, multiDaySessions), objectiveFor(record), [previous.id, record.id]))
         usedRecords.add(record.id)
       }
     }

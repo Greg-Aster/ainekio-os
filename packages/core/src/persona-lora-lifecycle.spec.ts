@@ -15,6 +15,10 @@ setAuditEnabled(false);
 
 const {
   CANONICAL_TOOL_LOOP_TOOL_NAMES,
+  PERSONA_LORA_COGNITIVE_MODES,
+  PERSONA_LORA_ROLES,
+  applyPersonaLoraRoleMappings,
+  rollbackPersonaLoraRoleMappings,
   matchesToolLoopToolContract,
   resolvePersonaLoraLifecycleStage,
   isPersonaLoraModelDefinition,
@@ -772,4 +776,131 @@ test('getPersonaLoraLifecycleState resolves Stage 1 through Stage 4 from disk st
   assert.equal(stage4.acceptedPersonaLoraCount, 2);
   assert.equal(stage4.activePersonaLora?.runLabel, run2Label);
   assert.equal(stage4.activePersonaLora?.adapterPath, run2AdapterPath);
+});
+
+test('applyPersonaLoraRoleMappings and rollbackPersonaLoraRoleMappings keep all 10 persona/autonomy slots symmetric while preserving orthogonal specialists', () => {
+  const personaPath = '/tmp/profile/out/adapters/2026-12-21/2026-12-21T21-21-17-450Z/adapter/adapter.gguf';
+  const toolLoopPath = '/tmp/metahuman/out/environment-action-selector/tool-loop/adapter.F16.gguf';
+  const coderPath = '/tmp/metahuman/out/coding-lora/adapter.F16.gguf';
+
+  const registry: ModelRegistry = {
+    version: '1.0.0',
+    description: 'Symmetric promotion & rollback fixture',
+    globalSettings: { includePersonaSummary: true },
+    defaults: {
+      persona: 'llama-cpp.qwen4-35b-a3b',
+      autonomy: 'llama-cpp.qwen4-35b-a3b',
+      coder: 'llama-cpp-lora.coder',
+    },
+    models: {
+      'llama-cpp.qwen4-35b-a3b': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Base Qwen4-35B-A3B',
+        roles: ['persona', 'autonomy'],
+        adapters: [],
+        capabilities: ['text', 'image'],
+        options: { endpoint: 'http://127.0.0.1:8080', lora: [] },
+      },
+      'llama-cpp-lora.persona': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Sleep Persona LoRA',
+        roles: ['persona', 'autonomy'],
+        adapters: [personaPath],
+        capabilities: ['text', 'image'],
+        options: { endpoint: 'http://127.0.0.1:8080', lora: [{ path: personaPath, scale: 1 }] },
+        metadata: {
+          source: 'personalization-training',
+          personaLoraSource: 'sleep-workflow',
+          trainingRunLabel: '2026-12-21T21-21-17-450Z',
+          personaLoraPath: personaPath,
+        },
+      },
+      'llama-cpp-lora.tool-loop': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Tool-loop specialist',
+        roles: ['persona', 'autonomy', 'planner'],
+        adapters: [toolLoopPath],
+        capabilities: ['text', 'image'],
+        options: { endpoint: 'http://127.0.0.1:8080', lora: [{ path: toolLoopPath, scale: 1 }] },
+        metadata: { specialist: 'tool-loop', artifactPath: toolLoopPath },
+      },
+      'llama-cpp-lora.coder': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Coding specialist',
+        roles: ['coder', 'persona'],
+        adapters: [coderPath],
+        capabilities: ['text'],
+        options: { endpoint: 'http://127.0.0.1:8080', lora: [{ path: coderPath, scale: 1 }] },
+        metadata: { specialist: 'coder', artifactPath: coderPath },
+      },
+    },
+    cognitiveModeMappings: {
+      dual: { persona: 'llama-cpp.qwen4-35b-a3b', autonomy: 'llama-cpp.qwen4-35b-a3b' },
+      environment: { persona: 'llama-cpp-lora.tool-loop', autonomy: 'llama-cpp.qwen4-35b-a3b' },
+      agent: { persona: 'llama-cpp-lora.coder', autonomy: 'llama-cpp.qwen4-35b-a3b' },
+      emulation: { persona: 'llama-cpp.qwen4-35b-a3b', autonomy: 'llama-cpp.qwen4-35b-a3b' },
+    },
+  };
+
+  applyPersonaLoraRoleMappings({
+    registry,
+    personaModelId: 'llama-cpp-lora.persona',
+    adapterGgufPath: personaPath,
+    llamaModelName: 'qwen4-35b-a3b',
+    runLabel: '2026-12-21T21-21-17-450Z',
+    activatedAt: '2026-12-21T21:43:56.894Z',
+    profileAdaptersRoots: ['/tmp/profile/out/adapters'],
+  });
+
+  assert.equal(registry.globalSettings?.includePersonaSummary, false);
+  assert.equal(registry.defaults.persona, 'llama-cpp-lora.persona');
+  assert.equal(registry.defaults.autonomy, 'llama-cpp-lora.persona');
+  assert.equal(registry.defaults.coder, 'llama-cpp-lora.coder');
+  assert.equal(registry.cognitiveModeMappings?.dual?.persona, 'llama-cpp-lora.persona');
+  assert.equal(registry.cognitiveModeMappings?.dual?.autonomy, 'llama-cpp-lora.persona');
+  assert.equal(registry.cognitiveModeMappings?.environment?.persona, 'llama-cpp-lora.tool-loop');
+  assert.equal(registry.cognitiveModeMappings?.environment?.autonomy, 'llama-cpp-lora.persona');
+  assert.equal(registry.cognitiveModeMappings?.agent?.persona, 'llama-cpp-lora.coder');
+  assert.equal(registry.cognitiveModeMappings?.agent?.autonomy, 'llama-cpp-lora.persona');
+  assert.equal(registry.cognitiveModeMappings?.emulation?.persona, 'llama-cpp-lora.persona');
+  assert.equal(registry.cognitiveModeMappings?.emulation?.autonomy, 'llama-cpp-lora.persona');
+  assert.deepEqual(registry.models['llama-cpp-lora.tool-loop']?.options?.lora, [
+    { path: personaPath, scale: 1 },
+    { path: toolLoopPath, scale: 1 },
+  ]);
+  assert.deepEqual(registry.models['llama-cpp-lora.coder']?.options?.lora, [
+    { path: personaPath, scale: 1 },
+    { path: coderPath, scale: 1 },
+  ]);
+
+  rollbackPersonaLoraRoleMappings({
+    registry,
+    rolledBackModelId: 'llama-cpp-lora.persona',
+    rolledBackAdapterPath: personaPath,
+    restoredModelId: 'llama-cpp.qwen4-35b-a3b',
+    restoredAdapterPath: null,
+    llamaModelName: 'qwen4-35b-a3b',
+  });
+
+  assert.equal(registry.globalSettings?.includePersonaSummary, true);
+  assert.equal(Object.hasOwn(registry.models, 'llama-cpp-lora.persona'), false);
+  for (const role of PERSONA_LORA_ROLES) {
+    assert.equal(registry.defaults[role], 'llama-cpp.qwen4-35b-a3b');
+  }
+  for (const mode of PERSONA_LORA_COGNITIVE_MODES) {
+    for (const role of PERSONA_LORA_ROLES) {
+      const expected = mode === 'environment' && role === 'persona'
+        ? 'llama-cpp-lora.tool-loop'
+        : mode === 'agent' && role === 'persona'
+          ? 'llama-cpp-lora.coder'
+          : 'llama-cpp.qwen4-35b-a3b';
+      assert.equal(registry.cognitiveModeMappings?.[mode]?.[role], expected);
+    }
+  }
+  assert.deepEqual(registry.models['llama-cpp-lora.tool-loop']?.options?.lora, [{ path: toolLoopPath, scale: 1 }]);
+  assert.deepEqual(registry.models['llama-cpp-lora.coder']?.options?.lora, [{ path: coderPath, scale: 1 }]);
 });

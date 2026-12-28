@@ -288,6 +288,8 @@ export interface ProviderResponse {
   finishReason?: string;
   /** Provider prompt/cache/decode timing telemetry when reported. */
   timings?: ProviderTimings;
+  /** Exact wire-bound LoRA adapter descriptors (IDs, paths, scales) dispatched to the provider. */
+  wireLora?: Array<{ id?: number; path?: string; scale: number }>;
   model: string;
   provider: string;
   usage?: {

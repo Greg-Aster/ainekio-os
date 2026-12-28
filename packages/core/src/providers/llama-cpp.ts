@@ -455,26 +455,18 @@ export async function callLlamaCpp(
   }
   onProgress?.({ phase: 'running', message: `Generating with llama.cpp (${config.model})` })
   // Cache resolved adapter IDs per (endpoint, model) and refresh on miss, expiry, or error.
-  const requestedPaths = (options.lora ?? [])
-    .map(adapter => adapter.path)
-    .filter((value): value is string => typeof value === 'string' && value.length > 0)
+  const requestedPaths = (options.lora ?? []).map(a => a.path).filter((v): v is string => typeof v === 'string' && v.length > 0)
   let loadedAdapters: Array<{ id: number; path: string; scale: number }> = []
   if (requestedPaths.length > 0) {
     const key = adapterCacheKey(config.endpoint, config.model)
     const cached = adapterCache.get(key)
-    if (
-      cached
-      && Array.isArray(cached.adapters)
-      && Date.now() - cached.cachedAt < LLAMA_CPP_ADAPTER_CACHE_TTL_MS
-      && requestedPaths.every(adapterPath => cached.adapters.some(loaded => loaded.path === adapterPath))
-    ) {
+    if (cached && Array.isArray(cached.adapters) && Date.now() - cached.cachedAt < LLAMA_CPP_ADAPTER_CACHE_TTL_MS
+        && requestedPaths.every(adapterPath => cached.adapters.some(loaded => loaded.path === adapterPath))) {
       loadedAdapters = cached.adapters
     } else {
       try {
         loadedAdapters = await getLlamaCppAdapters(config, options.signal)
-        if (!Array.isArray(loadedAdapters)) {
-          throw new Error('llama.cpp /lora-adapters returned a non-array response')
-        }
+        if (!Array.isArray(loadedAdapters)) throw new Error('llama.cpp /lora-adapters returned a non-array response')
         adapterCache.set(key, { adapters: loadedAdapters, cachedAt: Date.now() })
       } catch (error) {
         invalidateEndpointModelCaches(config.endpoint, config.model)
@@ -482,14 +474,17 @@ export async function callLlamaCpp(
       }
     }
   }
-  const lora = options.lora?.map(adapter => {
-    const id = adapter.path ? loadedAdapters.find(loaded => loaded.path === adapter.path)?.id : adapter.id
+  const wireLora = (options.lora ?? []).map(adapter => {
+    const match = adapter.path ? loadedAdapters.find(loaded => loaded.path === adapter.path) : loadedAdapters.find(loaded => loaded.id === adapter.id)
+    const id = adapter.path ? match?.id : adapter.id
     if (id === undefined) {
       invalidateEndpointModelCaches(config.endpoint, config.model)
       throw new Error(`llama.cpp adapter is not loaded: ${adapter.path}`)
     }
-    return { id, scale: adapter.scale }
+    const resolvedPath = adapter.path ?? match?.path
+    return { id, ...(resolvedPath ? { path: resolvedPath } : {}), scale: adapter.scale }
   })
+  const lora = options.lora !== undefined ? wireLora.map(({ id, scale }) => ({ id, scale })) : undefined
   const hasTools = Array.isArray(options.tools) && options.tools.length > 0
   const enableThinking = options.enableThinking ?? config.enableThinking
   const reasoningEffort = enableThinking
@@ -588,6 +583,7 @@ export async function callLlamaCpp(
     ...(toolCalls.length > 0 ? { toolCalls } : {}),
     ...(finishReason !== undefined ? { finishReason } : {}),
     ...(timings ? { timings } : {}),
+    wireLora,
     model: config.model,
     provider: 'llama-cpp',
     usage: usage ? { promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens, totalTokens: usage.total_tokens } : undefined,

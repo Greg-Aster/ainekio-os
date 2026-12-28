@@ -25,7 +25,10 @@ import { loadBackendConfig } from './llm-backend.js'
 import { invalidateModelCache, loadModelRegistry, type ModelDefinition } from './model-resolver.js'
 import { ROOT } from './paths.js'
 import {
+  applyPersonaLoraRoleMappings,
   getPersonaLoraLifecycleState,
+  isPersonaPromptInjectionEnabled,
+  rollbackPersonaLoraRoleMappings,
   type PersonaLoraLifecycleState,
 } from './persona-lora-lifecycle.js'
 import { loadRunpodConfig } from './runpod-config.js'
@@ -451,10 +454,12 @@ function automaticTrainingRuntimeInputs(username: string, cutoff = Date.now()) {
   const inspection = inspectTrainingDataset(username, cutoff)
   const settings = readTrainingDataSettings(username)
   const history = readTrainingDatasetHistory(username)
+  const graduatedPersonaStage = !isPersonaPromptInjectionEnabled(username)
   const selection = selectPersonalizationDataset(inspection, settings, {
     maxSamples: config.maxSamples, recentDays: config.useRollingWindow ? config.recentDays : undefined,
     olderSamples: config.useRollingWindow ? config.olderSamples : undefined,
     ...(config.modeFilter !== undefined ? { modeFilter: config.modeFilter } : {}),
+    graduatedPersonaStage,
     personaContexts: {
       'human-continuation': trainingPersonaContext(username, settings, 'human-continuation'),
       'assistant-continuation': trainingPersonaContext(username, settings, 'assistant-continuation'),
@@ -888,61 +893,15 @@ export async function promoteSleepPersonaLoraCandidate(
     },
   }
 
-  registry.defaults.persona = personaModelId
-  registry.cognitiveModeMappings = registry.cognitiveModeMappings ?? {}
-  registry.cognitiveModeMappings.dual = {
-    ...(registry.cognitiveModeMappings.dual ?? {}),
-    persona: personaModelId,
-  }
-  registry.cognitiveModeMappings.environment = {
-    ...(registry.cognitiveModeMappings.environment ?? {}),
-  }
-
-  const envPersonaId = registry.cognitiveModeMappings.environment.persona
-  const envPersonaDef = typeof envPersonaId === 'string' ? registry.models[envPersonaId] : undefined
-  const existingEnvLoras = Array.isArray(envPersonaDef?.options?.lora)
-    ? (envPersonaDef!.options.lora as Array<{ path?: string; scale?: number }>)
-    : []
-  const previousEnvPersonaPath = typeof envPersonaDef?.metadata?.personaLoraPath === 'string'
-    ? envPersonaDef.metadata.personaLoraPath
-    : undefined
-  const preservedSpecialistLoras = existingEnvLoras.filter(entry =>
-    typeof entry?.path === 'string'
-    && entry.path.trim().length > 0
-    && normalizePosixPath(entry.path) !== normalizePosixPath(adapterGgufPath)
-    && !isProfilePersonaAdapterPath(entry.path, profileAdaptersRoots, previousEnvPersonaPath),
-  )
-
-  if (
-    envPersonaDef
-    && envPersonaDef.provider === 'llama-cpp'
-    && envPersonaDef.model === llamaModelName
-    && (envPersonaDef.metadata?.specialist === 'tool-loop' || preservedSpecialistLoras.length > 0)
-  ) {
-    const preservedAdapters = (envPersonaDef.adapters ?? []).filter(entry =>
-      typeof entry === 'string'
-      && entry.trim().length > 0
-      && normalizePosixPath(entry) !== normalizePosixPath(adapterGgufPath)
-      && !isProfilePersonaAdapterPath(entry, profileAdaptersRoots, previousEnvPersonaPath),
-    )
-    envPersonaDef.adapters = [adapterGgufPath, ...preservedAdapters]
-    envPersonaDef.options = {
-      ...envPersonaDef.options,
-      lora: [
-        { path: adapterGgufPath, scale: 1 },
-        ...preservedSpecialistLoras.map(entry => ({ path: entry.path!, scale: entry.scale ?? 1 })),
-      ],
-    }
-    envPersonaDef.metadata = {
-      ...(envPersonaDef.metadata ?? {}),
-      personaLoraPath: adapterGgufPath,
-      personaLoraSource: 'sleep-workflow',
-      trainingRunLabel: runLabel,
-      trainingActivatedAt: nowIso,
-    }
-  } else {
-    registry.cognitiveModeMappings.environment.persona = personaModelId
-  }
+  applyPersonaLoraRoleMappings({
+    registry,
+    personaModelId,
+    adapterGgufPath,
+    llamaModelName,
+    runLabel,
+    activatedAt: nowIso,
+    profileAdaptersRoots,
+  })
 
   const referencedModelIds = new Set<string>([personaModelId])
   const recordReferencedModelId = (value: unknown) => {
@@ -2003,69 +1962,14 @@ export async function evaluatePostWakeCanaryAndRollback(
       }
     }
 
-    registry.defaults.persona = restoredModelId
-    registry.cognitiveModeMappings = registry.cognitiveModeMappings ?? {}
-    registry.cognitiveModeMappings.dual = {
-      ...(registry.cognitiveModeMappings.dual ?? {}),
-      persona: restoredModelId,
-    }
-    registry.cognitiveModeMappings.environment = {
-      ...(registry.cognitiveModeMappings.environment ?? {}),
-    }
-
-    const envPersonaId = registry.cognitiveModeMappings.environment.persona
-    const envPersonaDef = typeof envPersonaId === 'string' ? registry.models[envPersonaId] : undefined
-    if (
-      envPersonaDef
-      && envPersonaId !== activeEntry.modelId
-      && envPersonaDef.provider === 'llama-cpp'
-      && envPersonaDef.model === llamaModelName
-      && (envPersonaDef.metadata?.specialist === 'tool-loop' || (envPersonaDef.adapters?.length ?? 0) > 1)
-    ) {
-      const normalizedBad = normalizePosixPath(activeEntry.adapterPath)
-      const preservedAdapters = (envPersonaDef.adapters ?? []).filter(
-        entry => typeof entry === 'string' && normalizePosixPath(entry) !== normalizedBad,
-      )
-      const existingLoras = Array.isArray(envPersonaDef.options?.lora)
-        ? (envPersonaDef.options.lora as Array<{ path?: string; scale?: number }>)
-        : []
-      const preservedLoras = existingLoras.filter(
-        entry => typeof entry?.path === 'string' && normalizePosixPath(entry.path) !== normalizedBad,
-      )
-      envPersonaDef.adapters = restoredAdapterPath
-        ? [restoredAdapterPath, ...preservedAdapters.filter(p => normalizePosixPath(p) !== normalizePosixPath(restoredAdapterPath))]
-        : preservedAdapters
-      envPersonaDef.options = {
-        ...envPersonaDef.options,
-        lora: restoredAdapterPath
-          ? [
-              { path: restoredAdapterPath, scale: 1 },
-              ...preservedLoras
-                .filter(entry => normalizePosixPath(entry.path!) !== normalizePosixPath(restoredAdapterPath))
-                .map(entry => ({ path: entry.path!, scale: entry.scale ?? 1 })),
-            ]
-          : preservedLoras.map(entry => ({ path: entry.path!, scale: entry.scale ?? 1 })),
-      }
-      envPersonaDef.metadata = { ...(envPersonaDef.metadata ?? {}) }
-      if (restoredAdapterPath) {
-        envPersonaDef.metadata.personaLoraPath = restoredAdapterPath
-      } else {
-        delete envPersonaDef.metadata.personaLoraPath
-      }
-    } else {
-      registry.cognitiveModeMappings.environment.persona = restoredModelId
-    }
-
-    if (!restoredAdapterPath) {
-      registry.globalSettings = {
-        ...(registry.globalSettings ?? {}),
-        includePersonaSummary: true,
-      }
-    }
-
-    if (activeEntry.modelId !== restoredModelId) {
-      delete registry.models[activeEntry.modelId]
-    }
+    rollbackPersonaLoraRoleMappings({
+      registry,
+      rolledBackModelId: activeEntry.modelId,
+      rolledBackAdapterPath: activeEntry.adapterPath,
+      restoredModelId,
+      restoredAdapterPath,
+      llamaModelName,
+    })
   } else if (slot === 'tool-loop') {
     const envMapping = registry.cognitiveModeMappings?.environment ?? {}
     const currentPersonaPath = typeof activeDef?.metadata?.personaLoraPath === 'string' && activeDef.metadata.personaLoraPath.trim()

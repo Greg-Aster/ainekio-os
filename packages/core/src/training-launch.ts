@@ -13,10 +13,8 @@ import { loadS3ConfigFromEnv } from './s3-upload.js'
 import { loadRunpodConfig, saveRunpodConfig } from './runpod-config.js'
 import { isTrainingTarget, parseTrainingDataSettings, type CognitiveMode, type TrainingMessage, type TrainingTarget } from './training-schema.js'
 import { selectReviewedPersonalizationDataset, type ReviewedPersonalizationDataset } from './training-dataset.js'
-import {
-  readProfileTrainingConfig,
-  updateProfileTrainingConfig,
-} from './training-config.js'
+import { isPersonaPromptInjectionEnabled } from './persona-lora-lifecycle.js'
+import { applyGraduatedPersonaTrainingDataDefaults, readProfileTrainingConfig, updateProfileTrainingConfig } from './training-config.js'
 import {
   listTrainingProcesses,
   finalizeTrainingProcess,
@@ -567,7 +565,9 @@ export function buildTrainingEnvironmentOverrides(
 }
 
 /** Freeze precisely the engine and data controls admitted for this run. */
-export function buildTrainingEngineConfig(request: TrainingLaunchRequest, profile: Record<string, unknown>): Record<string, unknown> {
+export function buildTrainingEngineConfig(
+  request: TrainingLaunchRequest, profile: Record<string, unknown>, graduatedPersonaStage = false,
+): Record<string, unknown> {
   const error = validateTrainingLaunchRequest(request)
   if (error) throw new Error(error)
   const config = pickTrainingLaunchConfig(request.trainingConfig)
@@ -578,7 +578,8 @@ export function buildTrainingEngineConfig(request: TrainingLaunchRequest, profil
   if (!['bfloat16', 'float16'].includes(String(dtype))) throw new Error('Training dtype must be bfloat16 or float16')
   if (!['adamw_torch', 'adamw_8bit'].includes(String(optimizer))) throw new Error('Training optimizer must be adamw_torch or adamw_8bit')
   if (typeof dropout !== 'number' || !Number.isFinite(dropout) || dropout < 0 || dropout >= 1) throw new Error('LoRA dropout must be from 0 to less than 1')
-  const data = parseTrainingDataSettings(Object.hasOwn(profile, 'data') ? profile.data : {})
+  const rawData = parseTrainingDataSettings(Object.hasOwn(profile, 'data') ? profile.data : {})
+  const data = graduatedPersonaStage ? applyGraduatedPersonaTrainingDataDefaults(rawData) : rawData
   const selectedReviewed = request.reviewedDataset
     ? selectReviewedPersonalizationDataset(request.reviewedDataset, data, new Date().toISOString())
     : undefined
@@ -774,7 +775,9 @@ function admitTrainingJob(username: string, request: TrainingLaunchRequest, auto
     return { success: false, status: 500, error: 'Training runtime is not installed' }
   }
 
-  const engineConfig = buildTrainingEngineConfig(resolvedRequest, readProfileTrainingConfig(trimmedUsername))
+  const engineConfig = buildTrainingEngineConfig(
+    resolvedRequest, readProfileTrainingConfig(trimmedUsername), !isPersonaPromptInjectionEnabled(trimmedUsername),
+  )
   if (automatic) engineConfig.automaticAdmission = automatic
   engineConfig.datasetCutoff = automatic?.cutoff ?? new Date().toISOString()
 

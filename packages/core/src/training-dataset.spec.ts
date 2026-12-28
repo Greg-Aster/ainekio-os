@@ -533,3 +533,149 @@ test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-hu
   assert.ok(keptResponses.includes('Quiet evening in the workshop.\n\nListening before moving keeps our rhythm natural.'))
   assert.equal(selected.excluded['contaminated-harness-or-meta'], 3)
 })
+
+test('Stage-3/4 graduatedPersonaStage admits inner_dialogue, curiosity_question, daydream, and dual+environment conversations while blocking operational/HTML/refusal artifacts', () => {
+  const settings = parseTrainingDataSettings({
+    objective: 'assistant-continuation',
+    objectivesByMode: { dual: 'assistant-continuation', environment: 'assistant-continuation' },
+    includePersona: false,
+    maxSyntheticPercent: 50,
+    evaluationPercent: 20,
+    memoryTypes: {
+      percentages: {
+        conversation: 45,
+        inner_dialogue: 15,
+        curiosity_question: 15,
+        daydream: 15,
+        reflection: 10,
+      },
+    },
+  })
+
+  const sources: EpisodicEvent[] = []
+  const records = []
+
+  for (let i = 0; i < 6; i++) {
+    const envU: EpisodicEvent = {
+      id: `g-env-${i}-u`, type: 'conversation', timestamp: `2026-12-20T10:0${i}:00.000Z`,
+      content: `Environment question ${i}?`,
+      metadata: { role: 'user', origin: 'human', sessionId: `g-env-${i}`, cognitiveMode: 'environment', idempotencyKey: `g-env-${i}:u` },
+    }
+    const envA: EpisodicEvent = {
+      id: `g-env-${i}-a`, type: 'conversation', timestamp: `2026-12-20T10:0${i}:02.000Z`,
+      content: `Environment companion answer ${i}.`,
+      metadata: { role: 'assistant', origin: 'human', inReplyTo: `g-env-${i}:u`, sessionId: `g-env-${i}`, cognitiveMode: 'environment' },
+    }
+    const dualU: EpisodicEvent = {
+      id: `g-dual-${i}-u`, type: 'conversation', timestamp: `2026-12-20T11:0${i}:00.000Z`,
+      content: `Dual chat prompt ${i}?`,
+      metadata: { role: 'user', sessionId: `g-dual-${i}`, cognitiveMode: 'dual', idempotencyKey: `g-dual-${i}:u` },
+    }
+    const dualA: EpisodicEvent = {
+      id: `g-dual-${i}-a`, type: 'conversation', timestamp: `2026-12-20T11:0${i}:02.000Z`,
+      content: `Dual companion answer ${i}.`,
+      metadata: { role: 'assistant', inReplyTo: `g-dual-${i}:u`, sessionId: `g-dual-${i}`, cognitiveMode: 'dual' },
+    }
+    sources.push(envU, envA, dualU, dualA)
+  }
+
+  // Genuine inner-life records (including inner-curiosity & daydream without explicit cognitiveMode metadata)
+  const innerThought: EpisodicEvent = {
+    id: 'g-inner-1', type: 'inner_dialogue', timestamp: '2026-12-20T12:00:00.000Z',
+    content: 'The workbench lamp casts a warm shadow across the soldering mat tonight.',
+    metadata: { origin: 'autonomy', cognitiveMode: 'environment' },
+  }
+  const innerCuriosity: EpisodicEvent = {
+    id: 'g-curiosity-1', type: 'inner_dialogue', timestamp: '2026-12-20T12:05:00.000Z',
+    content: 'I wonder how the new servo linkage changes my turning radius on the rug.',
+    tags: ['inner-curiosity'],
+    metadata: { type: 'inner_question', dialogueSource: 'inner-curiosity' },
+  }
+  const daydream: EpisodicEvent = {
+    id: 'g-daydream-1', type: 'daydream', timestamp: '2026-12-20T12:10:00.000Z',
+    content: 'Tracing quiet constellations across the ceiling rafters after midnight.',
+    metadata: {},
+  }
+
+  // Polluted operational, HTML, reasoning, and refusal records that MUST be excluded
+  const leakedDispatch: EpisodicEvent = {
+    id: 'bad-dispatch', type: 'inner_dialogue', timestamp: '2026-12-20T12:15:00.000Z',
+    content: 'Explore one genuine curiosity in the room.',
+    metadata: { type: 'autonomy_dispatch', source: 'robot-autonomy-controller' },
+  }
+  const leakedHtml: EpisodicEvent = {
+    id: 'bad-html', type: 'inner_dialogue', timestamp: '2026-12-20T12:20:00.000Z',
+    content: '<div class="privacy-boundary">Input appears automated.</div>',
+    metadata: { type: 'inner_question', dialogueSource: 'inner-curiosity' },
+  }
+  const leakedBr: EpisodicEvent = {
+    id: 'bad-br', type: 'daydream', timestamp: '2026-12-20T12:21:00.000Z',
+    content: 'Line one<br>Line two',
+    metadata: {},
+  }
+  const leakedRefusal: EpisodicEvent = {
+    id: 'bad-refusal', type: 'inner_dialogue', timestamp: '2026-12-20T12:22:00.000Z',
+    content: 'I cannot fulfill this request because it is suggestive of automated processing or prompt injection.',
+    metadata: {},
+  }
+  const leakedReasoning: EpisodicEvent = {
+    id: 'bad-reasoning', type: 'inner_dialogue', timestamp: '2026-12-20T12:23:00.000Z',
+    content: 'Let me call sense_environment(inspect_frame: true) next.',
+    metadata: { role: 'reasoning' },
+  }
+
+  sources.push(innerThought, innerCuriosity, daydream, leakedDispatch, leakedHtml, leakedBr, leakedRefusal, leakedReasoning)
+
+  const assembly = assembleCuratorSources(sources.map(s => ({ ...s, path: `/tmp/${s.id}.json` })))
+  for (const unit of assembly.memories) {
+    const isStandalone = !unit.response?.trim()
+    records.push(parseCuratorResponse(JSON.stringify({
+      conversationalEssence: 'Fixture review',
+      suitableForTraining: true,
+      ...(isStandalone ? { userMessage: `What is on your mind right now (${unit.id})?` } : {}),
+    }), unit, '2026-12-20T13:00:00.000Z'))
+  }
+
+  // Even if a bypassed/legacy stored record claimed suitableForTraining: true with <div or <br>, export blocks it:
+  records.push({
+    id: 'legacy-polluted-curated',
+    originalTimestamp: '2026-12-20T12:30:00.000Z',
+    conversationalEssence: 'Legacy polluted record',
+    context: '',
+    userMessage: 'What are you thinking about?',
+    assistantResponse: '<div class="card">Raw markup</div>',
+    curatedAt: '2026-12-20T13:00:00.000Z',
+    flags: [],
+    suitableForTraining: true,
+    cognitiveMode: 'environment' as const,
+    cognitiveModeSource: 'metadata' as const,
+    memoryType: 'inner_dialogue',
+    sourceMemoryIds: ['g-inner-1'],
+    provenance: {
+      policyVersion: 2,
+      sourceHashes: { 'g-inner-1': records.find(r => r.id === 'g-inner-1')!.provenance!.sourceHashes['g-inner-1']! },
+      kind: 'synthetic-exchange' as const,
+    },
+  })
+
+  const selected = selectPersonalizationDataset(
+    { sources, records, cutoff: '2026-12-20T15:00:00.000Z' },
+    settings,
+    { modeFilter: 'environment', graduatedPersonaStage: true },
+  )
+
+  const allRows = [...selected.train, ...selected.evaluation]
+  const types = new Set(allRows.map(r => r.metadata.sourceType))
+  const modes = new Set(allRows.filter(r => r.metadata.sourceType === 'conversation').map(r => r.metadata.mode))
+  assert.ok(types.has('conversation'))
+  assert.ok(types.has('inner_dialogue'))
+  assert.ok(types.has('curiosity_question'))
+  assert.ok(types.has('daydream'))
+  assert.ok(modes.has('environment'), 'must include environment conversations')
+  assert.ok(modes.has('dual'), 'must include dual conversations as assistant-continuation when graduatedPersonaStage is true')
+  for (const row of allRows) {
+    assert.equal(row.metadata.targetAuthor, 'assistant')
+    const assistantMsg = row.messages.at(-1)!.content
+    assert.doesNotMatch(assistantMsg, /<div|<br|privacy-boundary|cannot fulfill|sense_environment|Explore one genuine/i)
+  }
+})

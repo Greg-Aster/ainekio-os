@@ -275,6 +275,7 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
 
   // Dispatch to provider via unified bridge
   let response: RouterResponse;
+  let normalizedLora: ProviderOptions['lora'] | undefined;
 
   try {
     // Convert progress callback
@@ -316,7 +317,7 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
           .filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
       : [];
     const hasNativeTools = Array.isArray(mergedOptions.tools) && mergedOptions.tools.length > 0;
-    const normalizedLora = composeRequestLoraAdapters({
+    normalizedLora = composeRequestLoraAdapters({
       resolved,
       username,
       cognitiveMode: effectiveCognitiveMode,
@@ -419,6 +420,8 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
     response.role = callOptions.role;
     response.latencyMs = Date.now() - startTime;
 
+    const wireLora = providerResponse.wireLora ?? normalizedLora ?? [];
+
     // Audit the LLM call
     audit({
       level: 'info',
@@ -431,6 +434,7 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         provider: providerResponse.provider,
         model: providerResponse.model,
         adapters: resolved.adapters,
+        wireLora,
         cognitiveMode: effectiveCognitiveMode,
         latencyMs: response.latencyMs,
         tokens: response.tokens,
@@ -461,6 +465,8 @@ export async function callLLM(callOptions: RouterCallOptions): Promise<RouterRes
         modelId: resolved.id,
         provider: resolved.provider,
         model: resolved.model,
+        adapters: resolved.adapters,
+        wireLora: normalizedLora ?? [],
         cognitiveMode: effectiveCognitiveMode,
         error: (error as Error).message,
         latencyMs,

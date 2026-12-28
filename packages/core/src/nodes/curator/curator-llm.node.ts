@@ -12,10 +12,12 @@ import { callLLM } from '../../model-router.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import {
   CURATOR_POLICY_VERSION,
+  detectPersonalizationHygieneRejection,
   formatCuratorPromptSections,
   isMemoryTypeExcludedByPolicy,
   isUnpromptedAutonomousConversation,
   loadProfileMemoryTypePolicy,
+  resolveCuratorMemoryType,
   type CuratedMemory,
   type CuratorItemResult,
   type EpisodicMemory,
@@ -195,16 +197,18 @@ export function parseCuratorResponse(
     throw new Error('Curator response suitableForTraining must be a boolean');
   }
 
-  const suitableForTraining = result.suitableForTraining;
-  const rejectionReason = optionalString(result, 'rejectionReason');
+  let suitableForTraining = result.suitableForTraining;
+  let rejectionReason = optionalString(result, 'rejectionReason');
   if (!suitableForTraining && !rejectionReason) {
     throw new Error('Rejected curator responses require rejectionReason');
   }
 
   const mode = cognitiveMode(memory);
+  const resolvedMemoryType = resolveCuratorMemoryType(memory);
   const sourceUserMessage = memory.content;
   const sourceAssistantResponse = memory.response;
   const hasSourceExchange = Boolean(sourceUserMessage.trim() && sourceAssistantResponse?.trim());
+  let parsedFlags = stringArray(result, 'flags');
   let acceptedUserMessage: string | undefined;
   let acceptedAssistantResponse: string | undefined;
   if (suitableForTraining) {
@@ -222,6 +226,21 @@ export function parseCuratorResponse(
       acceptedUserMessage = synthesizedPrompt;
       acceptedAssistantResponse = sourceUserMessage;
     }
+    const hygiene = detectPersonalizationHygieneRejection({
+      userMessage: acceptedUserMessage,
+      assistantResponse: acceptedAssistantResponse,
+      memoryType: resolvedMemoryType,
+      tags: memory.tags,
+      flags: parsedFlags,
+      metadata: memory.metadata && typeof memory.metadata === 'object' ? memory.metadata : null,
+    });
+    if (hygiene) {
+      suitableForTraining = false;
+      rejectionReason = hygiene.reason;
+      parsedFlags = [...new Set([...parsedFlags, hygiene.flag])];
+      acceptedUserMessage = undefined;
+      acceptedAssistantResponse = undefined;
+    }
   }
   return {
     id: memory.id,
@@ -231,11 +250,11 @@ export function parseCuratorResponse(
     userMessage: suitableForTraining ? acceptedUserMessage : optionalString(result, 'userMessage'),
     assistantResponse: suitableForTraining ? acceptedAssistantResponse : optionalString(result, 'assistantResponse'),
     curatedAt,
-    flags: stringArray(result, 'flags'),
+    flags: parsedFlags,
     suitableForTraining,
     rejectionReason,
     ...mode,
-    memoryType: typeof memory.type === 'string' && memory.type.trim() ? memory.type.trim() : 'conversation',
+    memoryType: resolvedMemoryType,
     sourceMemoryIds: memory.sourceMemoryIds?.length ? [...memory.sourceMemoryIds] : [memory.id],
     provenance: {
       policyVersion: CURATOR_POLICY_VERSION,
@@ -296,6 +315,28 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   const curatedResults: CuratorItemResult[] = [];
   const sourceCount = memories.reduce((count, memory) => count + memoryPaths(memory).length, 0);
   const memoryTypePolicy = loadProfileMemoryTypePolicy(username);
+  const pushFastRejection = (
+    memory: EpisodicMemory & { path: string },
+    conversationalEssence: string,
+    rejectionReason: string,
+    flag: string,
+  ) => {
+    const originalMemoryPaths = memoryPaths(memory);
+    try {
+      const curated = parseCuratorResponse(JSON.stringify({
+        suitableForTraining: false, conversationalEssence, rejectionReason, flags: [flag],
+      }), memory);
+      curatedResults.push({
+        success: true, disposition: 'rejected', curated,
+        originalMemoryPath: originalMemoryPaths[0] || memory.path, originalMemoryPaths, memoryId: memory.id,
+      });
+    } catch (error) {
+      curatedResults.push({
+        success: false, originalMemoryPath: originalMemoryPaths[0] || memory.path,
+        originalMemoryPaths, memoryId: memory.id, error: (error as Error).message,
+      });
+    }
+  };
 
   for (const memory of memories) {
     signal?.throwIfAborted();
@@ -311,27 +352,13 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       continue;
     }
 
-    // Retain a durable rejection so feedback remains visible and does not recur
-    // as pending work. Negative examples are not positive SFT demonstrations.
     if (memory.metadata?.reinforcementSignal === -1 || memory.tags?.includes('feedback')) {
-      const originalMemoryPaths = memoryPaths(memory);
-      try {
-        const curated = parseCuratorResponse(JSON.stringify({
-          suitableForTraining: false, conversationalEssence: 'Feedback excluded from positive demonstrations',
-          rejectionReason: 'Feedback records and negatively rated outputs are excluded from positive SFT examples.',
-          flags: ['feedback'],
-        }), memory);
-        curatedResults.push({ success: true, disposition: 'rejected', curated,
-          originalMemoryPath: originalMemoryPaths[0] || memory.path, originalMemoryPaths, memoryId: memory.id });
-      } catch (error) {
-        curatedResults.push({
-          success: false,
-          originalMemoryPath: originalMemoryPaths[0] || memory.path,
-          originalMemoryPaths,
-          memoryId: memory.id,
-          error: (error as Error).message,
-        });
-      }
+      pushFastRejection(
+        memory,
+        'Feedback excluded from positive demonstrations',
+        'Feedback records and negatively rated outputs are excluded from positive SFT examples.',
+        'feedback',
+      );
       continue;
     }
 
@@ -349,63 +376,43 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       });
       continue;
     }
-    const memoryType = memory.type || 'conversation';
+    const memoryType = resolveCuratorMemoryType(memory);
 
     if (isUnpromptedAutonomousConversation(memory)) {
-      const originalMemoryPaths = memoryPaths(memory);
-      try {
-        const curated = parseCuratorResponse(JSON.stringify({
-          suitableForTraining: false,
-          conversationalEssence: 'Unprompted autonomous or body-event utterance excluded from [user, assistant] Persona SFT',
-          rejectionReason: 'Unprompted autonomous or body-event speech has no human user turn and belongs to embodied trajectory curation rather than synthetic [user, assistant] Persona SFT.',
-          flags: ['unprompted-autonomous-utterance'],
-        }), memory);
-        curatedResults.push({
-          success: true,
-          disposition: 'rejected',
-          curated,
-          originalMemoryPath: originalMemoryPaths[0] || memory.path,
-          originalMemoryPaths,
-          memoryId: memory.id,
-        });
-      } catch (error) {
-        curatedResults.push({
-          success: false,
-          originalMemoryPath: originalMemoryPaths[0] || memory.path,
-          originalMemoryPaths,
-          memoryId: memory.id,
-          error: (error as Error).message,
-        });
-      }
+      pushFastRejection(
+        memory,
+        'Unprompted autonomous or body-event utterance excluded from [user, assistant] Persona SFT',
+        'Unprompted autonomous or body-event speech has no human user turn and belongs to embodied trajectory curation rather than synthetic [user, assistant] Persona SFT.',
+        'unprompted-autonomous-utterance',
+      );
+      continue;
+    }
+
+    const hygiene = detectPersonalizationHygieneRejection({
+      text: memory.content,
+      assistantResponse: memory.response ?? memory.content,
+      userMessage: memory.response ? memory.content : undefined,
+      memoryType,
+      tags: memory.tags,
+      metadata: memory.metadata && typeof memory.metadata === 'object' ? memory.metadata : null,
+    });
+    if (hygiene) {
+      pushFastRejection(
+        memory,
+        'Excluded by deterministic Persona LoRA hygiene filter',
+        hygiene.reason,
+        hygiene.flag,
+      );
       continue;
     }
 
     if (isMemoryTypeExcludedByPolicy(memoryTypePolicy, memoryType)) {
-      const originalMemoryPaths = memoryPaths(memory);
-      try {
-        const curated = parseCuratorResponse(JSON.stringify({
-          suitableForTraining: false,
-          conversationalEssence: 'Excluded from positive SFT dataset by profile memory-type policy',
-          rejectionReason: `Memory type "${memoryType}" has 0% positive SFT allocation in training.json.`,
-          flags: ['excluded-memory-type'],
-        }), memory);
-        curatedResults.push({
-          success: true,
-          disposition: 'rejected',
-          curated,
-          originalMemoryPath: originalMemoryPaths[0] || memory.path,
-          originalMemoryPaths,
-          memoryId: memory.id,
-        });
-      } catch (error) {
-        curatedResults.push({
-          success: false,
-          originalMemoryPath: originalMemoryPaths[0] || memory.path,
-          originalMemoryPaths,
-          memoryId: memory.id,
-          error: (error as Error).message,
-        });
-      }
+      pushFastRejection(
+        memory,
+        'Excluded from positive SFT dataset by profile memory-type policy',
+        `Memory type "${memoryType}" has 0% positive SFT allocation in training.json.`,
+        'excluded-memory-type',
+      );
       continue;
     }
 

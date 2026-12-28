@@ -8,6 +8,7 @@ import {
   selectPersonalizationDataset, trainingPersonaContext,
   readTrainingDatasetHistory, trainingSampleContentHash,
   selectReviewedPersonalizationDataset,
+  isPersonaPromptInjectionEnabled,
   getProfileStorageConfig, getProfilePaths, storageClient,
   isProfileUnlocked, getCachedKey, encrypt, decrypt, ENCRYPTED_EXTENSION,
   type ReviewedPersonalizationDataset, type TrainingDatasetInspection,
@@ -376,6 +377,7 @@ export async function preparePersonalizationDataset(
     ? selectReviewedPersonalizationDataset(options.reviewedDataset, settings, cutoff,
       dependencies.inspection ? undefined : readTrainingDatasetHistory(options.username))
     : selectPersonalizationDataset(inspection, settings, { ...options, personaContexts,
+      graduatedPersonaStage: !isPersonaPromptInjectionEnabled(options.username),
       history: dependencies.inspection ? undefined : readTrainingDatasetHistory(options.username) })
   if (selected.train.length === 0) throw new Error('No eligible training examples for the selected objective and source weights')
   if (selected.evaluation.length === 0) throw new Error('No independent evaluation group is available; collect more reviewed sessions before training')
