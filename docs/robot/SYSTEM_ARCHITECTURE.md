@@ -193,7 +193,7 @@ flowchart LR
   UTILITY["Profile and body-event jobs<br/>Synchronize data or analyze an event"]:::software
   RESULT["Saved result or error"]:::data
   OP["Active Operator<br/>Continuous neural salience governor"]:::service
-  WORKFLOWS["Robot workflows<br/>Environment Mode (17-node tool loop) &amp;<br/>Autonomy Controller (11-node Salience Governor)"]:::software
+  WORKFLOWS["Robot workflows<br/>Environment Mode (14-node tool loop) &amp;<br/>Autonomy Controller (9-node Salience Governor)"]:::software
   JOB --> MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY
   MEM & TRAIN & THOUGHT & CURIOSITY & PERSONA & DESIRE & UTILITY --> RESULT
   OP <-->|"Continuous salience governance &amp; status"| WORKFLOWS
@@ -506,7 +506,7 @@ changes.
    neural governor ([`packages/core/src/subconscious-governor/`](../../packages/core/src/subconscious-governor/),
    `out/subconscious-governor/active/subconscious_core_v1.*`, and
    [`parallel-reflex.ts`](../../packages/core/src/environment-interface/parallel-reflex.ts))
-   via the 11-node Salience Governor
+   via the 9-node Salience Governor
    [`robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
    (`origin: "autonomy"`, `usesLLM: false`, integrating `[0, 100]` salience to `100%` in `Semi` and
    coordinating parallel System-1 reflexes/modulations + `continue` / `stay_available` / `propose_switch`
@@ -797,7 +797,7 @@ graph owners. Active Operator runs the `5 Hz` (`200 ms`) `15.05M`-parameter
 `SubconsciousCore` neural governor ([`packages/core/src/subconscious-governor/`](../../packages/core/src/subconscious-governor/),
 `out/subconscious-governor/active/subconscious_core_v1.*`, and
 [`packages/core/src/environment-interface/parallel-reflex.ts`](../../packages/core/src/environment-interface/parallel-reflex.ts))
-and triggers the 11-node zero-LLM
+and triggers the 9-node zero-LLM
 [`robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
 (`usesLLM: false`) per the [Robot Bible](ROBOT_BIBLE.md#mandatory-agent-brief); Desire owns
 reviewed multi-step plans, and Active Task executes body programs.

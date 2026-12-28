@@ -32,7 +32,7 @@ export function stripInlineAutonomyTelemetry(text: string): string {
     .trim()
 }
 
-export function formatAutonomyInnerDialogueContent(params: {
+export function formatAutonomyDispatchSummary(params: {
   instruction: string
   reason?: string | null
 }): string {
@@ -65,7 +65,7 @@ export const activeOperatorDispatchNode = defineNode({
   ],
   outputs: [
     { name: 'requests', type: 'array' },
-    { name: 'innerEntries', type: 'array' },
+    { name: 'systemEvents', type: 'array' },
     { name: 'inactiveReason', type: 'string', optional: true },
     { name: 'salienceTrace', type: 'object', optional: true },
   ],
@@ -73,12 +73,12 @@ export const activeOperatorDispatchNode = defineNode({
   description: 'Stages selected operations through the existing Work Coordinator. Their results remain independent of the next activation assessment.',
   async execute(inputs, context) {
     if (!inputs.assessment) {
-      return { requests: [], innerEntries: [], inactiveReason: 'No active assessment' }
+      return { requests: [], systemEvents: [], inactiveReason: 'No active assessment' }
     }
     const assessment = inputs.assessment as ActivationAssessment
     const tasks = Array.isArray(inputs.availableTasks) ? inputs.availableTasks as RobotAutonomyTaskDescriptor[] : []
     const requests: TaskInput[] = []
-    const innerEntries: any[] = []
+    const systemEvents: any[] = []
     // Mode transitions remain owned by Mode Controller, including Reactive admission.
     const currentMode = getOperatorMode()
     const rawSelected = selectActivatedOperations(assessment.updates, currentMode)
@@ -128,7 +128,7 @@ export const activeOperatorDispatchNode = defineNode({
       })
       return {
         requests,
-        innerEntries,
+        systemEvents,
         ...(blockedBySalienceHold && salienceRec ? { inactiveReason: `salience_${salienceRec.action}` } : {}),
         ...(emptyTrace ? { salienceTrace: emptyTrace } : {}),
       }
@@ -148,6 +148,7 @@ export const activeOperatorDispatchNode = defineNode({
       }
       const config = getTriggerConfigService().load(false).config.agents[task.id]
       const cycleId = `${assessment.executionId}:${index}`
+      const dispatchIdempotencyKey = `active-operator-dispatch:${cycleId}`
       const observationSummary = JSON.stringify({ sessionId: inputs.observation?.sessionId ?? null,
         sourceObservationAt: inputs.observation?.timestamp ?? null })
       const plannerDecision = { instruction: update.instruction, reason: update.reason,
@@ -181,10 +182,12 @@ export const activeOperatorDispatchNode = defineNode({
           }
         }
         requests.push({ ...desireTask, executionScope: 'independent', cognitiveMode: 'environment' })
-        innerEntries.push({ role: 'reflection', timestamp: assessment.assessedAt,
-          content: formatAutonomyInnerDialogueContent({ instruction: update.instruction, reason: update.reason }),
-          meta: { source: 'autonomy', dialogueSource: 'robot-autonomy-controller', executionId: assessment.executionId,
-            cycleId, operationId: task.id, target: update.target, plannerDecision } })
+        systemEvents.push({ role: 'system', timestamp: assessment.assessedAt,
+          content: formatAutonomyDispatchSummary({ instruction: update.instruction, reason: update.reason }),
+          meta: { type: 'autonomy_dispatch', source: 'robot-autonomy-controller', severity: 'info',
+            agentId: 'robot-autonomy-controller', executionId: assessment.executionId,
+            cycleId, operationId: task.id, activation: update.activation, target: update.target,
+            tags: ['autonomy', 'autonomy-dispatch', 'system'], idempotencyKey: dispatchIdempotencyKey, plannerDecision } })
         continue
       }
       let input: TaskInput['input'] = {
@@ -200,7 +203,7 @@ export const activeOperatorDispatchNode = defineNode({
           ...(cueRecalledDesires ? { cueRecalledDesires } : {}),
         },
       }
-      let innerEntry: any
+      let systemEvent: any
       if (task.kind === 'environment-executor') {
         const rawObs = inputs.observation && typeof inputs.observation === 'object'
           ? inputs.observation as EnvironmentObservation
@@ -247,15 +250,18 @@ export const activeOperatorDispatchNode = defineNode({
           observationCurrent: Boolean(nextObservation) && inputs.observationCurrent === true,
           robotOperatorContext,
         }
-        innerEntry = {
-          role: 'reflection',
-          content: formatAutonomyInnerDialogueContent({ instruction: update.instruction, reason: update.reason }),
+        systemEvent = {
+          role: 'system',
+          content: formatAutonomyDispatchSummary({ instruction: update.instruction, reason: update.reason }),
           timestamp: assessment.assessedAt,
           meta: {
-            source: 'autonomy',
-            dialogueSource: cycle.requestedBy,
-            tags: ['autonomy', 'autonomy-intention', 'inner', cycle.requestedBy],
+            type: 'autonomy_dispatch',
+            source: 'robot-autonomy-controller',
+            severity: 'info',
+            tags: ['autonomy', 'autonomy-dispatch', 'system', cycle.requestedBy],
             agentId: cycle.requestedBy,
+            operationId: task.id,
+            activation: update.activation,
             triggerSource: cycle.triggerSource,
             cognitiveMode: context.cognitiveMode ?? 'environment',
             ...(obsSessionId ? { sessionId: obsSessionId } : {}),
@@ -265,15 +271,17 @@ export const activeOperatorDispatchNode = defineNode({
             step: cycle.step,
             targetGraph: graph,
             ...(rawObs?.timestamp ? { sourceObservationAt: rawObs.timestamp } : {}),
+            idempotencyKey: dispatchIdempotencyKey,
             plannerDecision,
           },
         }
       } else {
-        innerEntry = { role: 'reflection', timestamp: assessment.assessedAt,
-          content: formatAutonomyInnerDialogueContent({ instruction: update.instruction, reason: update.reason }),
-          meta: { source: 'autonomy', dialogueSource: 'robot-autonomy-controller', agentId: 'robot-autonomy-controller',
-            executionId: assessment.executionId, cycleId, operationId: task.id, activation: update.activation,
-            tags: ['autonomy', 'autonomy-intention', 'inner'], plannerDecision } }
+        systemEvent = { role: 'system', timestamp: assessment.assessedAt,
+          content: formatAutonomyDispatchSummary({ instruction: update.instruction, reason: update.reason }),
+          meta: { type: 'autonomy_dispatch', source: 'robot-autonomy-controller', severity: 'info',
+            agentId: 'robot-autonomy-controller', executionId: assessment.executionId, cycleId,
+            operationId: task.id, activation: update.activation,
+            tags: ['autonomy', 'autonomy-dispatch', 'system'], idempotencyKey: dispatchIdempotencyKey, plannerDecision } }
       }
       if (update.target?.kind === 'execution') {
         const targetExecutionId = update.target.executionId
@@ -290,7 +298,7 @@ export const activeOperatorDispatchNode = defineNode({
               environmentObservationCurrent: input.observationCurrent === true,
               robotOperatorContext: input.robotOperatorContext },
           } })
-          innerEntries.push(innerEntry)
+          systemEvents.push(systemEvent)
           continue
         }
       }
@@ -312,7 +320,7 @@ export const activeOperatorDispatchNode = defineNode({
         idempotencyKey: `active-operator:${cycleId}`, maxAttempts: Math.max(1, (config?.maxRetries ?? 0) + 1),
         metadata: { producer: 'robot-autonomy-controller', selectedAgent: task.id,
           decisionInstruction: update.instruction, decisionReason: update.reason, activation: update.activation } })
-      innerEntries.push(innerEntry)
+      systemEvents.push(systemEvent)
     }
     const salienceTrace = buildSalienceDecisionTrace({
       recommendation: salienceRec,
@@ -325,7 +333,7 @@ export const activeOperatorDispatchNode = defineNode({
       for (const req of requests) {
         req.metadata = { ...(req.metadata ?? {}), salienceTrace }
       }
-      for (const entry of innerEntries) {
+      for (const entry of systemEvents) {
         if (entry && typeof entry === 'object' && entry.meta && typeof entry.meta === 'object') {
           entry.meta.salienceTrace = salienceTrace
         }
@@ -334,7 +342,7 @@ export const activeOperatorDispatchNode = defineNode({
     for (const request of requests) graphExecution.dispatch({ kind: 'coordinator_work', payload: request })
     return {
       requests,
-      innerEntries,
+      systemEvents,
       ...(requests.length === 0 && selected.length > 0 ? { inactiveReason: 'operation_already_in_flight' } : {}),
       ...(salienceTrace ? { salienceTrace } : {}),
     }

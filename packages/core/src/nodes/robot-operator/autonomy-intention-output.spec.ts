@@ -55,7 +55,7 @@ const observation = {
 
 function controllerDispatchGraph(selected: boolean) {
   const source = JSON.parse(fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'), 'utf8'))
-  const keep = new Set(['activation-dispatch', 'autonomy-inner-output', 'autonomy-intention-memory'])
+  const keep = new Set(['activation-dispatch', 'autonomy-system-output'])
   const graph = {
     ...source,
     nodes: source.nodes.filter((node: any) => keep.has(node.id)),
@@ -100,7 +100,7 @@ after(() => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('robot-autonomy-controller records its exact intention and reason in inner buffer and autonomy memory', async () => {
+test('robot-autonomy-controller records dispatches exclusively in system buffer without polluting inner buffer or episodic memory', async () => {
   const username = 'robot-autonomy-controller'
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
   fs.copyFileSync(path.join(repo, 'etc/agents.json'), path.join(root, 'etc/agents.json'))
@@ -135,29 +135,25 @@ test('robot-autonomy-controller records its exact intention and reason in inner 
     }
     const result = await runDurableGraph({ graph, context: { ...context, requestId: randomUUID() } })
     assert.equal(result.status, 'completed', result.error?.stack)
-    const buffer = loadBufferForUser(username, 'inner').messages
-    assert.equal(buffer.length, 1)
-    const entry = buffer[0]
+    const systemMessages = loadBufferForUser(username, 'system').messages
+    assert.equal(systemMessages.length, 1)
+    const entry = systemMessages[0]
     assert.match(entry.content, new RegExp(decision.instruction))
     assert.match(entry.content, new RegExp(decision.reason))
-    assert.equal(entry.role, 'reflection')
-    assert.equal(entry.meta?.source, 'autonomy')
-    assert.ok(entry.meta?.tags?.includes('autonomy'))
-    const saved = result.nodes.get('autonomy-intention-memory')!.outputs!
-    assert.equal(saved.savedCount, 1)
-    const memory = JSON.parse(fs.readFileSync(saved.eventPath, 'utf8'))
-    assert.equal(memory.type, 'inner_dialogue')
-    assert.ok(memory.tags.includes('autonomy'))
-    assert.equal(memory.content, entry.content)
+    assert.equal(entry.role, 'system')
+    assert.equal(entry.meta?.source, 'robot-autonomy-controller')
+    assert.equal(entry.meta?.type, 'autonomy_dispatch')
+    assert.ok(entry.meta?.tags?.includes('autonomy-dispatch'))
+    assert.equal(loadBufferForUser(username, 'inner').messages.length, 0, 'Operational dispatches must never enter inner buffer')
     assert.equal(loadBufferForUser(username, 'conversation').messages.length, 0, 'No public response or TTS is introduced')
 
     const replay = await runDurableGraph({ graph, context, executionId: result.executionId })
     assert.equal(replay.status, 'completed', replay.error?.stack)
-    assert.equal(loadBufferForUser(username, 'inner').messages.length, 1, 'A saved execution does not publish its intention again')
+    assert.equal(loadBufferForUser(username, 'system').messages.length, 1, 'A saved execution does not publish its dispatch again')
   })
 })
 
-test('an empty controller dispatch produces neither an inner entry nor a memory', async () => {
+test('an empty controller dispatch produces neither a system entry nor an inner entry', async () => {
   const username = 'empty-handoff'
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
   fs.copyFileSync(path.join(repo, 'etc/agents.json'), path.join(root, 'etc/agents.json'))
@@ -168,13 +164,13 @@ test('an empty controller dispatch produces neither an inner entry nor a memory'
       context: { username, userId: username, environment: 'server', recordPersonaMemory: true, requestId: randomUUID() },
     })
     assert.equal(result.status, 'completed', result.error?.stack)
-    assert.equal(result.nodes.get('autonomy-inner-output')?.outputs?.savedCount ?? 0, 0)
-    assert.equal(result.nodes.get('autonomy-intention-memory')?.outputs?.savedCount ?? 0, 0)
+    assert.equal(result.nodes.get('autonomy-system-output')?.outputs?.savedCount ?? 0, 0)
+    assert.equal(loadBufferForUser(username, 'system').messages.length, 0)
     assert.equal(loadBufferForUser(username, 'inner').messages.length, 0)
   })
 })
 
-test('live controller and autonomous environment.observation coordinator handlers enable Persona Memory writes without player text', async () => {
+test('live controller writes dispatches only to system buffer while autonomous environment.observation coordinator handlers persist spoken observations to Persona Memory', async () => {
   const { createUser } = await import('../../users.js')
   const { UnifiedQueueManager } = await import('../../queue/unified-queue-manager.js')
   const { ExecutionEngine } = await import('../../queue/execution-engine.js')
@@ -277,7 +273,9 @@ test('live controller and autonomous environment.observation coordinator handler
     const settledEnv = manager.getTask(envTask.id)
     assert.equal(settledEnv?.state, 'completed', JSON.stringify(settledEnv?.error))
 
-    // Both the controller intention (`inner_dialogue`) and the autonomous observation (`conversation`) must exist on disk!
+    // Controller dispatch lands exclusively in system buffer while autonomous observation (`conversation`) lands in episodic memory!
+    assert.equal(loadBufferForUser(user.username, 'system').messages.length, 1)
+    assert.equal(loadBufferForUser(user.username, 'inner').messages.length, 0)
     const episodicDir = getProfilePaths(user.username).episodic
     const savedFiles: string[] = []
     const walk = (dir: string) => {
@@ -290,7 +288,7 @@ test('live controller and autonomous environment.observation coordinator handler
     }
     walk(episodicDir)
     const savedTypes = savedFiles.map(file => JSON.parse(fs.readFileSync(file, 'utf8')).type)
-    assert.ok(savedTypes.includes('inner_dialogue'), `expected controller intention memory on disk, got ${JSON.stringify(savedTypes)}`)
+    assert.equal(savedTypes.includes('inner_dialogue'), false, `controller dispatch must not persist as inner_dialogue memory, got ${JSON.stringify(savedTypes)}`)
     assert.ok(savedTypes.includes('conversation'), `expected autonomous observation memory on disk, got ${JSON.stringify(savedTypes)}`)
   } finally {
     await engine.stop()

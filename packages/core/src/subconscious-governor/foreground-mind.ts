@@ -157,15 +157,18 @@ const OPERATIONAL_STATUS_AGENT_IDS = new Set([
 const OPERATIONAL_STATUS_META_TYPES = new Set([
   'desire_generation',
   'desire_plan_review',
+  'desire_execution_status',
   'desire_checkin_start',
   'desire_checkin',
   'desire_outcome_review',
   'desire_thought',
   'autonomy_intention',
+  'autonomy_dispatch',
 ]);
 
 const OPERATIONAL_STATUS_TAGS = new Set([
   'autonomy-intention',
+  'autonomy-dispatch',
   'agency',
   'desire-generation',
   'desire-thought',
@@ -175,7 +178,8 @@ const OPERATIONAL_STATUS_TEXT_PATTERNS: readonly RegExp[] = [
   /^Desire Agent reviewed\s+\d+\s+new evidence items:/i,
   /Pending work is tracked by Agency;\s*only an approved plan may execute\.?$/i,
   /^Intention:\s+[\s\S]*\bReason:\s*SubconsciousCore\b/i,
-  /^Intention:\s+(?:Pursue cue-recalled desire|Nurture and evaluate desire|Full Auto (?:curiosity wakeup|social check-in|wakeup):|Explore one genuine self-directed question in private inner dialogue|Drift through a calm waking daydream|Formulate one concise, natural text-only conversational question|Follow an associative private train of thought|Assess current companion mood and persona facet)/i,
+  /^Intention:\s+(?:Pursue cue-recalled desire|Nurture and evaluate desire|Full Auto (?:curiosity wakeup|social check-in|wakeup):|Explore one genuine self-directed question in private inner dialogue|Drift through a calm waking daydream|Formulate one concise, natural text-only conversational question|Follow an associative private train of thought|Assess current companion mood and persona facet|Internal attention shift\s*\(drive:)/i,
+  /^Internal attention shift\s*\(drive:/i,
   /^Nurture and evaluate desire\s+"[^"]+"\s+against current context\.?$/i,
   /^Full Auto (?:curiosity wakeup|social check-in|wakeup):\s+/i,
   /^(?:📚\s*)?Curated\s+\d+\s+memories\b/i,

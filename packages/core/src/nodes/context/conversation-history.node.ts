@@ -11,6 +11,7 @@ import { loadChatSettingsForUser } from '../../chat-settings.js';
 import { loadBufferForUser } from '../../conversation-buffer.js';
 import {
   DAYDREAM_RESIDUE_MS,
+  isOperationalStatusInnerEntry,
   OVERNIGHT_DREAM_RESIDUE_MS,
 } from '../../subconscious-governor/foreground-mind.js';
 
@@ -20,8 +21,7 @@ export function isMeaningfulInnerThought(msg: any): boolean {
   const text = msg.content.trim();
   if (!text || text.startsWith('[Observed]')) return false;
   const meta = msg.meta && typeof msg.meta === 'object' ? msg.meta : {};
-  if (meta.dialogueSource === 'robot-autonomy-controller' || meta.dialogueSource === 'agency-system') return false;
-  if (Array.isArray(meta.tags) && meta.tags.includes('autonomy-intention')) return false;
+  if (isOperationalStatusInnerEntry(meta, text)) return false;
   return true;
 }
 
@@ -273,6 +273,9 @@ export const ConversationHistoryNode: NodeDefinition = defineNode({
     // Direct Terminal coding sessions remain isolated from conversational prompt history.
     messages = messages.filter((message: any) => {
       if (message.role === 'reasoning') return false
+      if (mode === 'inner') {
+        return isMeaningfulInnerThought(message)
+      }
       const meta = message.meta
       if (mode === 'conversation' && meta && typeof meta === 'object') {
         if (meta.directTerminal === true || meta.channel === 'terminal') return false

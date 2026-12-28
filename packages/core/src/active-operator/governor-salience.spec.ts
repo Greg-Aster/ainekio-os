@@ -960,10 +960,46 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     sectorBrief.instruction,
-    'Full Auto curiosity wakeup: choose a meaningful autonomous activity based on SpatialCuriosity, desires, and enabled agents.',
+    'Internal attention shift (drive: spatial_exploration; focus: 3 unexplored nearby sectors (novelty 0.90, bearing 45°), stationary 12s; affect: steady baseline; recent context: quiet for 300s).',
   )
   assert.equal(sectorBrief.instruction.includes('sector_1_45deg'), false)
+  assert.doesNotMatch(sectorBrief.instruction, /\b(?:Decide|Choose|Pick|Explore|Drift)\b/i)
   assert.match(sectorBrief.reason, /affordance sector_1_45deg, novelty 0\.90/)
+
+  const objectInspectionBrief = buildGroundedSalienceBrief({
+    operationId: 'robot-autonomy-executor',
+    salienceReason: 'SubconsciousCore escalate_embodied_loop (drive=object_inspection)',
+    evidence: {
+      matchedPersonNames: ['Greg'],
+      visibleObjectLabels: ['remote'],
+      topAffordance: {
+        id: 'inspect:remote',
+        kind: 'inspect_object',
+        target: 'remote',
+        sector: 0,
+        bearingDeg: -12,
+        rangeMeters: 1.1,
+        noveltyScore: 0.96,
+      },
+      unexploredSectors: [1, 2],
+      lastUserMessage: null,
+      activeFacet: null,
+      topDesire: null,
+      openUserRequest: false,
+      secondsStationary: 18,
+      secondsSinceHumanTurn: 120,
+      recentFailureCount: 0,
+    },
+    activeDesires: [],
+    conversationHistory: [],
+    innerHistory: [],
+    steerableExecutionIds: [],
+    dominantDrive: 'object_inspection',
+  })
+  assert.equal(
+    objectInspectionBrief.instruction,
+    'Internal attention shift (drive: object_inspection; focus: remote (novelty 0.96, bearing -12°, 1.1m), Greg also in view, stationary 18s; affect: steady baseline; recent context: quiet for 120s).',
+  )
 
   const settledBrief = buildGroundedSalienceBrief({
     operationId: 'robot-autonomy-executor',
@@ -988,7 +1024,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     settledBrief.instruction,
-    'Full Auto wakeup: all nearby sectors have been inspected recently; pick a meaningful mental or agent activity.',
+    'Internal attention shift (drive: open_attention; focus: all nearby sectors recently observed, stationary 30s; affect: steady baseline; recent context: quiet for 600s).',
   )
 
   const baseSocialEvidence = {
@@ -1016,7 +1052,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     socialPersonAndTurnBrief.instruction,
-    'Full Auto social check-in: Greg is in view and recently said "come back to base!". Decide whether any follow-up, observation, or quiet availability is appropriate.',
+    'Internal attention shift (drive: social_engagement; focus: Greg in view, stationary 8s; affect: steady baseline; recent context: last human turn "come back to base!" (45s ago)).',
   )
 
   const socialPersonOnlyBrief = buildGroundedSalienceBrief({
@@ -1030,7 +1066,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     socialPersonOnlyBrief.instruction,
-    'Full Auto social check-in: Greg is in view. Decide whether any follow-up, observation, or quiet availability is appropriate.',
+    'Internal attention shift (drive: social_engagement; focus: Greg in view, stationary 8s; affect: steady baseline; recent context: quiet for 45s).',
   )
 
   const socialRecentTurnBrief = buildGroundedSalienceBrief({
@@ -1044,7 +1080,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     socialRecentTurnBrief.instruction,
-    'Full Auto social check-in: recent human turn was "come back to base!". Decide whether any follow-up, observation, or quiet availability is appropriate.',
+    'Internal attention shift (drive: social_engagement; focus: social presence and recent conversational context, stationary 8s; affect: steady baseline; recent context: last human turn "come back to base!" (45s ago)).',
   )
 
   const socialDriveOnlyBrief = buildGroundedSalienceBrief({
@@ -1059,7 +1095,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     socialDriveOnlyBrief.instruction,
-    'Full Auto social check-in: social engagement drive escalated. Decide whether any follow-up, observation, or quiet availability is appropriate.',
+    'Internal attention shift (drive: social_engagement; focus: social presence and recent conversational context, stationary 8s; affect: steady baseline; recent context: quiet for 45s).',
   )
 
   // 2. extractObservationSalienceEvidence ignores explore_sector affordances for recently seen sectors (lastSeenSecAgo <= 180)
@@ -1753,7 +1789,7 @@ test('robot-autonomy-executor only pursues approved cue-recalled desires and col
   })
   assert.doesNotMatch(
     unapprovedBrief.instruction,
-    /Pursue cue-recalled desire/i,
+    /approved cue-recalled desire|Investigate Scattered Boxes in Attic/i,
     'Unapproved desires must never be handed to Environment Mode as direct embodied execution briefs',
   )
 
@@ -1774,7 +1810,7 @@ test('robot-autonomy-executor only pursues approved cue-recalled desires and col
       recalledAt: new Date().toISOString(),
     }],
   })
-  assert.match(approvedBrief.instruction, /Pursue cue-recalled desire "Check pet water bowl in kitchen"/i)
+  assert.match(approvedBrief.instruction, /approved cue-recalled desire "Check pet water bowl in kitchen"/i)
 
   const fakeStore: any = {
     active: () => [
@@ -1816,8 +1852,8 @@ test('robot-autonomy-executor only pursues approved cue-recalled desires and col
   assert.equal(withRetryTask.inFlightOperationIds.includes('desire-agent'), true)
 })
 
-test('autonomy briefs and spoken inner-dialogue entries omit raw desire IDs, status flags, and SubconsciousCore float telemetry', async () => {
-  const { formatAutonomyInnerDialogueContent } = await import('../nodes/robot-operator/activation-dispatch.node.js')
+test('autonomy briefs and system dispatch summaries omit raw desire IDs, status flags, and SubconsciousCore float telemetry', async () => {
+  const { formatAutonomyDispatchSummary } = await import('../nodes/robot-operator/activation-dispatch.node.js')
   const brief = buildGroundedSalienceBrief({
     operationId: 'robot-autonomy-executor',
     salienceReason: 'SubconsciousCore escalate_embodied_loop (conf=87.3%, EVC=0.81, drive=desire_pursuit)',
@@ -1837,35 +1873,35 @@ test('autonomy briefs and spoken inner-dialogue entries omit raw desire IDs, sta
   })
   assert.equal(
     brief.instruction,
-    'Pursue cue-recalled desire "Check pet water bowl in kitchen" after noticing water bowl.',
+    'Internal attention shift (drive: desire_pursuit; focus: approved cue-recalled desire "Check pet water bowl in kitchen" cued by water bowl; affect: steady baseline; recent context: no active dialogue thread).',
   )
   assert.doesNotMatch(brief.instruction, /id=desire-|status=|\(\d+%\)/)
 
-  const innerContent = formatAutonomyInnerDialogueContent({
+  const dispatchContent = formatAutonomyDispatchSummary({
     instruction: brief.instruction,
     reason: brief.reason,
   })
   assert.equal(
-    innerContent,
-    'Pursue cue-recalled desire "Check pet water bowl in kitchen" after noticing water bowl.',
+    dispatchContent,
+    'Internal attention shift (drive: desire_pursuit; focus: approved cue-recalled desire "Check pet water bowl in kitchen" cued by water bowl; affect: steady baseline; recent context: no active dialogue thread).',
   )
-  assert.doesNotMatch(innerContent, /Intention:|Reason:|SubconsciousCore|conf=|EVC=|drive=|id=desire-/)
+  assert.doesNotMatch(dispatchContent, /Intention:|Reason:|SubconsciousCore|conf=|EVC=|drive=|id=desire-/)
 
-  const legacyInner = formatAutonomyInnerDialogueContent({
+  const legacyDispatch = formatAutonomyDispatchSummary({
     instruction: 'Pursue cue-recalled desire "Investigate Scattered Boxes in Attic" (id=desire-1796596450335-56021bfa1066, status=planning) triggered by Cue resonance (58%) via car.',
     reason: 'SubconsciousCore escalate_embodied_loop (conf=87.3%, EVC=0.81, drive=desire_pursuit) (cue-recalled desire: "Investigate Scattered Boxes in Attic", status=planning)',
   })
   assert.equal(
-    legacyInner,
+    legacyDispatch,
     'Pursue cue-recalled desire "Investigate Scattered Boxes in Attic" after noticing car.',
   )
 
-  const humanReasonInner = formatAutonomyInnerDialogueContent({
+  const humanReasonDispatch = formatAutonomyDispatchSummary({
     instruction: 'Reflect warmly on recent experiences.',
     reason: 'Quiet moment fits companion reflection.',
   })
   assert.equal(
-    humanReasonInner,
+    humanReasonDispatch,
     'Reflect warmly on recent experiences. Quiet moment fits companion reflection.',
   )
 })
@@ -1946,7 +1982,10 @@ test('Agency approval boundary: unapproved cue-recalled desires never dispatch r
     desireId: planningCue.desireId,
     operation: 'plan',
   })
-  assert.match(reroutedPlan.assessment.selected[0]?.instruction ?? '', /Plan desire "Investigate Scattered Boxes in Attic"/i)
+  assert.match(
+    reroutedPlan.assessment.selected[0]?.instruction ?? '',
+    /desire "Investigate Scattered Boxes in Attic" ready for planning/i,
+  )
 
   // 2. When `desire-agent` is already gated (`saturated_unchanged_evidence`), hold instead of looping `robot-autonomy-executor`
   const heldAfterDesireRan = await salienceGovernorNode.execute!(
@@ -2034,7 +2073,7 @@ test('Agency approval boundary: unapproved cue-recalled desires never dispatch r
     {},
   )
   assert.equal(spatialWithUnapproved.assessment.selected[0]?.operationId, 'robot-autonomy-executor')
-  assert.doesNotMatch(spatialWithUnapproved.assessment.selected[0]?.instruction ?? '', /Pursue cue-recalled desire/i)
+  assert.doesNotMatch(spatialWithUnapproved.assessment.selected[0]?.instruction ?? '', /approved cue-recalled desire|Investigate Scattered Boxes/i)
   assert.deepEqual(spatialWithUnapproved.salience.cueRecalledDesires, [])
 
   // 5. `status: "approved"` cue-recalled desire with `drive=desire_pursuit` dispatches `robot-autonomy-executor` cleanly
@@ -2067,7 +2106,7 @@ test('Agency approval boundary: unapproved cue-recalled desires never dispatch r
   assert.equal(approvedOut.assessment.selected[0]?.operationId, 'robot-autonomy-executor')
   assert.equal(
     approvedOut.assessment.selected[0]?.instruction,
-    'Pursue cue-recalled desire "Check pet water bowl in kitchen" after noticing water bowl.',
+    'Internal attention shift (drive: desire_pursuit; focus: approved cue-recalled desire "Check pet water bowl in kitchen" cued by water bowl; affect: balanced; recent context: no active dialogue thread).',
   )
   assert.equal(approvedOut.salience.cueRecalledDesires?.[0]?.desireId, approvedCue.desireId)
 
@@ -2323,7 +2362,7 @@ test('Agency approval boundary: unapproved cue-recalled desires never dispatch r
       steerableExecutionIds: [],
       cueRecalledDesires: approvedTick.cueRecalledDesires,
     })
-    assert.match(approvedBrief.instruction, /Pursue cue-recalled desire "Wash the dirty dishes in the sink"/i)
+    assert.match(approvedBrief.instruction, /approved cue-recalled desire "Wash the dirty dishes in the sink"/i)
   } finally {
     const queue = getQueueManager()
     for (const id of enqueuedReflexTaskIds) {
@@ -2603,7 +2642,7 @@ test('Enrichment brief bindings, cross-path activity attribution, homeostatic wo
   })
   assert.equal(
     daydreamBrief.instruction,
-    'Drift through a calm waking daydream connecting recent impressions with episodic memories.',
+    'Internal attention shift (drive: waking_daydream; focus: waking daydream imagery across recent impressions and memories; affect: steady baseline; recent context: no active dialogue thread).',
   )
   const innerCuriosityBrief = buildGroundedSalienceBrief({
     operationId: 'inner-curiosity',
@@ -2616,7 +2655,7 @@ test('Enrichment brief bindings, cross-path activity attribution, homeostatic wo
   })
   assert.equal(
     innerCuriosityBrief.instruction,
-    'Explore one genuine self-directed question in private inner dialogue grounded in recent observations and saved memories.',
+    'Internal attention shift (drive: curiosity_question; focus: self-directed epistemic inquiry across recent observations and memories; affect: steady baseline; recent context: no active dialogue thread).',
   )
   assert.equal(
     isOperationalStatusSummaryText(`Intention: ${innerCuriosityBrief.instruction} Reason: Semi-Auto 100%`),

@@ -195,7 +195,7 @@ test('shared graph accepts a new human turn directly into the native tool loop w
   assert.deepEqual(await simulate({ action: true, response: true, human: true }), ['reasoning-0', 'reasoning-1', 'tts', 'deliver-reply', 'status-out'])
 })
 
-test('Active Operator graph runs zero-LLM Salience Governor assessment, dispatches selected work, logs inner dialogue, and speaks thinking aloud', async () => {
+test('Active Operator graph runs zero-LLM Salience Governor assessment, dispatches selected work, and records dispatches solely in system_buffer', async () => {
   const controller = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/robot-autonomy-controller-mode.json', import.meta.url), 'utf8'))
   assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'model_router').length, 0,
     'Active Operator controller must run zero selector LLMs')
@@ -204,6 +204,9 @@ test('Active Operator graph runs zero-LLM Salience Governor assessment, dispatch
   assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'workflow_call').length, 0)
   assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'salience_governor').length, 1)
   assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'active_operator_dispatch').length, 1)
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'system_buffer').length, 1)
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'inner_dialogue_buffer').length, 0)
+  assert.equal(controller.nodes.filter((node: any) => node.data.nodeType === 'tts').length, 0)
 
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
   fs.mkdirSync(path.join(root, 'brain/agents/reflector'), { recursive: true })
@@ -219,8 +222,7 @@ test('Active Operator graph runs zero-LLM Salience Governor assessment, dispatch
   const { getProfilePaths } = await import('../../path-builder.js')
   const order: string[] = []
   const dispatched: any[] = []
-  let savedEntries: any[] = []
-  const spokenInner: string[] = []
+  let recordedSystemEvents: any[] = []
   const previousFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
     assert.match(String(url), /unified-queue|work-coordinator\/enqueue/)
@@ -235,21 +237,14 @@ test('Active Operator graph runs zero-LLM Salience Governor assessment, dispatch
     environment_bridge_input: async () => ({ observation, sessionId: observation.sessionId, isTriggeringObservation: false, bridgeSummary: null }),
     active_desires: async () => { order.push('desires'); return { desires: [{ id: 'd-1', title: 'Explore bookshelf', status: 'active' }] } },
     conversation_history: async (_inputs, _context, props) => ({ mode: props?.mode ?? 'conversation', history: [] }),
-    inner_dialogue_buffer: async inputs => {
-      order.push('inner-buffer')
-      const entry = inputs.entries?.[0]
+    system_buffer: async inputs => {
+      order.push('system-buffer')
+      recordedSystemEvents = inputs.events ?? []
+      const entry = recordedSystemEvents[0]
       assert.ok(entry?.content?.includes('Reflect warmly on recent experiences.'))
-      return { saved: true, savedCount: 1, text: entry.content, entries: [entry] }
-    },
-    inner_dialogue_saver: async inputs => {
-      order.push('inner-saver')
-      savedEntries = inputs.entries
-      return { saved: true, savedCount: savedEntries.length }
-    },
-    tts: async inputs => {
-      order.push('tts-thinking')
-      spokenInner.push(String(inputs.innerDialogue || ''))
-      return { queued: true, itemId: 'tts-inner-1' }
+      assert.equal(entry?.meta?.source, 'robot-autonomy-controller')
+      assert.equal(entry?.meta?.type, 'autonomy_dispatch')
+      return { saved: true, persisted: true, skipped: false, savedCount: recordedSystemEvents.length, text: entry.content, entries: recordedSystemEvents, bufferPath: '' }
     },
   }
   const originals = new Map<string, NodeExecutor>()
@@ -282,18 +277,14 @@ test('Active Operator graph runs zero-LLM Salience Governor assessment, dispatch
         },
       })
       assert.equal(result.status, 'completed', result.error?.stack)
-      assert.ok(order.includes('inner-buffer'))
-      assert.ok(order.includes('inner-saver'))
-      assert.ok(order.includes('tts-thinking'))
+      assert.ok(order.includes('system-buffer'))
       assert.equal(dispatched.length, 1)
       assert.equal(dispatched[0].input.agentId, 'reflector')
       const assessment = result.nodes.get('salience-governor')?.outputs?.assessment
       const reflUpdate = assessment.updates.find((u: any) => u.operationId === 'reflector')
       assert.equal(reflUpdate.activation, 100)
       assert.equal(assessment.levels.reflector.activation, 0, 'Triggered Semi operation resets to 0')
-      assert.equal(savedEntries.length, 1)
-      assert.equal(spokenInner.length, 1)
-      assert.ok(spokenInner[0].includes('Reflect warmly on recent experiences.'))
+      assert.equal(recordedSystemEvents.length, 1)
     })
   } finally {
     globalThis.fetch = previousFetch

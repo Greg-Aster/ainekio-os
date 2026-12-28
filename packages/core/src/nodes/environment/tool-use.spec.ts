@@ -2075,7 +2075,7 @@ test('standing-hold guard on move_body(stop), spatial-search MoGe-2 depth warmin
   assert.equal(approachGoal?.target?.trackId, '0e7737:21')
 })
 
-test('C10: robot-autonomy-controller mutes tts-thinking-out, inspect_frame retains exact frame for target_point approach, and stalled locomotion marks snagged sector obstructed', async () => {
+test('C10: robot-autonomy-controller routes dispatches exclusively to system_buffer, inspect_frame retains exact frame for target_point approach, and stalled locomotion marks snagged sector obstructed', async () => {
   const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
   const {
     applyObstructedSectorsToSpatialCuriosity,
@@ -2083,16 +2083,31 @@ test('C10: robot-autonomy-controller mutes tts-thinking-out, inspect_frame retai
   } = await import('./embodied-tool-wait.node.js')
   const { recordEnvironmentObservation, setEnvironmentBridgeEnabled } = await import('../../environment-interface/store.js')
 
-  // 1. robot-autonomy-controller-mode.json mutes tts-thinking-out while keeping node & edges intact
+  // 1. robot-autonomy-controller-mode.json routes operational dispatches solely to system_buffer (zero inner_dialogue_buffer or tts)
   const autonomyGraph = JSON.parse(
     fs.readFileSync(path.join(repo, 'etc/cognitive-graphs/robot-autonomy-controller-mode.json'), 'utf8'),
   )
-  const thinkingTtsNode = autonomyGraph.nodes.find((n: any) => n.id === 'tts-thinking-out')
-  assert.ok(thinkingTtsNode, 'tts-thinking-out node must remain present')
-  assert.equal(thinkingTtsNode.data?.properties?.muted, true, 'tts-thinking-out must have muted: true')
+  const systemOutNode = autonomyGraph.nodes.find((n: any) => n.id === 'autonomy-system-output')
+  assert.ok(systemOutNode, 'autonomy-system-output system_buffer node must be present')
+  assert.equal(systemOutNode.data?.nodeType, 'system_buffer')
+  assert.equal(
+    autonomyGraph.nodes.some((n: any) =>
+      n.data?.nodeType === 'tts'
+      || n.data?.nodeType === 'inner_dialogue_buffer'
+      || n.data?.nodeType === 'inner_dialogue_saver'
+    ),
+    false,
+    'robot-autonomy-controller-mode.json must not route operational dispatches to inner_dialogue_buffer, inner_dialogue_saver, or tts',
+  )
   assert.ok(
-    autonomyGraph.edges.some((e: any) => e.target === 'tts-thinking-out' && e.targetHandle === 'innerDialogue'),
-    'tts-thinking-out edges must remain intact',
+    autonomyGraph.edges.some(
+      (e: any) =>
+        e.source === 'activation-dispatch'
+        && e.sourceHandle === 'systemEvents'
+        && e.target === 'autonomy-system-output'
+        && e.targetHandle === 'events',
+    ),
+    'activation-dispatch.systemEvents must wire into autonomy-system-output.events',
   )
 
   // 2. Non-motion sense_environment(inspect_frame=true) retains exact frame for next turn move_body(approach, target_point)

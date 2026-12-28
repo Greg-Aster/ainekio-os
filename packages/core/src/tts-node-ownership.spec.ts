@@ -399,9 +399,32 @@ for (const graphFile of canonicalGraphFiles) {
   }
 }
 assert.ok(
-  verifiedInnerTtsCount >= 6,
-  `Expected at least 6 canonical inner TTS Output nodes (found ${verifiedInnerTtsCount})`,
+  verifiedInnerTtsCount >= 5,
+  `Expected at least 5 canonical inner TTS Output nodes across genuine first-person thought graphs (found ${verifiedInnerTtsCount})`,
 );
+for (const operationalGraphFile of [
+  'robot-autonomy-controller-mode.json',
+  'desire-planner.json',
+  'desire-executor.json',
+]) {
+  const opGraph = JSON.parse(read(path.join('etc/cognitive-graphs', operationalGraphFile))) as {
+    nodes?: Array<{ id: string; data?: { nodeType?: string } }>;
+  };
+  const opNodes = opGraph.nodes ?? [];
+  assert.ok(
+    opNodes.some(node => node.data?.nodeType === 'system_buffer'),
+    `${operationalGraphFile} must route operational telemetry to system_buffer`,
+  );
+  assert.equal(
+    opNodes.some(node =>
+      node.data?.nodeType === 'tts'
+      || node.data?.nodeType === 'inner_dialogue_buffer'
+      || node.data?.nodeType === 'inner_dialogue_saver'
+    ),
+    false,
+    `${operationalGraphFile} must not write operational dispatches/status to inner_dialogue_buffer, inner_dialogue_saver, or tts`,
+  );
+}
 assert.ok(
   verifiedConversationTtsCount >= 5,
   `Expected at least 5 canonical conversation TTS Output nodes (found ${verifiedConversationTtsCount})`,

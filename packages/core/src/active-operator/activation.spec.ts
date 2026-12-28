@@ -178,8 +178,12 @@ test('Semi admits multiple selected jobs independently; mode changes are applied
   const result = await activeOperatorDispatchNode.execute({ assessment, availableTasks: tasks }, context, {})
   assert.deepEqual(calls.map(effect => effect.payload.input.agentId), ['daydreamer', 'curiosity'])
   assert.ok(calls.every(effect => effect.payload.executionScope === 'independent'))
-  assert.equal(result.innerEntries.length, 2)
-  assert.ok(result.innerEntries.every((entry: any) => entry.meta.source === 'autonomy'))
+  assert.equal(result.systemEvents.length, 2)
+  assert.ok(result.systemEvents.every((entry: any) =>
+    entry.role === 'system'
+    && entry.meta.source === 'robot-autonomy-controller'
+    && entry.meta.type === 'autonomy_dispatch'
+  ))
   assert.equal(result.requests[0].input.graphContext.taskBrief, JSON.stringify(result.requests[0].input.plannerDecision))
   saveActiveOperatorConfig({ autonomyMode: 'reactive', semiAssessmentMinutes: 5 })
   const dormant = await activeOperatorDispatchNode.execute({ assessment, availableTasks: tasks }, context, {})

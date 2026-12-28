@@ -300,7 +300,7 @@ test('planning admission consumes graph-owned feasibility and clarification tran
   }
 });
 
-test('review graph evaluation requires reflection persistence, uses verdict owner directly, and preserves archived status (H2)', () => {
+test('review graph evaluation requires system-buffer status persistence, uses verdict owner directly, and preserves archived status (H2)', () => {
   assert.equal(
     fs.existsSync(path.join(ROOT, 'packages/core/src/nodes/agency/desire-plan-review-recorder.node.ts')),
     false,
@@ -320,8 +320,7 @@ test('review graph evaluation requires reflection persistence, uses verdict owne
       autoApprove: true,
       reasoning: 'Aligned and safe.',
     },
-    inner_dialogue_buffer: { saved: true, persisted: true, savedCount: 1, text: 'Aligned and safe.' },
-    inner_dialogue_saver: { success: true, saved: true, savedCount: 1 },
+    system_buffer: { saved: true, persisted: true, savedCount: 1, text: 'Aligned and safe.' },
     desire_plan_review_transition: { success: true, desire: reviewed, action: 'auto_approved' },
   })).action, 'auto_approved');
 
@@ -334,8 +333,7 @@ test('review graph evaluation requires reflection persistence, uses verdict owne
       autoApprove: true,
       reasoning: 'Aligned and safe.',
     },
-    inner_dialogue_buffer: { saved: true, persisted: true, savedCount: 1, text: 'Aligned and safe.' },
-    inner_dialogue_saver: { success: true, saved: true, savedCount: 1 },
+    system_buffer: { saved: true, persisted: true, savedCount: 1, text: 'Aligned and safe.' },
     desire_plan_review_transition: { success: true, desire: archived, action: 'archived' },
   })).action, 'archived');
 
@@ -347,10 +345,9 @@ test('review graph evaluation requires reflection persistence, uses verdict owne
       autoApprove: false,
       reasoning: 'Needs approval.',
     },
-    inner_dialogue_buffer: { saved: true, persisted: true, savedCount: 1, text: 'Needs approval.' },
-    inner_dialogue_saver: { success: false, saved: false, savedCount: 0 },
+    system_buffer: { saved: false, persisted: false, savedCount: 0, reason: 'buffer unavailable' },
     desire_plan_review_transition: { success: false },
-  })), /Persona Memory persistence failed/);
+  })), /system-buffer persistence failed: buffer unavailable/);
 });
 
 test('feasibility parser fails closed on missing or malformed model decisions', () => {

@@ -320,3 +320,72 @@ test('prunes overnight dream residue older than 18h and daydream residue older t
     inner.splice(0, inner.length, ...origInner)
   }
 })
+
+test('mode: inner filters legacy controller dispatches and agency operational rows via isMeaningfulInnerThought', async () => {
+  const origInner = [...inner]
+  try {
+    inner.splice(
+      0,
+      inner.length,
+      {
+        role: 'reflection',
+        content: 'Full Auto curiosity wakeup: choose a meaningful autonomous activity based on SpatialCuriosity, desires, and enabled agents.',
+        timestamp: '2026-12-28T03:23:20.000Z',
+        meta: {
+          source: 'autonomy',
+          dialogueSource: 'robot-autonomy-controller',
+          agentId: 'robot-autonomy-controller',
+          tags: ['autonomy', 'autonomy-intention', 'inner'],
+        },
+      } as any,
+      {
+        role: 'reflection',
+        content: 'Internal attention shift (drive: spatial_exploration; focus: 2 unexplored nearby sectors; affect: steady baseline; recent context: quiet for 60s).',
+        timestamp: '2026-12-28T03:23:30.000Z',
+        meta: {},
+      } as any,
+      {
+        role: 'reflection',
+        content: 'Aligned and safe plan review summary.',
+        timestamp: '2026-12-28T03:23:40.000Z',
+        meta: {
+          dialogueSource: 'desire-planner',
+          tags: ['agency', 'review', 'inner'],
+        },
+      } as any,
+      {
+        role: 'thought',
+        content: 'I noticed Greg smiling near the desk and felt quietly glad to keep him company.',
+        timestamp: '2026-12-28T03:23:50.000Z',
+        meta: {
+          dialogueSource: 'environment-mode',
+          tags: ['environment-mode', 'inner'],
+        },
+      } as any,
+      {
+        role: 'reflection',
+        content: 'I wonder how the morning light changes the floor shadows across the room.',
+        timestamp: '2026-12-28T03:24:00.000Z',
+        meta: {
+          dialogueSource: 'reflector',
+          tags: ['reflection', 'inner'],
+        },
+      } as any,
+    )
+
+    const result = await ConversationHistoryNode.execute(
+      {},
+      { username: 'fixture' },
+      { mode: 'inner', limit: 10, includeInnerDialogue: false },
+    )
+    assert.deepEqual(
+      result.history.map((m: any) => m.content),
+      [
+        'I noticed Greg smiling near the desk and felt quietly glad to keep him company.',
+        'I wonder how the morning light changes the floor shadows across the room.',
+      ],
+    )
+  } finally {
+    inner.splice(0, inner.length, ...origInner)
+  }
+})

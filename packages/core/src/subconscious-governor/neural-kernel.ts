@@ -2033,7 +2033,35 @@ export class SubconsciousCoreModel {
     const cueEnt = cueEntIdx !== null ? tokens.sceneEntities[cueEntIdx] : undefined;
 
     let deltaSummary: string | null = null;
-    if (objAction !== 'maintain') {
+    if (objAction === 'steer_with_delta') {
+      const steerDeltas: string[] = [];
+      if (cueEnt) {
+        const locParts: string[] = [];
+        if (Number.isFinite(cueEnt.bearingDeg)) locParts.push(`${Number(cueEnt.bearingDeg.toFixed(1))}°`);
+        if (typeof cueEnt.rangeMeters === 'number' && Number.isFinite(cueEnt.rangeMeters)) {
+          locParts.push(`(${Number(cueEnt.rangeMeters.toFixed(2))}m)`);
+        }
+        const locSuffix = locParts.length > 0 ? ` at ${locParts.join(' ')}` : '';
+        if (cueEnt.personName) {
+          if (cueEnt.justAppeared && cueEnt.personName !== targetPersonName) {
+            steerDeltas.push(`${cueEnt.personName} entered camera view${locSuffix}`);
+          }
+        } else if (cueEnt.justAppeared && cueEnt.label && !/^sector_\d+/i.test(cueEnt.label)) {
+          steerDeltas.push(`newly observed ${cueEnt.label}${locSuffix}`);
+        }
+      }
+      if (parallelReflex.motionModulation.attentiveYield) {
+        steerDeltas.push('attentive yield active');
+      }
+      if ((tokens.bodyAndCompute.scalars[11] ?? 0) >= 0.5) {
+        steerDeltas.push('servo stall or posture resistance detected');
+      }
+      const centerClearanceMeters = (tokens.bodyAndCompute.scalars[14] ?? 1) * 4.0;
+      if ((tokens.bodyAndCompute.moving || tokens.bodyAndCompute.walking) && centerClearanceMeters < 0.45) {
+        steerDeltas.push(`forward obstacle clearance ${centerClearanceMeters.toFixed(2)}m`);
+      }
+      deltaSummary = steerDeltas.length > 0 ? `${steerDeltas.join('; ')}.` : null;
+    } else if (objAction !== 'maintain') {
       const objLabel = targetObjTok?.title ?? 'active objective';
       const cueLabel = cueEnt ? (cueEnt.personName ?? cueEnt.label) : null;
       deltaSummary = cueLabel

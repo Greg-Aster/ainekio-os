@@ -112,23 +112,15 @@ export function evaluateDesireExecutionGraph(graphResult: GraphExecutionState): 
     throw new Error('Desire Executor did not produce a typed execution result');
   }
 
-  const innerOutputs = requireGraphNodeOutput(graphResult, 'inner_dialogue_buffer');
-  if (innerOutputs.saved !== true || innerOutputs.persisted !== true) {
+  const systemOutputs = requireGraphNodeOutput(graphResult, 'system_buffer');
+  if (systemOutputs.saved !== true || systemOutputs.persisted !== true) {
     throw new Error(
-      `Execution inner-dialogue persistence failed: ${innerOutputs.error || innerOutputs.reason || 'not saved'}`,
+      `Execution system-buffer persistence failed: ${systemOutputs.error || systemOutputs.reason || 'not saved'}`,
     );
   }
-  const admittedCount = Number(innerOutputs.savedCount);
+  const admittedCount = Number(systemOutputs.savedCount);
   if (!Number.isInteger(admittedCount) || admittedCount < 1) {
-    throw new Error('Execution inner-dialogue buffer did not confirm an admitted summary');
-  }
-
-  const memoryOutputs = requireGraphNodeOutput(graphResult, 'inner_dialogue_saver');
-  if (memoryOutputs.saved !== true || memoryOutputs.success !== true
-      || memoryOutputs.savedCount !== admittedCount) {
-    throw new Error(
-      `Execution Persona Memory persistence failed: expected ${admittedCount} saved entry or entries, received ${Number(memoryOutputs.savedCount) || 0}`,
-    );
+    throw new Error('Execution system buffer did not confirm an admitted summary');
   }
 
   return { success, graphCompleted: true, execution, error };
@@ -271,23 +263,15 @@ export function evaluateDesireOutcomeReviewGraph(
     throw new Error('Desire Outcome Reviewer graph did not produce a durable Agency transition');
   }
 
-  const innerOutputs = requireGraphNodeOutput(graphResult, 'inner_dialogue_buffer');
-  if (innerOutputs.saved !== true || innerOutputs.persisted !== true) {
+  const systemOutputs = requireGraphNodeOutput(graphResult, 'system_buffer');
+  if (systemOutputs.saved !== true || systemOutputs.persisted !== true) {
     throw new Error(
-      `Desire outcome Inner Dialogue Buffer persistence failed: ${innerOutputs.error || innerOutputs.reason || 'not saved'}`,
+      `Desire outcome System Buffer persistence failed: ${systemOutputs.error || systemOutputs.reason || 'not saved'}`,
     );
   }
-  const admittedCount = Number(innerOutputs.savedCount);
+  const admittedCount = Number(systemOutputs.savedCount);
   if (!Number.isInteger(admittedCount) || admittedCount < 1) {
-    throw new Error('Desire outcome Inner Dialogue Buffer did not confirm an admitted summary');
-  }
-
-  const memoryOutputs = requireGraphNodeOutput(graphResult, 'inner_dialogue_saver');
-  if (memoryOutputs.saved !== true || memoryOutputs.success !== true
-    || memoryOutputs.savedCount !== admittedCount) {
-    throw new Error(
-      `Desire outcome Persona Memory persistence failed: expected ${admittedCount} saved entry or entries, received ${Number(memoryOutputs.savedCount) || 0}`,
-    );
+    throw new Error('Desire outcome System Buffer did not confirm an admitted summary');
   }
 
   return {

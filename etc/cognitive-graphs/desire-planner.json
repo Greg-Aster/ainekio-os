@@ -198,33 +198,22 @@
       "type": "outputNode",
       "position": { "x": 2330, "y": 160 },
       "data": {
-        "label": "Admit Review Reflection",
-        "nodeType": "inner_dialogue_buffer",
+        "label": "Record Review Status",
+        "nodeType": "system_buffer",
         "properties": {
-          "tags": ["agency", "review", "inner"],
-          "dialogueSource": "desire-planner",
-          "role": "reflection"
+          "source": "desire-planner",
+          "eventType": "desire_plan_review",
+          "severity": "info",
+          "tags": ["agency", "review", "system"]
         }
       },
       "width": 220,
       "height": 80
     },
     {
-      "id": "memory",
-      "type": "genericNode",
-      "position": { "x": 2600, "y": 160 },
-      "data": {
-        "label": "Save Review Reflection",
-        "nodeType": "inner_dialogue_saver",
-        "properties": { "tags": ["agency", "review", "inner"] }
-      },
-      "width": 210,
-      "height": 80
-    },
-    {
       "id": "transition",
       "type": "agencyNode",
-      "position": { "x": 2860, "y": 260 },
+      "position": { "x": 2620, "y": 260 },
       "data": {
         "label": "Apply Plan Review",
         "nodeType": "desire_plan_review_transition",
@@ -266,10 +255,9 @@
     { "id": "e-review-safety-verdict-safety", "source": "review", "target": "verdict", "sourceHandle": "safetyReview", "targetHandle": "safetyReview" },
     { "id": "e-3-trustLevel-verdict-trustLevel", "source": "3", "target": "verdict", "sourceHandle": "trustLevel", "targetHandle": "trustLevel" },
     { "id": "e-verdict-reasoning-buffer-text", "source": "verdict", "target": "buffer", "sourceHandle": "reasoning", "targetHandle": "text" },
-    { "id": "e-buffer-entries-memory-entries", "source": "buffer", "target": "memory", "sourceHandle": "entries", "targetHandle": "entries" },
     { "id": "e-review-desire-transition-desire", "source": "review", "target": "transition", "sourceHandle": "desire", "targetHandle": "desire" },
     { "id": "e-verdict-review-transition-review", "source": "verdict", "target": "transition", "sourceHandle": "review", "targetHandle": "review" },
     { "id": "e-verdict-autoApprove-transition-autoApprove", "source": "verdict", "target": "transition", "sourceHandle": "autoApprove", "targetHandle": "autoApprove" },
-    { "id": "e-memory-savedCount-transition-memoryReceipt", "source": "memory", "target": "transition", "sourceHandle": "savedCount", "targetHandle": "memoryReceipt" }
+    { "id": "e-buffer-savedCount-transition-memoryReceipt", "source": "buffer", "target": "transition", "sourceHandle": "savedCount", "targetHandle": "memoryReceipt" }
   ]
 }

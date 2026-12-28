@@ -13,7 +13,7 @@ const execute: NodeExecutor = async (inputs, context) => {
     throw new Error('Plan Review Transition requires desire, review, and autoApprove inputs')
   }
   if (!Number.isInteger(memoryReceipt) || Number(memoryReceipt) < 1) {
-    throw new Error('Plan Review Transition requires a durable inner-dialogue memory receipt')
+    throw new Error('Plan Review Transition requires a durable system-buffer persistence receipt')
   }
   if (!username) throw new Error('Plan Review Transition requires a profile username')
 
@@ -36,7 +36,7 @@ export const DesirePlanReviewTransitionNode: NodeDefinition = defineNode({
     { name: 'desire', type: 'object', description: 'Reviewing desire with a persisted plan' },
     { name: 'review', type: 'object', description: 'Validated plan review' },
     { name: 'autoApprove', type: 'boolean', description: 'Active policy auto-approval decision' },
-    { name: 'memoryReceipt', type: 'number', description: 'Saved inner-dialogue entry count used as a persistence gate' },
+    { name: 'memoryReceipt', type: 'number', description: 'Saved system-buffer entry count used as a persistence gate' },
   ],
   outputs: [
     { name: 'success', type: 'boolean', description: 'Whether the review transition was persisted' },

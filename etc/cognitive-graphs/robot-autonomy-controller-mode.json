@@ -149,7 +149,7 @@
       }
     },
     {
-      "id": "autonomy-inner-output",
+      "id": "autonomy-system-output",
       "type": "outputNode",
       "position": {
         "x": 1380,
@@ -157,73 +157,22 @@
       },
       "width": 280,
       "data": {
-        "label": "Inner Dialogue: Autonomy Intention",
-        "nodeType": "inner_dialogue_buffer",
-        "properties": {
-          "tags": [
-            "autonomy",
-            "autonomy-intention",
-            "inner"
-          ],
-          "role": "reflection"
-        },
-        "activation": {
-          "mode": "required-inputs",
-          "requiredInputs": [
-            "entries"
-          ]
-        }
-      }
-    },
-    {
-      "id": "autonomy-intention-memory",
-      "type": "outputNode",
-      "position": {
-        "x": 1780,
-        "y": 340
-      },
-      "width": 280,
-      "data": {
-        "label": "Memory: Autonomy Intention",
-        "nodeType": "inner_dialogue_saver",
-        "properties": {
-          "tags": [
-            "autonomy",
-            "autonomy-intention",
-            "inner"
-          ],
-          "roles": [
-            "reflection"
-          ]
-        },
-        "activation": {
-          "mode": "required-inputs",
-          "requiredInputs": [
-            "entries"
-          ]
-        }
-      }
-    },
-    {
-      "id": "tts-thinking-out",
-      "type": "outputNode",
-      "position": {
-        "x": 1780,
-        "y": 580
-      },
-      "width": 280,
-      "data": {
-        "label": "Thinking Aloud TTS Output (Dev)",
-        "nodeType": "tts",
+        "label": "System Buffer: Autonomy Dispatch",
+        "nodeType": "system_buffer",
         "properties": {
           "source": "robot-autonomy-controller",
-          "defaultMode": "inner",
-          "muted": true
+          "eventType": "autonomy_dispatch",
+          "severity": "info",
+          "tags": [
+            "autonomy",
+            "autonomy-dispatch",
+            "system"
+          ]
         },
         "activation": {
           "mode": "required-inputs",
           "requiredInputs": [
-            "innerDialogue"
+            "events"
           ]
         }
       }
@@ -396,51 +345,14 @@
       }
     },
     {
-      "id": "e-dispatch-inner-output",
+      "id": "e-dispatch-system-output",
       "source": "activation-dispatch",
-      "sourceHandle": "innerEntries",
-      "target": "autonomy-inner-output",
-      "targetHandle": "entries",
+      "sourceHandle": "systemEvents",
+      "target": "autonomy-system-output",
+      "targetHandle": "events",
       "type": "default",
       "data": {
         "type": "array"
-      }
-    },
-    {
-      "id": "e-inner-output-memory",
-      "source": "autonomy-inner-output",
-      "sourceHandle": "entries",
-      "target": "autonomy-intention-memory",
-      "targetHandle": "entries",
-      "type": "default",
-      "data": {
-        "type": "array"
-      }
-    },
-    {
-      "id": "e-inner-output-tts",
-      "source": "autonomy-inner-output",
-      "sourceHandle": "text",
-      "target": "tts-thinking-out",
-      "targetHandle": "innerDialogue",
-      "type": "default",
-      "data": {
-        "type": "string",
-        "when": {
-          "output": "text",
-          "notEquals": ""
-        }
-      }
-    },
-    {
-      "id": "e-observation-session-tts",
-      "source": "observation",
-      "sourceHandle": "sessionId",
-      "target": "tts-thinking-out",
-      "targetHandle": "sessionId",
-      "type": "default",
-      "data": {
-        "type": "string"
       }
     }
   ]

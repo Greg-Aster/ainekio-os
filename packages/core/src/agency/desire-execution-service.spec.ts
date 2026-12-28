@@ -85,12 +85,11 @@ function completedExecution(): DesireExecution {
 }
 
 function completedGraphState(
-  overrides: Partial<Record<'desire_executor' | 'inner_dialogue_buffer' | 'inner_dialogue_saver', Record<string, unknown>>> = {},
+  overrides: Partial<Record<'desire_executor' | 'system_buffer', Record<string, unknown>>> = {},
 ): GraphExecutionState {
   const outputs = {
     desire_executor: { success: true, execution: completedExecution() },
-    inner_dialogue_buffer: { saved: true, persisted: true, savedCount: 1 },
-    inner_dialogue_saver: { success: true, saved: true, savedCount: 1 },
+    system_buffer: { saved: true, persisted: true, savedCount: 1 },
     ...overrides,
   }
   return {
@@ -141,7 +140,7 @@ test('desire graph context preserves authenticated identity and Agent mode', asy
   )
 })
 
-test('desire graph completion requires both inner-dialogue persistence owners', () => {
+test('desire graph completion requires system-buffer status persistence', () => {
   assert.deepEqual(evaluateDesireExecutionGraph(completedGraphState()), {
     success: true,
     graphCompleted: true,
@@ -150,15 +149,15 @@ test('desire graph completion requires both inner-dialogue persistence owners', 
   })
   assert.throws(
     () => evaluateDesireExecutionGraph(completedGraphState({
-      inner_dialogue_buffer: { saved: false, persisted: false, reason: 'buffer unavailable' },
+      system_buffer: { saved: false, persisted: false, reason: 'buffer unavailable' },
     })),
-    /inner-dialogue persistence failed: buffer unavailable/,
+    /system-buffer persistence failed: buffer unavailable/,
   )
   assert.throws(
     () => evaluateDesireExecutionGraph(completedGraphState({
-      inner_dialogue_saver: { success: true, saved: true, savedCount: 0 },
+      system_buffer: { saved: true, persisted: true, savedCount: 0 },
     })),
-    /Persona Memory persistence failed: expected 1 saved entry or entries, received 0/,
+    /system buffer did not confirm an admitted summary/,
   )
 })
 
@@ -555,19 +554,21 @@ test('desire executor graph and coordinator configuration have one valid finaliz
     && edge.sourceHandle === 'desire'
     && edge.target === 'prepare'
     && edge.targetHandle === 'desire'))
+  const systemBufferNode = graph.nodes.find((node: any) => node.id === '7')
+  assert.equal(systemBufferNode?.data?.nodeType, 'system_buffer')
+  assert.equal(nodeTypes.includes('inner_dialogue_buffer'), false)
+  assert.equal(nodeTypes.includes('inner_dialogue_saver'), false)
+  assert.equal(nodeTypes.includes('tts'), false)
   assert.ok(graph.edges.some((edge: any) =>
-    edge.source === '7'
-    && edge.sourceHandle === 'entries'
-    && edge.target === '9'
-    && edge.targetHandle === 'entries'))
-  const ttsNode = graph.nodes.find((node: any) => node.id === '8')
-  assert.equal(ttsNode?.data?.nodeType, 'tts')
-  assert.equal(ttsNode?.data?.properties?.defaultMode, 'inner')
+    edge.source === '3'
+    && edge.sourceHandle === 'summary'
+    && edge.target === '7'
+    && edge.targetHandle === 'text'))
   assert.ok(graph.edges.some((edge: any) =>
-    edge.source === '9'
-    && edge.sourceHandle === 'text'
-    && edge.target === '8'
-    && edge.targetHandle === 'innerDialogue'))
+    edge.source === 'apply-outcome'
+    && edge.sourceHandle === 'summary'
+    && edge.target === '7'
+    && edge.targetHandle === 'text'))
 
   const nodeById = new Map(graph.nodes.map((node: any) => [node.id, node]))
   for (const node of graph.nodes) {

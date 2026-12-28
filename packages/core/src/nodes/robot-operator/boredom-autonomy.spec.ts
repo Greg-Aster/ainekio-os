@@ -524,11 +524,12 @@ test('Active Operator autonomy controller graph runs zero-LLM Salience Governor 
     'conversation_history',
     'salience_governor',
     'active_operator_dispatch',
-    'inner_dialogue_buffer',
-    'inner_dialogue_saver',
-    'tts',
+    'system_buffer',
   ]) {
     assert.equal(nodeTypes.includes(required), true, `${required} must be visible in the Active Operator controller graph`);
+  }
+  for (const forbidden of ['inner_dialogue_buffer', 'inner_dialogue_saver', 'tts']) {
+    assert.equal(nodeTypes.includes(forbidden), false, `${forbidden} must not be present in the Active Operator controller graph`);
   }
   const configuredTasks = graph.nodes.find((node: any) => node.id === 'task-catalog')
     ?.data?.properties?.taskIds ?? [];
@@ -551,10 +552,10 @@ test('Active Operator autonomy controller graph runs zero-LLM Salience Governor 
     && edge.targetHandle === 'assessment'
   )));
   assert.ok(graph.edges.some((edge: any) => (
-    edge.source === 'autonomy-inner-output'
-    && edge.sourceHandle === 'text'
-    && edge.target === 'tts-thinking-out'
-    && edge.targetHandle === 'innerDialogue'
+    edge.source === 'activation-dispatch'
+    && edge.sourceHandle === 'systemEvents'
+    && edge.target === 'autonomy-system-output'
+    && edge.targetHandle === 'events'
   )));
 });
 

@@ -97,6 +97,98 @@ function extractNaturalCueLabel(cueSource: unknown): string | null {
   return cleaned || null
 }
 
+function formatLocationClause(bearingDeg?: number | null, rangeMeters?: number | null): string {
+  const parts: string[] = []
+  if (typeof bearingDeg === 'number' && Number.isFinite(bearingDeg)) parts.push(`bearing ${Number(bearingDeg.toFixed(0))}°`)
+  if (typeof rangeMeters === 'number' && Number.isFinite(rangeMeters)) parts.push(`${Number(rangeMeters.toFixed(2))}m`)
+  return parts.length > 0 ? `, ${parts.join(', ')}` : ''
+}
+
+function formatStationaryClause(secondsStationary?: number | null): string {
+  return typeof secondsStationary === 'number' && Number.isFinite(secondsStationary) && secondsStationary >= 1
+    ? `, stationary ${Math.round(secondsStationary)}s`
+    : ''
+}
+
+function summarizeAffectState(
+  foregroundMind: ForegroundMindState | null | undefined,
+  subconsciousSituation: SubconsciousSituationPacket | null | undefined,
+  evidence: SalienceLiveEvidenceSummary | null,
+): string {
+  const affect = subconsciousSituation?.affect ?? foregroundMind?.affect ?? null
+  const rawFacet = (subconsciousSituation?.activeFacet || foregroundMind?.activeFacet || evidence?.activeFacet || '').trim()
+  const facet = rawFacet && rawFacet !== 'default' ? rawFacet : ''
+  const traits: string[] = []
+  if (affect) {
+    if (affect.curiosityDrive >= 0.65) traits.push('curious')
+    if (affect.restlessness >= 0.55) traits.push('restless')
+    if (affect.socialWarmth >= 0.65) traits.push('socially warm')
+    if (affect.arousal >= 0.7) traits.push('alert')
+    else if (affect.arousal <= 0.3) traits.push('calm')
+    if (affect.valence <= -0.25) traits.push('subdued')
+    else if (affect.valence >= 0.55) traits.push('upbeat')
+    if (affect.cognitiveLoad >= 0.65) traits.push('focused load')
+    if (traits.length === 0) traits.push('balanced')
+  }
+  if (facet) traits.push(`${facet} facet`)
+  return traits.length > 0 ? traits.join(', ') : 'steady baseline'
+}
+
+function summarizeRecentContext(params: {
+  recentUserSnippet: string
+  recentInnerSnippet: string
+  secondsSinceHumanTurn?: number | null
+  activeInnerThread?: string | null
+}): string {
+  const parts: string[] = []
+  const sec = params.secondsSinceHumanTurn
+  const hasSec = typeof sec === 'number' && Number.isFinite(sec) && sec >= 0
+  if (params.recentUserSnippet) {
+    parts.push(`last human turn "${params.recentUserSnippet}"${hasSec ? ` (${Math.round(sec!)}s ago)` : ''}`)
+  }
+  const innerThread = params.recentInnerSnippet || trimSnippet(params.activeInnerThread, 100)
+  if (innerThread && !/^Internal attention shift\s*\(drive:/i.test(innerThread)) {
+    parts.push(`inner thread "${innerThread}"`)
+  }
+  if (parts.length > 0) return parts.join('; ')
+  return hasSec ? `quiet for ${Math.round(sec!)}s` : 'no active dialogue thread'
+}
+
+function resolveSpecificObjectAffordanceFocus(params: {
+  evidence: SalienceLiveEvidenceSummary | null
+  subconsciousSituation?: SubconsciousSituationPacket | null
+  dominantDrive?: string | null
+}): { focus: string; targetLabel: string; noveltyScore: number | null } | null {
+  const topAff = params.evidence?.topAffordance ?? null
+  if (
+    topAff?.target
+    && topAff.kind !== 'explore_sector'
+    && !/^sector_\d+/i.test(topAff.target.trim())
+    && (topAff.noveltyScore >= 0.35 || params.dominantDrive === 'object_inspection')
+  ) {
+    const targetLabel = topAff.target.trim()
+    const loc = formatLocationClause(topAff.bearingDeg, topAff.rangeMeters)
+    return { focus: `${targetLabel} (novelty ${topAff.noveltyScore.toFixed(2)}${loc})`, targetLabel, noveltyScore: topAff.noveltyScore }
+  }
+  const salientObject = params.subconsciousSituation?.salientEntities?.find(ent => {
+    const label = typeof ent?.label === 'string' ? ent.label.trim() : ''
+    if (!label || /^person(?::|$)/i.test(label) || label.toLowerCase() === 'person' || /^sector_\d+/i.test(label)) return false
+    return ent.novelty >= 0.35 || params.dominantDrive === 'object_inspection'
+  })
+  if (salientObject) {
+    const targetLabel = salientObject.label.trim()
+    const loc = formatLocationClause(salientObject.bearingDeg, salientObject.rangeMeters)
+    return { focus: `${targetLabel} (novelty ${salientObject.novelty.toFixed(2)}${loc})`, targetLabel, noveltyScore: salientObject.novelty }
+  }
+  if (params.dominantDrive === 'object_inspection' && Array.isArray(params.evidence?.visibleObjectLabels)) {
+    const visibleLabel = params.evidence.visibleObjectLabels
+      .map(label => (typeof label === 'string' ? label.trim() : ''))
+      .find(label => Boolean(label) && label.toLowerCase() !== 'person' && !/^sector_\d+/i.test(label))
+    if (visibleLabel) return { focus: `${visibleLabel} in camera view`, targetLabel: visibleLabel, noveltyScore: null }
+  }
+  return null
+}
+
 export function buildGroundedSalienceBrief(params: {
   operationId: string
   salienceReason: string
@@ -116,22 +208,9 @@ export function buildGroundedSalienceBrief(params: {
   nowMs?: number
 }): { instruction: string; reason: string; target: AutonomyTarget | null } {
   const {
-    operationId,
-    salienceReason,
-    evidence,
-    activeDesires,
-    conversationHistory,
-    innerHistory,
-    steerableExecutionIds,
-    overrideInstruction,
-    overrideTarget,
-    resumedObjective,
-    cueRecalledDesires,
-    foregroundMind,
-    subconsciousSituation,
-    dominantDrive: rawDominantDrive,
-    driveScores,
-    nowMs = Date.now(),
+    operationId, salienceReason, evidence, activeDesires, conversationHistory, innerHistory,
+    steerableExecutionIds, overrideInstruction, overrideTarget, resumedObjective, cueRecalledDesires,
+    foregroundMind, subconsciousSituation, dominantDrive: rawDominantDrive, driveScores, nowMs = Date.now(),
   } = params
 
   const explicitTarget = overrideTarget !== undefined ? overrideTarget : undefined
@@ -144,16 +223,33 @@ export function buildGroundedSalienceBrief(params: {
   const topApprovedCueDesire = allCueDesires.find(
     d => Boolean(d?.desireId) && resolveCueDesireStatus(d, activeDesires) === 'approved',
   ) ?? null
+  const dominantDrive = resolveDominantDrive({
+    dominantDrive: rawDominantDrive,
+    driveScores,
+    reason: subconsciousSituation?.reason || salienceReason,
+  })
+  const affectSummary = summarizeAffectState(foregroundMind, subconsciousSituation, evidence)
+  const recentContextSummary = summarizeRecentContext({
+    recentUserSnippet,
+    recentInnerSnippet,
+    secondsSinceHumanTurn: evidence?.secondsSinceHumanTurn,
+    activeInnerThread: subconsciousSituation?.activeInnerThread || foregroundMind?.activeInnerThread,
+  })
+  const stationaryClause = formatStationaryClause(evidence?.secondsStationary)
+  const shift = (drive: string, focus: string) =>
+    `Internal attention shift (drive: ${drive}; focus: ${focus}; affect: ${affectSummary}; recent context: ${recentContextSummary}).`
 
   if (operationId === 'robot-autonomy-executor') {
     if (resumedObjective) {
+      if (overrideInstruction?.trim()) {
+        return { instruction: overrideInstruction.trim(), reason: salienceReason, target: explicitTarget !== undefined ? explicitTarget : null }
+      }
       const nextHint = resumedObjective.nextHint?.trim()
-      const resumeInstruction = overrideInstruction?.trim()
-        || (nextHint
-          ? `Resume parked objective "${resumedObjective.objective}": ${nextHint}`
-          : `Resume parked objective: ${resumedObjective.objective}`)
+      const focus = nextHint
+        ? `parked objective "${resumedObjective.objective}" (${nextHint})`
+        : `parked objective "${resumedObjective.objective}"`
       return {
-        instruction: resumeInstruction,
+        instruction: shift(dominantDrive || 'goal_continuation', focus),
         reason: salienceReason,
         target: explicitTarget !== undefined ? explicitTarget : null,
       }
@@ -162,234 +258,203 @@ export function buildGroundedSalienceBrief(params: {
     const target: AutonomyTarget | null = explicitTarget !== undefined
       ? explicitTarget
       : (steerableExecutionIds.length > 0 ? { kind: 'execution', executionId: steerableExecutionIds[0]! } : null)
-    if (overrideInstruction && overrideInstruction.trim()) {
+    if (overrideInstruction?.trim()) {
       return { instruction: overrideInstruction.trim(), reason: salienceReason, target }
     }
     if (topApprovedCueDesire) {
       const cueLabel = extractNaturalCueLabel(topApprovedCueDesire.cueSource)
+      const focus = cueLabel
+        ? `approved cue-recalled desire "${topApprovedCueDesire.title}" cued by ${cueLabel}`
+        : `approved cue-recalled desire "${topApprovedCueDesire.title}"`
       return {
-        instruction: cueLabel
-          ? `Pursue cue-recalled desire "${topApprovedCueDesire.title}" after noticing ${cueLabel}.`
-          : `Pursue cue-recalled desire "${topApprovedCueDesire.title}".`,
+        instruction: shift(dominantDrive || 'desire_pursuit', focus),
         reason: `${salienceReason} (cue-recalled desire: "${topApprovedCueDesire.title}")`,
         target,
       }
     }
-    const curiosityWakeup = 'Full Auto curiosity wakeup: choose a meaningful autonomous activity based on SpatialCuriosity, desires, and enabled agents.'
-    const settledWakeup = 'Full Auto wakeup: all nearby sectors have been inspected recently; pick a meaningful mental or agent activity.'
-    const matchedName = evidence?.matchedPersonNames?.[0]
-      ?? subconsciousSituation?.visiblePeople?.find(p => p.name && p.name !== 'unknown')?.name
-      ?? null
-    const dominantDrive = resolveDominantDrive({
-      dominantDrive: rawDominantDrive,
-      driveScores,
-      reason: subconsciousSituation?.reason || salienceReason,
-    })
-    if (matchedName) {
-      const socialInstruction = recentUserSnippet
-        ? `Full Auto social check-in: ${matchedName} is in view and recently said "${recentUserSnippet}". Decide whether any follow-up, observation, or quiet availability is appropriate.`
-        : `Full Auto social check-in: ${matchedName} is in view. Decide whether any follow-up, observation, or quiet availability is appropriate.`
+
+    const visiblePerson = subconsciousSituation?.visiblePeople?.find(p => p.name && p.name !== 'unknown')
+    const matchedName = evidence?.matchedPersonNames?.[0] ?? visiblePerson?.name ?? null
+    const personLoc = visiblePerson && visiblePerson.name === matchedName
+      ? formatLocationClause(visiblePerson.bearingDeg, visiblePerson.rangeMeters)
+      : ''
+    const objectAffordance = resolveSpecificObjectAffordanceFocus({ evidence, subconsciousSituation, dominantDrive })
+
+    if (objectAffordance && (dominantDrive === 'object_inspection' || (!matchedName && dominantDrive !== 'social_engagement'))) {
+      const coPresentNote = matchedName ? `, ${matchedName} also in view` : ''
+      const reasonSuffix = objectAffordance.noveltyScore !== null
+        ? ` (affordance ${objectAffordance.targetLabel}, novelty ${objectAffordance.noveltyScore.toFixed(2)})`
+        : ` (affordance ${objectAffordance.targetLabel})`
       return {
-        instruction: socialInstruction,
+        instruction: shift(dominantDrive || 'object_inspection', `${objectAffordance.focus}${coPresentNote}${stationaryClause}`),
+        reason: `${salienceReason}${reasonSuffix}`,
+        target,
+      }
+    }
+    if (matchedName) {
+      const nearbyObjNote = objectAffordance ? `, ${objectAffordance.focus} nearby` : ''
+      return {
+        instruction: shift(dominantDrive || 'social_engagement', `${matchedName} in view${personLoc}${nearbyObjNote}${stationaryClause}`),
         reason: `${salienceReason} (recognized ${matchedName} in view)`,
         target,
       }
     }
     if (dominantDrive === 'social_engagement') {
-      const socialInstruction = recentUserSnippet
-        ? `Full Auto social check-in: recent human turn was "${recentUserSnippet}". Decide whether any follow-up, observation, or quiet availability is appropriate.`
-        : 'Full Auto social check-in: social engagement drive escalated. Decide whether any follow-up, observation, or quiet availability is appropriate.'
       return {
-        instruction: socialInstruction,
+        instruction: shift('social_engagement', `social presence and recent conversational context${stationaryClause}`),
         reason: salienceReason,
         target,
       }
     }
+
     const topAff = evidence?.topAffordance ?? null
+    const unexploredCount = Array.isArray(evidence?.unexploredSectors) ? evidence!.unexploredSectors.length : null
     if (topAff && topAff.noveltyScore >= 0.45 && topAff.target) {
+      const sectorLoc = formatLocationClause(topAff.bearingDeg, topAff.rangeMeters)
+      const countPrefix = unexploredCount && unexploredCount > 0
+        ? `${unexploredCount} unexplored nearby ${unexploredCount === 1 ? 'sector' : 'sectors'}`
+        : 'unexplored nearby sector'
       return {
-        instruction: curiosityWakeup,
+        instruction: shift(dominantDrive || 'spatial_exploration', `${countPrefix} (novelty ${topAff.noveltyScore.toFixed(2)}${sectorLoc})${stationaryClause}`),
         reason: `${salienceReason} (affordance ${topAff.target}, novelty ${topAff.noveltyScore.toFixed(2)})`,
         target,
       }
     }
-    if (evidence?.unexploredSectors && evidence.unexploredSectors.length > 0) {
+    if (unexploredCount !== null && unexploredCount > 0) {
       return {
-        instruction: curiosityWakeup,
-        reason: `${salienceReason} (unexplored sectors: ${evidence.unexploredSectors.join(', ')})`,
+        instruction: shift(
+          dominantDrive || 'spatial_exploration',
+          `${unexploredCount} unexplored nearby ${unexploredCount === 1 ? 'sector' : 'sectors'} (${evidence!.unexploredSectors.join(', ')})${stationaryClause}`,
+        ),
+        reason: `${salienceReason} (unexplored sectors: ${evidence!.unexploredSectors.join(', ')})`,
         target,
       }
     }
-    const allNearbyInspected = Array.isArray(evidence?.unexploredSectors) && evidence.unexploredSectors.length === 0
-    return {
-      instruction: allNearbyInspected ? settledWakeup : curiosityWakeup,
-      reason: salienceReason,
-      target,
-    }
+    const focus = unexploredCount === 0
+      ? `all nearby sectors recently observed${stationaryClause}`
+      : `ambient room state${stationaryClause}`
+    return { instruction: shift(dominantDrive || 'open_attention', focus), reason: salienceReason, target }
   }
 
   if (operationId === 'desire-agent') {
-    const resolveCandidateOp = (rawStatus: unknown): DesireRecommendedOperation => {
-      if (typeof rawStatus === 'string' && isDesireStatus(rawStatus)) {
-        return recommendedOperationForStatus(rawStatus)
-      }
-      return null
-    }
-
+    const resolveCandidateOp = (rawStatus: unknown): DesireRecommendedOperation =>
+      typeof rawStatus === 'string' && isDesireStatus(rawStatus) ? recommendedOperationForStatus(rawStatus) : null
     const candidates: Array<{ id?: unknown; title?: unknown; status?: unknown }> = []
     if (topCueDesire) {
       const matchedActiveCue = activeDesires.find(d => typeof d?.id === 'string' && d.id.trim() === topCueDesire.desireId)
-      if (matchedActiveCue) {
-        candidates.push(matchedActiveCue)
-      } else {
-        candidates.push({ id: topCueDesire.desireId, title: topCueDesire.title, status: topCueDesire.status })
-      }
+      candidates.push(matchedActiveCue ?? { id: topCueDesire.desireId, title: topCueDesire.title, status: topCueDesire.status })
     }
     for (const d of activeDesires) {
       if (typeof d?.id === 'string' && d.id.trim().length > 0) candidates.push(d)
     }
     if (evidence?.topDesire) candidates.push(evidence.topDesire)
-
     const firstDesire = candidates.find(d =>
       typeof d?.id === 'string' && d.id.trim().length > 0 && resolveCandidateOp(d.status) !== null,
     ) ?? null
-
     const desireId = typeof firstDesire?.id === 'string' ? firstDesire.id.trim() : ''
     const desireTitle = trimSnippet(firstDesire?.title, 100)
     const recommendedOp = firstDesire ? resolveCandidateOp(firstDesire.status) : null
-
     const target: AutonomyTarget | null = explicitTarget !== undefined
       ? explicitTarget
       : (desireId && (recommendedOp === 'plan' || recommendedOp === 'execute' || recommendedOp === 'review')
-          ? {
-              kind: 'desire',
-              desireId,
-              operation: recommendedOp,
-            }
+          ? { kind: 'desire', desireId, operation: recommendedOp }
           : null)
+
+    if (overrideInstruction?.trim()) {
+      return { instruction: overrideInstruction.trim(), reason: salienceReason, target }
+    }
 
     const freshDaydream = foregroundMind?.recentDaydream
       && isTimestampFresh(foregroundMind.recentDaydream.recordedAt, DAYDREAM_RESIDUE_MS, nowMs)
       ? foregroundMind.recentDaydream
       : null
     const daydreamSeed = trimSnippet(
-      freshDaydream?.desireSeed
-        || freshDaydream?.summary
-        || subconsciousSituation?.recentDaydreamSummary,
+      freshDaydream?.desireSeed || freshDaydream?.summary || subconsciousSituation?.recentDaydreamSummary,
       180,
     )
-
-    let instruction: string
+    let focus: string
     let reason = salienceReason
-    if (overrideInstruction?.trim()) {
-      instruction = overrideInstruction.trim()
-    } else if (desireTitle && recommendedOp) {
-      instruction = recommendedOp === 'execute'
-        ? `Execute approved desire "${desireTitle}".`
+    if (desireTitle && recommendedOp) {
+      focus = recommendedOp === 'execute'
+        ? `approved desire "${desireTitle}" ready for execution`
         : recommendedOp === 'plan'
-          ? `Plan desire "${desireTitle}".`
+          ? `desire "${desireTitle}" ready for planning`
           : recommendedOp === 'review'
-            ? `Review outcome of desire "${desireTitle}".`
-            : `Nurture and evaluate desire "${desireTitle}" against current context.`
+            ? `desire "${desireTitle}" awaiting outcome review`
+            : `desire "${desireTitle}" open for nurturing state review`
     } else if (daydreamSeed) {
-      instruction = `Evaluate whether a companion desire should be formed from recent waking daydream wish seed: "${daydreamSeed}".`
+      focus = `waking daydream wish seed "${daydreamSeed}"`
       reason = `${salienceReason} (daydream seed: "${daydreamSeed}")`
     } else if (topCueDesire) {
       const cueLabel = extractNaturalCueLabel(topCueDesire.cueSource)
-      instruction = cueLabel
-        ? `Evaluate recalled desire "${topCueDesire.title}" after noticing ${cueLabel}.`
-        : `Evaluate recalled desire "${topCueDesire.title}".`
+      focus = cueLabel
+        ? `recalled desire "${topCueDesire.title}" cued by ${cueLabel}`
+        : `recalled desire "${topCueDesire.title}"`
       reason = `${salienceReason} (cue: "${topCueDesire.title}")`
     } else if (recentUserSnippet) {
-      instruction = `Evaluate whether a companion desire should be formed or reinforced from recent exchange: "${recentUserSnippet}".`
+      focus = 'recent conversational exchange relevant to long-horizon desires'
     } else {
-      instruction = 'Review active and nascent companion desires for timely progression.'
+      focus = 'active and nascent long-horizon companion desires'
     }
-
-    return { instruction, reason, target }
+    return { instruction: shift(dominantDrive || 'desire_pursuit', focus), reason, target }
   }
 
   if (operationId === 'reflector') {
-    const contextCue = recentUserSnippet ? ` around "${recentUserSnippet}"` : ''
     const dreamSummary = resolveFreshDreamResidueSummary(foregroundMind, subconsciousSituation, nowMs)
     const dreamTag = dreamSummary
       ? `[Recent dream residue (dream, not physical event): "${trimSnippet(dreamSummary, 220)}"]`
       : ''
-    const baseInstruction = overrideInstruction?.trim()
-      || `Reflect privately on recent experiences${contextCue} and distill one grounded personal insight without repeating earlier thoughts.`
+    const baseInstruction = overrideInstruction?.trim() || shift(dominantDrive || 'reflection', `lived experience reflection${stationaryClause}`)
     const instruction = dreamTag && !baseInstruction.includes('[Recent dream residue')
       ? `${baseInstruction} ${dreamTag}`
       : baseInstruction
     const reason = dreamTag && !salienceReason.includes('[Recent dream residue')
       ? `${salienceReason} ${dreamTag}`
       : salienceReason
-    return {
-      instruction,
-      reason,
-      target: null,
-    }
+    return { instruction, reason, target: null }
   }
 
-  if (operationId === 'train-of-thought') {
-    const seedCue = recentInnerSnippet ? ` building beyond "${recentInnerSnippet}"` : ''
-    return {
-      instruction: overrideInstruction?.trim()
-        || `Follow an associative private train of thought${seedCue} linking recent observations and long-term memories.`,
-      reason: salienceReason,
-      target: null,
-    }
+  const staticCatalogFocus: Record<string, { drive: string; focus: string }> = {
+    'train-of-thought': {
+      drive: dominantDrive || 'train_of_thought',
+      focus: `associative inner continuity across observations and memories${stationaryClause}`,
+    },
+    curiosity: {
+      drive: dominantDrive || 'curiosity_question',
+      focus: `conversational curiosity from open threads and saved memories${stationaryClause}`,
+    },
+    'inner-curiosity': {
+      drive: dominantDrive || 'curiosity_question',
+      focus: `self-directed epistemic inquiry across recent observations and memories${stationaryClause}`,
+    },
+    dreamer: {
+      drive: dominantDrive || 'overnight_dream',
+      focus: 'overnight dream imagery across episodic memories',
+    },
+    daydreamer: {
+      drive: dominantDrive || 'waking_daydream',
+      focus: `waking daydream imagery across recent impressions and memories${stationaryClause}`,
+    },
+    mood: {
+      drive: dominantDrive || 'affect_regulation',
+      focus: `companion mood and persona facet state${stationaryClause}`,
+    },
+    'sleep-workflow': {
+      drive: 'sleep_consolidation',
+      focus: 'sleep-window memory organization, curation, dreaming, and indexing',
+    },
   }
-
-  if (operationId === 'curiosity') {
+  const entry = staticCatalogFocus[operationId]
+  if (entry) {
     return {
-      instruction: overrideInstruction?.trim()
-        || 'Formulate one concise, natural text-only conversational question grounded in saved memories and open threads.',
-      reason: salienceReason,
-      target: null,
-    }
-  }
-
-  if (operationId === 'inner-curiosity') {
-    return {
-      instruction: overrideInstruction?.trim()
-        || 'Explore one genuine self-directed question in private inner dialogue grounded in recent observations and saved memories.',
-      reason: salienceReason,
-      target: null,
-    }
-  }
-
-  if (operationId === 'dreamer' || operationId === 'daydreamer') {
-    return {
-      instruction: overrideInstruction?.trim()
-        || 'Drift through a calm waking daydream connecting recent impressions with episodic memories.',
-      reason: salienceReason,
-      target: null,
-    }
-  }
-
-  if (operationId === 'mood') {
-    const facetNote = evidence?.activeFacet && evidence.activeFacet !== 'default'
-      ? ` while in a ${evidence.activeFacet} mood`
-      : ''
-    return {
-      instruction: overrideInstruction?.trim()
-        || `Assess current companion mood and persona facet${facetNote} in light of recent interaction tone and task outcomes.`,
-      reason: salienceReason,
-      target: null,
-    }
-  }
-
-  if (operationId === 'sleep-workflow') {
-    return {
-      instruction: overrideInstruction?.trim()
-        || 'Execute scheduled sleep-window memory organization, curation, dreaming, and indexing.',
+      instruction: overrideInstruction?.trim() || shift(entry.drive, entry.focus),
       reason: salienceReason,
       target: null,
     }
   }
 
   return {
-    instruction: overrideInstruction?.trim() || `Run autonomous operation ${operationId}.`,
+    instruction: overrideInstruction?.trim() || shift(dominantDrive || 'open_attention', `catalog state for ${operationId}${stationaryClause}`),
     reason: salienceReason,
     target: explicitTarget ?? null,
   }

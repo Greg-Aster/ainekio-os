@@ -811,12 +811,32 @@ export async function evaluateLiveSubconsciousGovernor(
       ? heads.parallelReflex
       : { ...heads.parallelReflex, fastSocialSpeech: 'silent' };
 
+    const targetReflexEntity = effectiveReflex.targetEntityIndex !== null
+      ? tokens.sceneEntities[effectiveReflex.targetEntityIndex]
+      : undefined;
+    const hasSteerSensoryOrSocialDelta = Boolean(
+      heads.objectiveModulation.deltaSummary
+      || (effectiveReflex.targetPersonName && (
+        Boolean(targetReflexEntity?.justAppeared)
+        || effectiveReflex.fastSocialSpeech !== 'silent'
+      ))
+      || effectiveReflex.fastSocialSpeech !== 'silent'
+      || effectiveReflex.motionModulation.attentiveYield
+      || newlyRecalled.some(d => d.status === 'approved'),
+    );
+    const gatedObjectiveModulation: ObjectiveModulationOutput = (
+      heads.objectiveModulation.action === 'steer_with_delta'
+      && !hasSteerSensoryOrSocialDelta
+    )
+      ? { ...heads.objectiveModulation, action: 'maintain', deltaSummary: null }
+      : heads.objectiveModulation;
+
     const effectiveModulation: ObjectiveModulationOutput = configuredMode === 'full'
-      ? heads.objectiveModulation
-      : (heads.objectiveModulation.action === 'steer_with_delta'
-        || heads.objectiveModulation.action === 'park_objective')
-        ? heads.objectiveModulation
-        : { ...heads.objectiveModulation, action: 'maintain' };
+      ? gatedObjectiveModulation
+      : (gatedObjectiveModulation.action === 'steer_with_delta'
+        || gatedObjectiveModulation.action === 'park_objective')
+        ? gatedObjectiveModulation
+        : { ...gatedObjectiveModulation, action: 'maintain' };
 
     if (
       effectiveReflex.faceExpression !== 'maintain'

@@ -1110,7 +1110,10 @@ test('Scenario 3: Awake connected robot defers desire-agent on daydream wish see
       {},
     );
     assert.equal(nascentOut.assessment.selected[0]?.target ?? null, null);
-    assert.match(String(nascentOut.assessment.selected[0]?.instruction ?? ''), /Nurture and evaluate desire "Investigate Scattered Boxes in Attic" against current context\./);
+    assert.match(
+      String(nascentOut.assessment.selected[0]?.instruction ?? ''),
+      /desire "Investigate Scattered Boxes in Attic" open for nurturing state review/,
+    );
 
     // Once `desire-agent` has completed or failed after both the daydream catalyst (`t0 - 8s`) and the
     // initial cue recall of `desire-bookshelf-approved` (`t0 + 3s`), `hasFreshDesireCatalyst` preserves the

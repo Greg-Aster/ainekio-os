@@ -300,13 +300,11 @@ export interface DesireReviewGraphReceipt {
 
 export function evaluateDesireReviewGraph(result: GraphExecutionState): DesireReviewGraphReceipt {
   const verdict = requireGraphNodeOutput(result, 'desire_verdict');
-  const buffer = requireGraphNodeOutput(result, 'inner_dialogue_buffer');
-  const memory = requireGraphNodeOutput(result, 'inner_dialogue_saver');
+  const buffer = requireGraphNodeOutput(result, 'system_buffer');
   const transition = requireGraphNodeOutput(result, 'desire_plan_review_transition');
   const review = verdict.review as DesireReview | undefined;
   const reasoning = verdict.reasoning;
   const admittedCount = Number(buffer.savedCount);
-  const savedCount = Number(memory.savedCount);
   const updatedDesire = transition.desire as Desire | undefined;
   const action = transition.action;
 
@@ -322,11 +320,7 @@ export function evaluateDesireReviewGraph(result: GraphExecutionState): DesireRe
   if (buffer.saved !== true || buffer.persisted !== true
     || !Number.isInteger(admittedCount) || admittedCount < 1
     || buffer.text !== reasoning) {
-    throw new Error(`Plan review inner-dialogue persistence failed: ${buffer.error || buffer.reason || 'not admitted'}`);
-  }
-  if (memory.success !== true || memory.saved !== true
-    || !Number.isInteger(savedCount) || savedCount !== admittedCount) {
-    throw new Error(`Plan review Persona Memory persistence failed: expected ${admittedCount}, received ${savedCount || 0}`);
+    throw new Error(`Plan review system-buffer persistence failed: ${buffer.error || buffer.reason || 'not admitted'}`);
   }
   if (transition.success !== true
     || !updatedDesire

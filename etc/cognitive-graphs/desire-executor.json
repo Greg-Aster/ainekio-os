@@ -115,45 +115,18 @@
       "type": "outputNode",
       "position": { "x": 1220, "y": 180 },
       "data": {
-        "label": "Save to Inner Dialogue",
-        "nodeType": "inner_dialogue_buffer",
+        "label": "Record Agency Status",
+        "nodeType": "system_buffer",
         "properties": {
-          "tags": ["agency", "execution", "inner"],
-          "dialogueSource": "desire-executor",
-          "role": "reflection"
+          "source": "desire-executor",
+          "eventType": "desire_execution_status",
+          "severity": "info",
+          "tags": ["agency", "execution", "system"]
         },
         "activation": { "mode": "any-input" }
       },
-      "width": 200,
+      "width": 220,
       "height": 80
-    },
-    {
-      "id": "9",
-      "type": "cognitiveNode",
-      "position": { "x": 1490, "y": 180 },
-      "data": {
-        "label": "Save Inner Dialogue Memory",
-        "nodeType": "inner_dialogue_saver",
-        "properties": {}
-      },
-      "width": 240,
-      "height": 90
-    },
-    {
-      "id": "8",
-      "type": "outputNode",
-      "position": { "x": 1780, "y": 180 },
-      "data": {
-        "label": "TTS Output",
-        "nodeType": "tts",
-        "properties": {
-          "source": "desire-executor",
-          "defaultMode": "inner",
-          "muted": true
-        }
-      },
-      "width": 180,
-      "height": 60
     }
   ],
   "edges": [
@@ -162,15 +135,13 @@
     { "id": "e-prepare-desire-3-desire", "source": "prepare", "sourceHandle": "desire", "target": "3", "targetHandle": "desire", "data": { "type": "object" } },
     { "id": "e-robot-step-completed-3-robotResult", "source": "robot-step", "sourceHandle": "completed", "target": "3", "targetHandle": "robotResult", "data": { "type": "boolean" } },
     { "id": "e-3-desire-prepare-desire", "source": "3", "sourceHandle": "desire", "target": "prepare", "targetHandle": "desire", "data": { "type": "object", "loop": true, "when": { "output": "hasNext", "equals": true } } },
-    { "id": "e-3-summary-7-text", "source": "3", "target": "7", "sourceHandle": "summary", "targetHandle": "text", "data": { "type": "string", "comment": "Execution Summary to Inner Dialogue", "when": { "output": "hasNext", "equals": false } } },
+    { "id": "e-3-summary-7-text", "source": "3", "target": "7", "sourceHandle": "summary", "targetHandle": "text", "data": { "type": "string", "comment": "Execution Summary to System Buffer", "when": { "output": "hasNext", "equals": false } } },
     { "id": "e-1-desire-review-desire", "source": "1", "target": "review-outcome", "sourceHandle": "desire", "targetHandle": "desire", "data": { "type": "object" } },
     { "id": "e-1-desire-apply-desire", "source": "1", "target": "apply-outcome", "sourceHandle": "desire", "targetHandle": "desire", "data": { "type": "object" } },
     { "id": "e-review-outcome-apply-outcome", "source": "review-outcome", "target": "apply-outcome", "sourceHandle": "outcomeReview", "targetHandle": "outcomeReview", "data": { "type": "object" } },
-    { "id": "e-apply-summary-7-text", "source": "apply-outcome", "target": "7", "sourceHandle": "summary", "targetHandle": "text", "data": { "type": "string", "comment": "Outcome Transition Summary to Inner Dialogue", "when": { "output": "success", "equals": true } } },
+    { "id": "e-apply-summary-7-text", "source": "apply-outcome", "target": "7", "sourceHandle": "summary", "targetHandle": "text", "data": { "type": "string", "comment": "Outcome Transition Summary to System Buffer", "when": { "output": "success", "equals": true } } },
     { "id": "e-1-query-checkin-search-query", "source": "1", "target": "checkin-search", "sourceHandle": "query", "targetHandle": "query", "data": { "type": "string" } },
     { "id": "e-1-desire-checkin-desire", "source": "1", "target": "checkin", "sourceHandle": "desire", "targetHandle": "desire", "data": { "type": "object" } },
-    { "id": "e-checkin-search-memories-checkin-memories", "source": "checkin-search", "target": "checkin", "sourceHandle": "memories", "targetHandle": "memories", "data": { "type": "array" } },
-    { "id": "e-7-entries-9-entries", "source": "7", "target": "9", "sourceHandle": "entries", "targetHandle": "entries", "data": { "type": "array", "comment": "Buffer-admitted summary to Persona Memory" } },
-    { "id": "e-9-text-8-innerDialogue", "source": "9", "target": "8", "sourceHandle": "text", "targetHandle": "innerDialogue", "data": { "type": "string", "comment": "Long-term persisted Desire summary to spoken inner TTS" } }
+    { "id": "e-checkin-search-memories-checkin-memories", "source": "checkin-search", "target": "checkin", "sourceHandle": "memories", "targetHandle": "memories", "data": { "type": "array" } }
   ]
 }

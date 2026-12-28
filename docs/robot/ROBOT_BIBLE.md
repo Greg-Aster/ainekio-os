@@ -172,13 +172,17 @@ owner-confirmed and non-negotiable:
      and `candidateLoss <= baselineLoss` pass) → `train-tool-loop` →
      `train-coding-lora` → `run-desire-agent` → `dream` →
      `rebuild-index`.
-3. **Inner Dialogue (`inner`) window into the mind:** `Inner Dialogue Buffer`
-   (`inner_dialogue_buffer`) and `Inner Dialogue Memory Saver`
-   (`inner_dialogue_saver`) record and persist internal reasoning (`thinking`),
-   autonomous intentions, reflections, dreams, daydreams, and thoughts so the
-   owner can inspect the companion's mind and recent inner thoughts flow back
-   into `etc/cognitive-graphs/environment-mode.json`
-   (`includeInnerDialogue: true`) for continuity of thought.
+3. **Inner Dialogue (`inner`) window into the mind vs. System (`system`) operational telemetry:**
+   `Inner Dialogue Buffer` (`inner_dialogue_buffer`) and `Inner Dialogue Memory Saver`
+   (`inner_dialogue_saver`) record and persist only genuine first-person companion
+   thoughts (`thinking`, reflections, self-directed curiosity, dreams, and
+   daydreams) so the owner can inspect the companion's mind and recent inner
+   thoughts flow back into `etc/cognitive-graphs/environment-mode.json`
+   (`includeInnerDialogue: true`) for continuity of thought. Operational governor
+   dispatches and Agency review/execution status (`robot-autonomy-controller-mode.json`,
+   `desire-planner.json`, and `desire-executor.json`) route exclusively to
+   `System Buffer` (`system_buffer` → **System (`💻`)** tab, `state/conversation-buffer-system.json`)
+   and never enter `conversation-buffer-inner.json`, episodic memory, or TTS.
 4. **Visible node-graph `TTS Output` and two-stage switch routing:**
    - All workflow speech is admitted **solely** through visible `TTS Output`
      (`nodeType: "tts"`) nodes on cognitive graph canvases — never hidden
@@ -190,17 +194,19 @@ owner-confirmed and non-negotiable:
      wired from `Inner Dialogue Buffer`). `TTS Output` (`nodeType: "tts"`,
      [`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts))
      exposes a non-destructive `muted: boolean` property set to `muted: true` by
-     default on `tts-thinking-out` and on every background `defaultMode: "inner"`
-     thought/reflection workflow (`robot-autonomy-controller-mode.json`,
-     `train-of-thought.json`, `reflector-mode.json`, `dreamer-mode.json`, and
-     `desire-executor.json`), keeping each `TTS Output` node and its `Inner Dialogue Buffer`
-     passthrough edge intact on the workflow canvas so private inner thoughts and
-     background reflections stay silent by default (preventing unsolicited analytical
-     monologues and acoustic self-hearing loops on open microphones) and can be
-     toggled on (`tts.speakInnerDialogue: true` — **Speak Inner Dialogue Aloud**
-     in Voice Settings, or per-node `muted: false` in the Flow Editor) or off
-     non-destructively at any time (disconnecting or removing the node remains
-     optional).
+     default on `tts-thinking-out` and on every genuine first-person `defaultMode: "inner"`
+     thought/reflection workflow (`environment-mode.json`, `curiosity-mode.json`,
+     `train-of-thought.json`, `reflector-mode.json`, and `dreamer-mode.json`), keeping
+     each `TTS Output` node and its `Inner Dialogue Buffer` passthrough edge intact on
+     the workflow canvas so private inner thoughts and background reflections stay
+     silent by default (preventing unsolicited analytical monologues and acoustic
+     self-hearing loops on open microphones) and can be toggled on
+     (`tts.speakInnerDialogue: true` — **Speak Inner Dialogue Aloud** in Voice
+     Settings, or per-node `muted: false` in the Flow Editor) or off non-destructively
+     at any time (disconnecting or removing the node remains optional). Operational
+     dispatch and Agency status graphs (`robot-autonomy-controller-mode.json`,
+     `desire-planner.json`, `desire-executor.json`) write solely to `system_buffer`
+     and expose zero `TTS Output` nodes.
    - **Switch Stage 1 — MetaHuman Chat Interface speaker control (profile `etc/voice.json`):**
      Selects **`Off`** (`speechDisabled: true`), **`Browser`** (`outputTarget: "local"`,
      reporting Web Audio `playback_state` transitions via `/api/tts-queue-delivery`
@@ -531,14 +537,15 @@ alongside Body Control episodes:
   projecting authenticated body link, observation summary, and active robot executions).
 - **Autonomy & Environment execution entrypoints:** Human turns, non-fast body
   events (`origin: "body_event"`), and embodied autonomous intentions selected by
-  the 11-node Salience Governor [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
+  the 9-node Salience Governor [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
   (`origin: "autonomy"`, `usesLLM: false`) all enter `environment-mode.json` through `Turn Input`.
 - **Environment Training rollouts:** profile `memory/training/environment/`
   (slim triage, 1-shot task, and tool-loop decision banks projected from durable executions by `packages/core/src/environment-training-bank.ts`).
 - **Agency desires and rolling buffers:** profile `state/agency/` (desires, plans,
   reviews, metrics and analyzed generator input tokens) and
-  `state/conversation-buffer-{conversation,inner,robot}.json` (dialogue, inner
-  reflections/autonomous intentions and robot action ledger).
+  `state/conversation-buffer-{conversation,inner,system,robot}.json` (dialogue,
+  first-person inner reflections/thoughts, operational governor/Agency dispatches,
+  and robot action ledger).
 - **Underlying durable stores:** Body Control `environment-actions.sqlite`,
   `freestyle-recordings.sqlite`, `freestyle-inference.sqlite` and `operations.jsonl`,
   plus Ainekio OS profile `state/sessions/executions.sqlite` and `logs/audit/`; follow

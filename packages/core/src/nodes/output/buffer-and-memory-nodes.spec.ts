@@ -181,10 +181,31 @@ test('InnerDialogueBufferNode and SystemBufferNode resolve usernames cleanly and
     {},
   )
   assert.equal(sysResult.persisted, true)
+  assert.equal(sysResult.saved, true)
+  assert.equal(sysResult.savedCount, 1)
   assert.equal(sysResult.entries.length, 1)
   assert.equal(sysResult.entries[0].meta.idempotencyKey, 'sys-event-1')
   assert.equal(sysResult.entries[0].timestamp, Date.parse(sysTimestamp))
   assert.equal(loadBufferForUser(alice, 'system').messages[0].meta.idempotencyKey, 'sys-event-1')
+
+  const multiSysResult = await SystemBufferNode.execute(
+    {
+      events: [
+        { content: 'Dispatch 1', timestamp: sysTimestamp },
+        { content: 'Dispatch 2', timestamp: sysTimestamp },
+      ],
+    },
+    { userId: aliceId, idempotencyKey: 'sys-batch-1' },
+    { source: 'robot-autonomy-controller', eventType: 'autonomy_dispatch', tags: ['autonomy'] },
+  )
+  assert.equal(multiSysResult.persisted, true)
+  assert.equal(multiSysResult.savedCount, 2)
+  assert.deepEqual(
+    multiSysResult.entries.map((entry: any) => entry.meta.idempotencyKey),
+    ['sys-batch-1:0', 'sys-batch-1:1'],
+  )
+  assert.equal(multiSysResult.entries[0].meta.source, 'robot-autonomy-controller')
+  assert.equal(multiSysResult.entries[0].meta.type, 'autonomy_dispatch')
 })
 
 test('C1: InnerDialogueBufferNode sanitizes unsafe displayColor across properties, metadata, and explicit entry.meta', async t => {

@@ -24,7 +24,7 @@ function desire(status: Desire['status'] = 'awaiting_review'): Desire {
 
 function completedOutcomeGraphState(
   overrides: Partial<Record<
-    'desire_outcome_reviewer' | 'desire_updater' | 'inner_dialogue_buffer' | 'inner_dialogue_saver',
+    'desire_outcome_reviewer' | 'desire_updater' | 'system_buffer',
     Record<string, unknown>
   >> = {},
 ): GraphExecutionState {
@@ -40,8 +40,7 @@ function completedOutcomeGraphState(
       action: 'completed',
       summary: 'Reviewed "Test" as completed.',
     },
-    inner_dialogue_buffer: { saved: true, persisted: true, savedCount: 1 },
-    inner_dialogue_saver: { success: true, saved: true, savedCount: 1 },
+    system_buffer: { saved: true, persisted: true, savedCount: 1 },
     ...overrides,
   }
   return {
@@ -113,22 +112,22 @@ test('a retried execution can be reviewed again after its prior review was archi
   assert.equal(result.reviewed, 1)
 })
 
-test('desire outcome graph requires confirmed buffer and Persona Memory persistence', () => {
+test('desire outcome graph requires confirmed System Buffer persistence', () => {
   const result = evaluateDesireOutcomeReviewGraph(completedOutcomeGraphState())
   assert.equal(result.success, true)
   assert.equal(result.desire?.status, 'completed')
 
   assert.throws(
     () => evaluateDesireOutcomeReviewGraph(completedOutcomeGraphState({
-      inner_dialogue_buffer: { saved: false, persisted: false, savedCount: 0, reason: 'buffer unavailable' },
+      system_buffer: { saved: false, persisted: false, savedCount: 0, reason: 'buffer unavailable' },
     })),
-    /Inner Dialogue Buffer persistence failed: buffer unavailable/,
+    /System Buffer persistence failed: buffer unavailable/,
   )
   assert.throws(
     () => evaluateDesireOutcomeReviewGraph(completedOutcomeGraphState({
-      inner_dialogue_saver: { success: true, saved: true, savedCount: 0 },
+      system_buffer: { saved: true, persisted: true, savedCount: 0 },
     })),
-    /Persona Memory persistence failed/,
+    /System Buffer did not confirm an admitted summary/,
   )
 })
 
