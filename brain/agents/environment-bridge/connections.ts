@@ -1,5 +1,5 @@
 import WebSocket from 'ws';
-import { startRemoteForwarder } from './forwarder.js';
+import { isLoopbackBridgeHost } from '@metahuman/core/environment-interface';
 import { createCoalescedTaskRunner } from './async-control.js';
 
 export interface BodyConnection {
@@ -13,13 +13,19 @@ export interface BodyConnection {
   active: boolean;
   ready: boolean;
   error?: string;
+  discovered?: boolean;
 }
 
-export interface BridgeEndpoint { url: string; remote?: boolean }
+export interface BridgeEndpoint {
+  url: string;
+  /** Lower tier number = higher priority (0: local loopback, 1: LAN mDNS, 2: configured endpoints). */
+  tier?: number;
+}
 
 const DEFAULT_RECONNECT_BASE_MS = 1000;
 const DEFAULT_LOCAL_UNCONNECTED_MAX_MS = 2500;
 const DEFAULT_RECONNECT_MAX_MS = 60_000;
+const DEFAULT_DISCOVERY_INTERVAL_MS = 15_000;
 const WATCH_SOCKET_MAX_PAYLOAD = 64 * 1024;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 5_000;
@@ -153,12 +159,32 @@ function reconnect(
   });
 }
 
+function isLoopbackEndpointUrl(rawUrl: string): boolean {
+  try {
+    return isLoopbackBridgeHost(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+interface ManagedWatcher {
+  endpoint: BridgeEndpoint;
+  tier: number;
+  order: number;
+  dynamic: boolean;
+  state: BodyConnection;
+  controller: AbortController;
+  done: Promise<void>;
+}
+
 /** One Body Control stream remains usable when its robot disconnects or switches. */
 export async function runBodyConnection(options: {
   endpoints: BridgeEndpoint[];
   token: string;
   connect: (url: string, signal: AbortSignal, ready: () => void) => Promise<void>;
   changed: (connections: BodyConnection[]) => Promise<void>;
+  discoverEndpoints?: (signal: AbortSignal) => Promise<string[]>;
+  discoveryIntervalMs?: number;
   reconnectBaseMs?: number;
   reconnectLocalMaxMs?: number;
   reconnectMaxMs?: number;
@@ -166,19 +192,26 @@ export async function runBodyConnection(options: {
 }, signal: AbortSignal): Promise<void> {
   const reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
   const reconnectMaxMs = Math.max(reconnectBaseMs, options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
-  const states: BodyConnection[] = options.endpoints.map(endpoint => ({
-    endpoint: endpoint.url, adapterConnected: false, connected: false, active: false, ready: false,
-  }));
+  const discoveryIntervalMs = Math.max(500, options.discoveryIntervalMs ?? DEFAULT_DISCOVERY_INTERVAL_MS);
+
+  const watchers = new Map<string, ManagedWatcher>();
+  let nextOrder = 0;
   let active: { identity: string; controller: AbortController; done: Promise<void> } | undefined;
   let selection = Promise.resolve();
   let publication = Promise.resolve();
   let lastAvailabilityError: string | undefined;
   let hasActiveRobot = false;
   const wakeWatchers = new Set<() => void>();
-  const deferredForwarders = new Set<ReturnType<typeof startRemoteForwarder>>();
+
+  const orderedWatchers = (): ManagedWatcher[] =>
+    [...watchers.values()].sort((a, b) => (a.tier - b.tier) || (a.order - b.order));
+
+  const orderedStates = (): BodyConnection[] =>
+    orderedWatchers().map(entry => entry.state);
+
   const report = createCoalescedTaskRunner(async () => {
     try {
-      await options.changed(states.map(state => ({ ...state })));
+      await options.changed(orderedStates().map(state => ({ ...state })));
       lastAvailabilityError = undefined;
     } catch (error) {
       const message = (error as Error).message;
@@ -190,6 +223,7 @@ export async function runBodyConnection(options: {
   });
   const publish = () => { publication = report(); };
   const notifyRobotAvailability = () => {
+    const states = orderedStates();
     const nowHasActiveRobot = states.some(state => state.active && state.connected);
     const lostActiveRobot = hasActiveRobot && !nowHasActiveRobot;
     hasActiveRobot = nowHasActiveRobot;
@@ -198,15 +232,32 @@ export async function runBodyConnection(options: {
       for (const wake of [...wakeWatchers]) wake();
     }
   };
+
+  const deduplicatedAvailableStates = (): BodyConnection[] => {
+    const seenInstances = new Set<string>();
+    const result: BodyConnection[] = [];
+    for (const state of orderedStates()) {
+      if (!state.adapterConnected) continue;
+      if (state.gatewayInstance) {
+        if (seenInstances.has(state.gatewayInstance)) continue;
+        seenInstances.add(state.gatewayInstance);
+      }
+      result.push(state);
+    }
+    return result;
+  };
+
   const choose = () => {
     if (signal.aborted) return undefined;
     // Body Control owns robot attachment and selection. Connect to any reachable
-    // Body Control host, preferring one that currently has a connected robot.
-    const available = states.filter(state => state.adapterConnected);
+    // Body Control host in priority order (local -> LAN mDNS -> configured endpoints),
+    // preferring one that currently has a connected robot.
+    const available = deduplicatedAvailableStates();
     const bodies = available.filter(state => state.connected && state.robotId);
     return bodies.find(state => state.active) ?? bodies[0]
       ?? available.find(state => state.active) ?? available[0];
   };
+
   const reconcile = () => {
     // Body Control owns robot changes within its stream. Host changes retire it.
     selection = selection.then(async () => {
@@ -215,7 +266,7 @@ export async function runBodyConnection(options: {
         const identity = selected && `${selected.endpoint}\n${selected.gatewayInstance}`;
         if (active?.identity === identity) { notifyRobotAvailability(); return; }
         if (active) { active.controller.abort(); await active.done; active = undefined; }
-        for (const state of states) { state.active = false; state.ready = false; }
+        for (const state of orderedStates()) { state.active = false; state.ready = false; }
         const next = choose();
         if (next) {
           next.active = true;
@@ -234,8 +285,7 @@ export async function runBodyConnection(options: {
                   publish();
                 });
                 consecutiveConnectionFailures = 0;
-              }
-              catch (error) {
+              } catch (error) {
                 consecutiveConnectionFailures += 1;
                 if (!controller.signal.aborted) {
                   next.error = (error as Error).message;
@@ -261,146 +311,160 @@ export async function runBodyConnection(options: {
       }
     });
   };
-  const stop = () => { active?.controller.abort(); reconcile(); };
-  signal.addEventListener('abort', stop, { once: true });
-  publish();
-  async function watch(endpoint: BridgeEndpoint, state: BodyConnection) {
-    let forwarder: ReturnType<typeof startRemoteForwarder> | undefined;
+
+  async function watchLoop(endpoint: BridgeEndpoint, state: BodyConnection, watchSignal: AbortSignal): Promise<void> {
     let consecutiveFailures = 0;
-    try {
-      while (!signal.aborted) {
-        let socket: WebSocket | undefined;
-        let connectionSignal = signal;
-        const close = () => socket?.terminate();
-        try {
-          if (endpoint.remote) {
-            forwarder ??= startRemoteForwarder(endpoint.url, signal);
-            connectionSignal = forwarder.signal;
-            if (forwarder.failure()) throw forwarder.failure();
-            forwarder.clearDetail();
-          }
-          let detachHeartbeat: (() => void) | undefined;
-          await new Promise<void>((resolve, reject) => {
-            socket = new WebSocket(endpoint.url, {
-              maxPayload: WATCH_SOCKET_MAX_PAYLOAD,
-              perMessageDeflate: false,
-              followRedirects: false,
-            });
-            connectionSignal.addEventListener('abort', close, { once: true });
-            socket.on('error', reject);
-            socket.once('close', (code, reason) => {
-              detachHeartbeat?.();
-              if (!connectionSignal.aborted) reject(new Error(`Body Control connection closed (${code}): ${reason.toString()}`));
-              else resolve();
-            });
-            socket.once('open', () => {
-              detachHeartbeat = attachSocketHeartbeat(socket!, options.heartbeat);
-              socket!.send(JSON.stringify({ type: 'bridge.watch', version: 1, token: options.token }));
-            });
-            socket.on('message', raw => {
-              try {
-                const message = JSON.parse(raw.toString());
-                if (message.type !== 'bridge.availability' || message.version !== 1) throw new Error('Expected bridge.availability version 1');
-                consecutiveFailures = 0;
-                forwarder?.clearDetail();
-                Object.assign(state, { sessionId: message.sessionId, gatewayInstance: message.gatewayInstance,
-                  robotId: message.robotId || undefined, adapterConnected: true, connected: message.connected === true });
-                if (!state.active) state.error = undefined;
-                reconcile();
-              } catch (error) { reject(error); }
-            });
-            if (connectionSignal.aborted) close();
+    const isLocalEndpoint = isLoopbackEndpointUrl(endpoint.url);
+    while (!watchSignal.aborted) {
+      let socket: WebSocket | undefined;
+      const close = () => socket?.terminate();
+      try {
+        let detachHeartbeat: (() => void) | undefined;
+        await new Promise<void>((resolve, reject) => {
+          socket = new WebSocket(endpoint.url, {
+            headers: { Authorization: `Bearer ${options.token}` },
+            maxPayload: WATCH_SOCKET_MAX_PAYLOAD,
+            perMessageDeflate: false,
+            followRedirects: false,
           });
-          if (forwarder?.failure()) throw forwarder.failure();
-        } catch (error) {
-          consecutiveFailures += 1;
-          if (!signal.aborted) {
-            let message = (error as Error).message;
-            if (forwarder) {
-              const forwarderMessage = forwarder.signal.aborted
-                ? (forwarder.failure()?.message ?? forwarder.detail())
-                : forwarder.detail();
-              if (forwarderMessage && !message.includes(forwarderMessage)) {
-                message = forwarder.signal.aborted ? forwarderMessage : `${message} (${forwarderMessage})`;
+          watchSignal.addEventListener('abort', close, { once: true });
+          socket.on('error', reject);
+          socket.once('close', (code, reason) => {
+            detachHeartbeat?.();
+            if (!watchSignal.aborted) reject(new Error(`Body Control connection closed (${code}): ${reason.toString()}`));
+            else resolve();
+          });
+          socket.once('open', () => {
+            detachHeartbeat = attachSocketHeartbeat(socket!, options.heartbeat);
+            socket!.send(JSON.stringify({ type: 'bridge.watch', version: 1, token: options.token }));
+          });
+          socket.on('message', raw => {
+            try {
+              const message = JSON.parse(raw.toString());
+              if (message.type !== 'bridge.availability' || message.version !== 1) {
+                throw new Error('Expected bridge.availability version 1');
               }
+              consecutiveFailures = 0;
+              Object.assign(state, {
+                sessionId: message.sessionId,
+                gatewayInstance: message.gatewayInstance,
+                robotId: message.robotId || undefined,
+                adapterConnected: true,
+                connected: message.connected === true,
+              });
+              if (!state.active) state.error = undefined;
+              reconcile();
+            } catch (error) {
+              reject(error);
             }
-            state.error = message;
-          }
-        } finally {
-          connectionSignal.removeEventListener('abort', close);
-          socket?.terminate();
-          state.adapterConnected = false;
-          state.connected = false;
-          state.ready = false;
-          if (forwarder?.signal.aborted && !signal.aborted) {
-            const forwarderMessage = forwarder.failure()?.message ?? forwarder.detail();
-            if (forwarderMessage && state.error !== forwarderMessage && !(state.error ?? '').includes(forwarderMessage)) {
-              state.error = forwarderMessage;
-            }
-          }
-          reconcile();
-          if (forwarder?.signal.aborted && !signal.aborted) {
-            await forwarder.stop();
-            const forwarderMessage = forwarder.failure()?.message ?? forwarder.detail();
-            if (forwarderMessage && state.error !== forwarderMessage && !(state.error ?? '').includes(forwarderMessage)) {
-              state.error = forwarderMessage;
-              publish();
-            }
-            forwarder = undefined;
-          }
+          });
+          if (watchSignal.aborted) close();
+        });
+      } catch (error) {
+        consecutiveFailures += 1;
+        if (!watchSignal.aborted) {
+          state.error = (error as Error).message;
         }
-        if (!signal.aborted) {
-          const watchedForwarder = forwarder;
-          const onForwarderAbort = () => {
-            const failure = watchedForwarder?.failure()?.message ?? watchedForwarder?.detail();
-            if (failure && !signal.aborted && state.error !== failure) {
-              state.error = failure;
-              publish();
-            }
-          };
-          watchedForwarder?.signal.addEventListener('abort', onForwarderAbort, { once: true });
-          if (watchedForwarder?.signal.aborted) {
-            onForwarderAbort();
-          }
-          try {
-            const effectiveMaxMs = (!endpoint.remote && !states.some(s => s.adapterConnected))
-              ? Math.min(reconnectMaxMs, Math.max(reconnectBaseMs, options.reconnectLocalMaxMs ?? DEFAULT_LOCAL_UNCONNECTED_MAX_MS))
-              : reconnectMaxMs;
-            const delayMs = backoffDelayMs(Math.max(1, consecutiveFailures), reconnectBaseMs, effectiveMaxMs);
-            await reconnect(signal, delayMs, wakeWatchers, () => { consecutiveFailures = 0; });
-          } finally {
-            watchedForwarder?.signal.removeEventListener('abort', onForwarderAbort);
-          }
-          if (forwarder?.signal.aborted && !signal.aborted) {
-            await forwarder.stop();
-            const forwarderMessage = forwarder.failure()?.message ?? forwarder.detail();
-            if (forwarderMessage && state.error !== forwarderMessage && !(state.error ?? '').includes(forwarderMessage)) {
-              state.error = forwarderMessage;
-              publish();
-            }
-            forwarder = undefined;
-          }
-        }
+      } finally {
+        watchSignal.removeEventListener('abort', close);
+        socket?.terminate();
+        state.adapterConnected = false;
+        state.connected = false;
+        state.ready = false;
+        reconcile();
       }
-    } finally {
-      if (forwarder) {
-        if (signal.aborted) {
-          deferredForwarders.add(forwarder);
-        } else {
-          await forwarder.stop();
-        }
+      if (!watchSignal.aborted) {
+        const effectiveMaxMs = (isLocalEndpoint && !orderedStates().some(s => s.adapterConnected))
+          ? Math.min(reconnectMaxMs, Math.max(reconnectBaseMs, options.reconnectLocalMaxMs ?? DEFAULT_LOCAL_UNCONNECTED_MAX_MS))
+          : reconnectMaxMs;
+        const delayMs = backoffDelayMs(Math.max(1, consecutiveFailures), reconnectBaseMs, effectiveMaxMs);
+        await reconnect(watchSignal, delayMs, wakeWatchers, () => { consecutiveFailures = 0; });
       }
     }
   }
+
+  const addWatcher = (endpoint: BridgeEndpoint, dynamic: boolean): void => {
+    if (watchers.has(endpoint.url)) return;
+    const tier = endpoint.tier ?? (dynamic ? 1 : (nextOrder === 0 ? 0 : 2));
+    const order = nextOrder++;
+    const controller = new AbortController();
+    const abortFromParent = () => controller.abort();
+    signal.addEventListener('abort', abortFromParent, { once: true });
+    if (signal.aborted) controller.abort();
+    const state: BodyConnection = {
+      endpoint: endpoint.url,
+      adapterConnected: false,
+      connected: false,
+      active: false,
+      ready: false,
+      ...(dynamic ? { discovered: true } : {}),
+    };
+    const done = watchLoop(endpoint, state, controller.signal).finally(() => {
+      signal.removeEventListener('abort', abortFromParent);
+    });
+    watchers.set(endpoint.url, { endpoint, tier, order, dynamic, state, controller, done });
+  };
+
+  for (const endpoint of options.endpoints) {
+    addWatcher(endpoint, false);
+  }
+
+  const stop = () => {
+    for (const watcher of watchers.values()) watcher.controller.abort();
+    active?.controller.abort();
+    reconcile();
+  };
+  signal.addEventListener('abort', stop, { once: true });
+  publish();
+
+  const discoveryLoop = (async () => {
+    if (!options.discoverEndpoints) return;
+    while (!signal.aborted) {
+      try {
+        const discoveredUrls = await options.discoverEndpoints(signal);
+        if (signal.aborted) break;
+        const currentDiscovered = new Set(discoveredUrls);
+        let changedWatchers = false;
+        for (const url of currentDiscovered) {
+          if (!watchers.has(url)) {
+            addWatcher({ url, tier: 1 }, true);
+            changedWatchers = true;
+          }
+        }
+        const staleRemovals: Promise<void>[] = [];
+        for (const [url, watcher] of [...watchers.entries()]) {
+          if (watcher.dynamic && !currentDiscovered.has(url) && !watcher.state.adapterConnected && !watcher.state.active) {
+            watcher.controller.abort();
+            watchers.delete(url);
+            staleRemovals.push(watcher.done);
+            changedWatchers = true;
+          }
+        }
+        if (staleRemovals.length > 0) {
+          await Promise.allSettled(staleRemovals);
+        }
+        if (changedWatchers) {
+          publish();
+        }
+      } catch {
+        // Discovery errors are non-fatal; existing watchers continue uninterrupted.
+      }
+      if (!signal.aborted) {
+        await reconnect(signal, discoveryIntervalMs, wakeWatchers);
+      }
+    }
+  })();
+
   try {
-    await Promise.all(options.endpoints.map((endpoint, index) => watch(endpoint, states[index])));
+    await discoveryLoop;
+    await Promise.all([...watchers.values()].map(watcher => watcher.done));
   } finally {
     signal.removeEventListener('abort', stop);
+    for (const watcher of watchers.values()) watcher.controller.abort();
+    await Promise.allSettled([...watchers.values()].map(watcher => watcher.done));
     active?.controller.abort();
     reconcile();
     await selection;
-    await Promise.allSettled([...deferredForwarders].map(fwd => fwd.stop()));
-    deferredForwarders.clear();
     await publication;
   }
 }

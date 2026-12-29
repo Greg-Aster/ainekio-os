@@ -911,7 +911,7 @@ test('local selection ignores saved remote settings and publishes only the selec
   };
   try {
     await runEnvironmentBridgeAgent(controller.signal, {
-      ...config, transport: 'local', remoteAdapterUrl: 'ws://127.0.0.1:18790/environment',
+      ...config, mdnsDiscovery: false, additionalEndpoints: [],
     });
     assert.ok(snapshots.length > 0);
     for (const snapshot of snapshots) assert.deepEqual(snapshot.map(item => item.endpoint), [config.adapterUrl]);
@@ -919,23 +919,10 @@ test('local selection ignores saved remote settings and publishes only the selec
   } finally { controller.abort(); globalThis.fetch = originalFetch; }
 });
 
-test('remote reconnect retains a live tunnel, replaces a failed tunnel, and stops on explicit shutdown', async () => {
-  const bin = path.join(isolatedRoot, 'bin');
-  fs.mkdirSync(bin, { recursive: true });
-  const pids = path.join(isolatedRoot, 'forwarder-pids');
-  fs.writeFileSync(path.join(bin, 'ssh'), `#!/bin/sh\necho $$ >> '${pids}'\nexec '${process.execPath}' -e 'setInterval(() => {}, 1000)'\n`, { mode: 0o700 });
-  const servicesPath = path.join(isolatedRoot, 'etc/services.json');
-  const oldServices = fs.readFileSync(servicesPath, 'utf8');
-  const services = JSON.parse(oldServices);
-  Object.assign(services.services['environment-bridge'], { transport: 'ssh', sshTarget: 'fixture.invalid' });
-  fs.writeFileSync(servicesPath, JSON.stringify(services));
-  const oldPath = process.env.PATH;
+test('configured secondary endpoint reconnects across socket drops and stops cleanly on explicit shutdown', async () => {
   const oldFetch = globalThis.fetch;
-  process.env.PATH = `${bin}:${oldPath}`;
   const controller = new AbortController();
   let connections = 0;
-  let firstPid = 0;
-  let lastPid = 0;
   let failure: unknown;
   scenario = 'remote-reconnect';
   globalThis.fetch = async (url, options) => {
@@ -944,35 +931,31 @@ test('remote reconnect retains a live tunnel, replaces a failed tunnel, and stop
       options?.signal?.addEventListener('abort', () => stream.close(), { once: true });
       void (async () => {
         const attempt = ++connections;
-        while (!controller.signal.aborted) {
-          const values = fs.existsSync(pids) ? fs.readFileSync(pids, 'utf8').trim().split('\n').map(Number) : [];
-          if (values.length >= (attempt === 3 ? 2 : 1)) { lastPid = values.at(-1)!; break; }
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
         assert.equal(controller.signal.aborted, false);
-        if (attempt === 1) { firstPid = lastPid; fixtureSocket.close(); }
-        else if (attempt === 2) {
-          assert.equal(lastPid, firstPid, 'WebSocket reconnect must retain the existing tunnel');
-          process.kill(firstPid, 'SIGTERM');
+        if (attempt < 3) {
+          fixtureSocket.close();
         } else {
-          assert.notEqual(lastPid, firstPid, 'Tunnel loss must create a new tunnel without restarting the agent');
           controller.abort();
         }
       })().catch(error => { failure = error; controller.abort(); });
     } }), { headers: { 'Content-Type': 'text/event-stream' } });
   };
-  const timeout = setTimeout(() => controller.abort(new Error('Remote reconnect test timed out')), 10000);
+  const timeout = setTimeout(() => controller.abort(new Error('Secondary endpoint reconnect test timed out')), 10000);
   try {
     openedUrls = [];
-    await runEnvironmentBridgeAgent(controller.signal, { ...config, transport: 'ssh', adapterUrl: 'ws://unavailable.invalid/environment', remoteAdapterUrl: config.adapterUrl });
+    await runEnvironmentBridgeAgent(controller.signal, {
+      ...config,
+      mdnsDiscovery: false,
+      adapterUrl: config.adapterUrl,
+      additionalEndpoints: [],
+    });
     if (failure) throw failure;
     assert.equal(connections, 3);
-    assert.deepEqual([...new Set(openedUrls)], [config.adapterUrl], 'Remote selection must not open the local endpoint');
-    assert.throws(() => process.kill(lastPid, 0), { code: 'ESRCH' });
+    assert.deepEqual([...new Set(openedUrls)], [config.adapterUrl]);
   } finally {
-    controller.abort(); clearTimeout(timeout);
-    globalThis.fetch = oldFetch; process.env.PATH = oldPath;
-    fs.writeFileSync(servicesPath, oldServices);
+    controller.abort();
+    clearTimeout(timeout);
+    globalThis.fetch = oldFetch;
   }
 });
 
@@ -1069,8 +1052,9 @@ test('graceful Environment Bridge shutdown sends environment.cancel for active c
 
 test.after(() => { socketMock.restore(); coreMock.restore(); fs.rmSync(isolatedRoot, { recursive: true, force: true }); });
 
-test('readConfig enforces TLS on non-loopback endpoints and validates remoteAdapterUrl (H7)', () => {
+test('readConfig enforces TLS on public endpoints while allowing private/WireGuard/mDNS ws:// endpoints (H7)', () => {
   const servicesPath = path.join(isolatedRoot, 'etc/services.json');
+  const overridesPath = path.join(isolatedRoot, 'etc/environment-bridge.json');
   const savedServices = fs.readFileSync(servicesPath, 'utf8');
   const envKeys = ['MH_ENVIRONMENT_ADAPTER_TOKEN', 'MH_ENVIRONMENT_BRIDGE_TOKEN', 'MH_ENVIRONMENT_CORE_URL'];
   const savedEnv = envKeys.map(k => process.env[k]);
@@ -1079,29 +1063,33 @@ test('readConfig enforces TLS on non-loopback endpoints and validates remoteAdap
   try {
     fs.writeFileSync(servicesPath, JSON.stringify({ services: { 'environment-bridge': { adapterUrl: 'ws://remote.example:8790/environment' } } }));
     process.env.MH_ENVIRONMENT_CORE_URL = 'http://127.0.0.1:4321';
-    assert.throws(() => readConfig(), /wss:\/\/ for non-loopback/);
+    assert.throws(() => readConfig(), /wss:\/\/ for non-loopback public hosts/);
 
     fs.writeFileSync(servicesPath, JSON.stringify({ services: { 'environment-bridge': { adapterUrl: 'ws://127.0.0.1:8790/environment' } } }));
     process.env.MH_ENVIRONMENT_CORE_URL = 'http://remote.example:4321';
     assert.throws(() => readConfig(), /https:\/\/ for non-loopback/);
 
-    fs.writeFileSync(servicesPath, JSON.stringify({ services: { 'environment-bridge': {
-      adapterUrl: 'ws://127.0.0.1:8790/environment',
-      remoteAdapterUrl: 'ws://remote.example:18790/environment',
-    } } }));
+    fs.writeFileSync(overridesPath, JSON.stringify({ additionalEndpoints: ['ws://remote.example:18790/environment'] }));
     process.env.MH_ENVIRONMENT_CORE_URL = 'http://127.0.0.1:4321';
-    assert.throws(() => readConfig(), /wss:\/\/ for non-loopback/);
+    assert.throws(() => readConfig(), /wss:\/\/ for non-loopback public hosts/);
 
     fs.writeFileSync(servicesPath, JSON.stringify({ services: { 'environment-bridge': {
       adapterUrl: 'wss://remote.example/environment',
-      remoteAdapterUrl: 'ws://[::1]:18790/environment',
     } } }));
+    fs.writeFileSync(overridesPath, JSON.stringify({
+      additionalEndpoints: ['ws://10.77.42.3:8790/environment', 'ws://[::1]:18790/environment', 'ws://q6a.local:8790/environment'],
+    }));
     process.env.MH_ENVIRONMENT_CORE_URL = 'https://core.example';
     const ok = readConfig();
     assert.equal(ok.adapterUrl, 'wss://remote.example/environment');
-    assert.equal(ok.remoteAdapterUrl, 'ws://[::1]:18790/environment');
+    assert.deepEqual(ok.additionalEndpoints, [
+      'ws://10.77.42.3:8790/environment',
+      'ws://[::1]:18790/environment',
+      'ws://q6a.local:8790/environment',
+    ]);
     assert.equal(ok.coreUrl, 'https://core.example');
   } finally {
+    fs.rmSync(overridesPath, { force: true });
     fs.writeFileSync(servicesPath, savedServices);
     envKeys.forEach((k, i) => { if (savedEnv[i] === undefined) delete process.env[k]; else process.env[k] = savedEnv[i]; });
   }

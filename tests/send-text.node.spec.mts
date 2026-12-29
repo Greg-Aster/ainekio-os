@@ -264,8 +264,6 @@ test('consumeActionStream forwards SSE external-speech events to sendExternalSpe
         serviceToken: 'fixture-token',
         adapterToken: 'fixture-adapter-token',
         graph: 'environment',
-        followRobot: false,
-        transport: 'local',
       },
       'fixture-body-session',
       async () => {},

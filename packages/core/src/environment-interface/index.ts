@@ -12,3 +12,4 @@ export * from './active-task.js';
 export * from './tool-loop.js';
 export * from './vlm-image.js';
 export * from './parallel-reflex.js';
+export * from './bridge-connection-config.js';

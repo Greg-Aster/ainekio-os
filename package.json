@@ -39,7 +39,7 @@
 		"test:architecture-map": "node --import tsx --test apps/site/src/components/architecture-map/canvas-model.spec.ts",
 		"test:qualification": "node --import tsx --test tests/qualification/*.spec.ts",
 		"qualification:relock": "node --import tsx scripts/relock-qualification.ts",
-		"test:launcher": "node --import tsx --test tests/launcher-shutdown.spec.ts tests/environment-forwarder.spec.ts packages/core/src/infrastructure/event-bus/server.spec.ts packages/core/src/agent-process-runner.spec.ts packages/core/src/cloudflare-exposure.spec.ts packages/core/src/tunnels-perimeter.spec.ts apps/site/build-release.spec.mjs",
+		"test:launcher": "node --import tsx --test tests/launcher-shutdown.spec.ts brain/agents/environment-bridge/connection-modes.spec.ts packages/core/src/infrastructure/event-bus/server.spec.ts packages/core/src/agent-process-runner.spec.ts packages/core/src/cloudflare-exposure.spec.ts packages/core/src/tunnels-perimeter.spec.ts apps/site/build-release.spec.mjs",
 		"smoke:vision": "node --import tsx scripts/smoke-vision.ts",
 		"validate:agent-monitor": "node --import tsx --test scripts/validate-agent-monitor.spec.ts packages/core/src/audit.spec.ts packages/core/src/agent-catalog.spec.ts packages/core/src/agent-catalog-api.spec.ts packages/core/src/queue/agent-catalog-ui-architecture.spec.ts",
 		"validate:security-routes": "node --import tsx scripts/validate-security-routes.ts",

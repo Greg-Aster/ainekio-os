@@ -3206,7 +3206,7 @@ test('EnvironmentBridgeDiagnostics clamps non-finite/negative telemetry, suppres
   assert.doesNotMatch(diagSource, /setInterval|\{@html|innerHTML/);
 });
 
-test('BodyConnectionSelector sanitizes sshGatewayPort, guards busy submit, resets on bridge loss, and keys connections', async () => {
+test('BodyConnectionSelector normalizes endpoints, defaults local URL & mDNS, guards busy submit, resets on bridge loss, and keys connections', async () => {
   const { render } = await import('svelte/server');
   const submitted: Array<{ agent: string; settings: Record<string, string | number | boolean> }> = [];
   const componentSource = read('./BodyConnectionSelector.svelte');
@@ -3215,7 +3215,7 @@ test('BodyConnectionSelector sanitizes sshGatewayPort, guards busy submit, reset
   const nonReactive = ast.statements.filter(node => !ts.isImportDeclaration(node) && !ts.isLabeledStatement(node));
   const reactive = ast.statements.filter(ts.isLabeledStatement);
   const context = vm.createContext({
-    Number, String, Math, Boolean,
+    Number, String, Math, Boolean, Array,
     __onConnect: async (agent: string, settings: Record<string, string | number | boolean>) => {
       submitted.push({ agent, settings });
     },
@@ -3225,35 +3225,24 @@ test('BodyConnectionSelector sanitizes sshGatewayPort, guards busy submit, reset
   run('onConnect = __onConnect');
   const syncReactive = () => vm.runInContext(transpile(reactive.map(node => node.getText(ast)).join('\n')), context);
 
-  // Hydrate with empty/invalid sshGatewayPort while route is local (SSH input unmounted) -> falls back to 8790
-  for (const invalidPort of ['', '   ', 0, -5, Number.NaN, 'invalid', Number.POSITIVE_INFINITY, null, undefined]) {
-    context.__invalidPort = invalidPort;
-    run(`initialized = false; agents = [{
-      id: 'environment-bridge',
-      variables: [
-        { key: 'transport', value: 'local' },
-        { key: 'adapterUrl', value: 'ws://127.0.0.1:8790/environment' },
-        { key: 'sshGatewayPort', value: __invalidPort },
-      ],
-    }]`);
-    syncReactive();
-    assert.equal(run('sshGatewayPort'), 8790, `invalid port ${String(invalidPort)} must hydrate to 8790`);
-    await run('connect()');
-    assert.equal(submitted.at(-1)?.settings.sshGatewayPort, 8790, `invalid port ${String(invalidPort)} must submit 8790`);
-  }
-
-  // Clamping high / fractional ports and direct empty submit coercion
-  run('sshGatewayPort = 70000');
+  // Hydrates clean defaults when variables are empty/missing and normalizes comma/newline endpoints
+  run(`initialized = false; agents = [{
+    id: 'environment-bridge',
+    variables: [
+      { key: 'adapterUrl', value: '' },
+      { key: 'additionalEndpoints', value: 'ws://10.77.42.2:8790/environment,  \\n wss://remote.example/environment ' },
+    ],
+  }]`);
+  syncReactive();
+  assert.equal(run('localUrl'), 'ws://127.0.0.1:8790/environment');
+  assert.equal(run('mdnsDiscovery'), true);
+  assert.equal(run('additionalEndpointsText'), 'ws://10.77.42.2:8790/environment\nwss://remote.example/environment');
   await run('connect()');
-  assert.equal(submitted.at(-1)?.settings.sshGatewayPort, 65535);
-
-  run('sshGatewayPort = 9001.9');
-  await run('connect()');
-  assert.equal(submitted.at(-1)?.settings.sshGatewayPort, 9001);
-
-  run("sshGatewayPort = ''");
-  await run('connect()');
-  assert.equal(submitted.at(-1)?.settings.sshGatewayPort, 8790);
+  assert.deepEqual({ ...submitted.at(-1)?.settings }, {
+    adapterUrl: 'ws://127.0.0.1:8790/environment',
+    mdnsDiscovery: true,
+    additionalEndpoints: 'ws://10.77.42.2:8790/environment\nwss://remote.example/environment',
+  });
 
   // Busy guard prevents duplicate submissions
   const countBeforeBusy = submitted.length;
@@ -3269,23 +3258,39 @@ test('BodyConnectionSelector sanitizes sshGatewayPort, guards busy submit, reset
   const freshAgents = [{
     id: 'environment-bridge',
     variables: [
-      { key: 'adapterUrl', value: 'ws://fresh-host:8790/environment' },
-      { key: 'sshGatewayPort', value: 9123 },
+      { key: 'adapterUrl', value: 'ws://192.168.0.44:8790/environment' },
+      { key: 'mdnsDiscovery', value: false },
+      { key: 'additionalEndpoints', value: 'ws://10.77.42.3:8790/environment' },
     ],
   }];
   context.__freshAgents = freshAgents;
   run('agents = __freshAgents');
   syncReactive();
   assert.equal(run('initialized'), true);
-  assert.equal(run('localUrl'), 'ws://fresh-host:8790/environment');
-  assert.equal(run('sshGatewayPort'), 9123);
+  assert.equal(run('localUrl'), 'ws://192.168.0.44:8790/environment');
+  assert.equal(run('mdnsDiscovery'), false);
+  assert.equal(run('additionalEndpointsText'), 'ws://10.77.42.3:8790/environment');
 
-  // Verify keyed {#each} and safe SSR rendering when optional connections is omitted
+  // Verify keyed {#each}, mDNS label rendering, and safe SSR rendering when optional connections is omitted
   assert.match(componentSource, /\{#each connections \?\? \[\] as connection \(connection\.endpoint\)\}/);
   assert.doesNotMatch(componentSource, /setInterval|\{@html|innerHTML/);
   const rendered = renderedComponent('./BodyConnectionSelector.svelte', {});
-  const html = render(rendered, { props: { agents: freshAgents, connections: undefined } }).body;
+  const html = render(rendered, {
+    props: {
+      agents: freshAgents,
+      connections: [{
+        endpoint: 'ws://192.168.0.88:8790/environment',
+        discovered: true,
+        adapterConnected: true,
+        connected: true,
+        robotId: 'ainekio-01',
+        active: true,
+        ready: true,
+      }],
+    },
+  }).body;
   assert.match(html, /Body connection/);
+  assert.match(html, /\(LAN mDNS\)/);
 });
 
 test('AgentMonitor clamps formatUptime, guards connectBody against concurrent agent ops, and clears saved fieldDrafts', async () => {
@@ -3316,15 +3321,15 @@ test('AgentMonitor clamps formatUptime, guards connectBody against concurrent ag
   ui.run("controllingAgent = ''");
 
   // connectBody clears matching fieldDrafts keys after persisting and preserves unrelated drafts
-  ui.run("fieldDrafts = { 'environment-bridge.adapterUrl': 'ws://stale', 'environment-bridge.transport': 'ssh', 'curator.interval': 45 }");
-  await ui.run("connectBody('environment-bridge', { adapterUrl: 'ws://saved', transport: 'local' })");
+  ui.run("fieldDrafts = { 'environment-bridge.adapterUrl': 'ws://stale', 'environment-bridge.mdnsDiscovery': true, 'curator.interval': 45 }");
+  await ui.run("connectBody('environment-bridge', { adapterUrl: 'ws://127.0.0.1:8790/environment', mdnsDiscovery: false })");
   assert.deepEqual({ ...ui.run('fieldDrafts') }, { 'curator.interval': 45 });
 
   // Partial failure clears only the keys that actually persisted
-  ui.run("fieldDrafts = { 'environment-bridge.adapterUrl': 'ws://stale-1', 'environment-bridge.transport': 'ssh' }");
-  failKey = 'transport';
-  await ui.run("connectBody('environment-bridge', { adapterUrl: 'ws://persisted', transport: 'cloudflare' })");
-  assert.deepEqual({ ...ui.run('fieldDrafts') }, { 'environment-bridge.transport': 'ssh' });
+  ui.run("fieldDrafts = { 'environment-bridge.adapterUrl': 'ws://stale-1', 'environment-bridge.additionalEndpoints': 'ws://10.77.42.2:8790/environment' }");
+  failKey = 'additionalEndpoints';
+  await ui.run("connectBody('environment-bridge', { adapterUrl: 'ws://127.0.0.1:8790/environment', additionalEndpoints: 'ws://10.77.42.3:8790/environment' })");
+  assert.deepEqual({ ...ui.run('fieldDrafts') }, { 'environment-bridge.additionalEndpoints': 'ws://10.77.42.2:8790/environment' });
   assert.doesNotMatch(read('./AgentMonitor.svelte'), /setInterval|\{@html|innerHTML/);
 });
 

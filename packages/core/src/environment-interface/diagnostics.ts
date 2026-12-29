@@ -93,6 +93,7 @@ export interface EnvironmentBodyConnection {
   active: boolean;
   ready?: boolean;
   error?: string;
+  discovered?: boolean;
 }
 
 let connections: EnvironmentBodyConnection[] = [];
@@ -105,6 +106,7 @@ export function recordEnvironmentBodyConnections(value: unknown): EnvironmentBri
   const previous = connections;
   const next: EnvironmentBodyConnection[] = value.map(item => ({ endpoint: item.endpoint, adapterConnected: item.adapterConnected === true,
     connected: item.connected, active: item.active, ready: item.ready === true,
+    ...(item.discovered === true ? { discovered: true } : {}),
     ...Object.fromEntries(['sessionId', 'gatewayInstance', 'robotId', 'error']
       .filter(key => typeof item[key] === 'string').map(key => [key, item[key]])) }));
   const activeSessionIds = new Set(

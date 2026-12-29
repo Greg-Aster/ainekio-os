@@ -242,7 +242,7 @@ test('startAgentProcess sanitizes child env, rejects traversal names, captures d
   }
 })
 
-test('agent-monitor status read does not mutate running.json and setAgentVariable validates select, ws url, and number fields', async () => {
+test('agent-monitor status read does not mutate running.json and setAgentVariable validates bridge url, non-editable keys, and number fields', async () => {
   const { getAgentStatuses, setAgentVariable } = await import('./agent-monitor.js')
   const runningPath = path.join(systemPaths.logs, 'agents', 'running.json')
   fs.mkdirSync(path.dirname(runningPath), { recursive: true, mode: 0o700 })
@@ -252,7 +252,7 @@ test('agent-monitor status read does not mutate running.json and setAgentVariabl
   assert.equal(fs.readFileSync(runningPath, 'utf8'), staleRaw, 'read-only getAgentStatuses must not mutate running.json')
 
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
-  fs.writeFileSync(path.join(root, 'etc', 'services.json'), JSON.stringify({
+  const servicesRaw = JSON.stringify({
     version: '1.0.0',
     services: {
       'environment-bridge': {
@@ -264,16 +264,17 @@ test('agent-monitor status read does not mutate running.json and setAgentVariabl
         startOnSystemBoot: true,
         autoRestart: true,
         maxRetries: 3,
-        transport: 'local',
         adapterUrl: 'ws://127.0.0.1:8790/environment',
       },
     },
-  }, null, 2))
+  }, null, 2)
+  fs.writeFileSync(path.join(root, 'etc', 'services.json'), servicesRaw)
   fs.writeFileSync(path.join(root, 'etc', 'agents.json'), JSON.stringify({ version: '1.0.0', revision: 1, globalSettings: { pauseAll: false, timezone: 'UTC' }, agents: {} }))
 
-  assert.throws(() => setAgentVariable('environment-bridge', 'transport', 'invalid-route'), /must be one of/)
+  assert.throws(() => setAgentVariable('environment-bridge', 'transport', 'invalid-route'), /not editable/)
   assert.throws(() => setAgentVariable('environment-bridge', 'adapterUrl', 'http://127.0.0.1:8790'), /ws:\/\/ or wss:\/\//)
   assert.throws(() => setAgentVariable('environment-bridge', 'adapterUrl', 'javascript:alert(1)'), /ws:\/\/ or wss:\/\//)
+  assert.throws(() => setAgentVariable('environment-bridge', 'adapterUrl', 'ws://bridge.example.test/environment'), /must use wss:\/\/ for non-loopback public hosts/)
   assert.throws(() => setAgentVariable('environment-bridge', 'maxRetries', -1), /non-negative number/)
   assert.throws(() => setAgentVariable('environment-bridge', 'maxRetries', true), /non-negative number/)
   assert.throws(() => setAgentVariable('environment-bridge', 'maxRetries', null), /non-negative number/)
@@ -282,6 +283,7 @@ test('agent-monitor status read does not mutate running.json and setAgentVariabl
 
   const ok = setAgentVariable('environment-bridge', 'adapterUrl', 'wss://bridge.example.test/environment')
   assert.equal(ok.variables.find(v => v.key === 'adapterUrl')?.value, 'wss://bridge.example.test/environment')
+  assert.equal(fs.readFileSync(path.join(root, 'etc', 'services.json'), 'utf8'), servicesRaw, 'adapterUrl override must not mutate tracked etc/services.json')
 })
 
 test('pruneDeadAgents atomically removes dead PID and recycled procStartTime entries while keeping live agents', async () => {

@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import { attachSocketHeartbeat, runBodyConnection } from './connections.js';
+import { discoverMdnsBridgeEndpoints } from './mdns-discovery.js';
 import path from 'node:path';
 import WebSocket, { type RawData } from 'ws';
 import { acquireLock } from '@metahuman/core';
 import {
   normalizeEnvironmentPerception,
+  resolveBridgeConnectionSettings,
   type EnvironmentFeedback,
   type EnvironmentObservation,
 } from '@metahuman/core/environment-interface';
@@ -57,7 +59,7 @@ export function readConfig(): BridgeConfig {
     ) as ServiceConfig;
   } catch {}
   const service = serviceConfig.services?.['environment-bridge'] ?? {};
-  const adapterUrl = configValue(service, 'adapterUrl');
+  const resolved = resolveBridgeConnectionSettings(service, ROOT);
   const graph = process.env.MH_ENVIRONMENT_GRAPH?.trim()
     || configValue(service, 'graph')
     || 'environment';
@@ -66,13 +68,6 @@ export function readConfig(): BridgeConfig {
   const coreUrl = process.env.MH_ENVIRONMENT_CORE_URL?.trim()
     || 'http://127.0.0.1:4321';
 
-  if (!adapterUrl) throw new Error('Environment adapter URL is not configured');
-  const parsed = validateBridgeUrl(adapterUrl, ['ws:', 'wss:'], 'Environment adapter URL');
-  const transport = (configValue(service, 'transport') || 'local') as BridgeConfig['transport'];
-  const rawRemoteAdapterUrl = configValue(service, 'remoteAdapterUrl');
-  const remoteAdapterUrl = rawRemoteAdapterUrl
-    ? validateBridgeUrl(rawRemoteAdapterUrl, ['ws:', 'wss:'], 'Environment remote adapter URL').toString()
-    : undefined;
   const parsedCoreUrl = validateBridgeUrl(coreUrl, ['http:', 'https:'], 'Environment core URL');
   if (!adapterToken) throw new Error('MH_ENVIRONMENT_ADAPTER_TOKEN is not configured');
   if (!serviceToken) throw new Error('MH_ENVIRONMENT_BRIDGE_TOKEN is not configured');
@@ -81,10 +76,10 @@ export function readConfig(): BridgeConfig {
   }
 
   return {
-    adapterUrl: parsed.toString(),
-    followRobot: service.followRobot === true,
-    transport,
-    remoteAdapterUrl,
+    adapterUrl: resolved.adapterUrl,
+    additionalEndpoints: resolved.additionalEndpoints,
+    mdnsDiscovery: resolved.mdnsDiscovery,
+    mdnsService: resolved.mdnsService,
     adapterToken,
     coreUrl: parsedCoreUrl.toString().replace(/\/$/, ''),
     serviceToken,
@@ -102,6 +97,7 @@ async function connectOnce(
 ): Promise<void> {
   if (signal.aborted) return;
   const websocket = new WebSocket(config.adapterUrl, {
+    headers: { Authorization: `Bearer ${config.adapterToken}` },
     maxPayload: CONTROL_SOCKET_MAX_PAYLOAD,
     perMessageDeflate: false,
     followRedirects: false,
@@ -537,16 +533,18 @@ export async function runEnvironmentBridgeAgent(
   }
 
   try {
-    const remote = config.transport === 'ssh' || config.transport === 'cloudflare';
-    if (!config.followRobot && remote && !config.remoteAdapterUrl) {
-      throw new Error('Remote Environment Bridge transport requires remoteAdapterUrl');
-    }
+    const additional = (config.additionalEndpoints ?? []).map(url => ({ url, tier: 2 }));
+    const useMdns = config.mdnsDiscovery === true && Boolean(config.mdnsService);
     await runBodyConnection({
-      endpoints: config.followRobot
-        ? [{ url: config.adapterUrl }, ...(remote && config.remoteAdapterUrl
-          ? [{ url: config.remoteAdapterUrl, remote: true }] : [])]
-        : [{ url: remote ? config.remoteAdapterUrl! : config.adapterUrl, remote }],
+      endpoints: [{ url: config.adapterUrl, tier: 0 }, ...additional],
       token: config.adapterToken,
+      discoverEndpoints: useMdns
+        ? discoverySignal => discoverMdnsBridgeEndpoints({
+          serviceType: config.mdnsService!,
+          primaryAdapterUrl: config.adapterUrl,
+          signal: discoverySignal,
+        })
+        : undefined,
       connect: (adapterUrl, connectionSignal, ready) => connectOnce({ ...config, adapterUrl }, connectionSignal, ready, signal),
       changed: connections => postJson(
         config,

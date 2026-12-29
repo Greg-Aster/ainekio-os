@@ -17,6 +17,7 @@ export interface EnvironmentBodyConnection {
   active: boolean
   ready?: boolean
   error?: string
+  discovered?: boolean
 }
 
 export interface EnvironmentBridgeDiagnosticsSession {

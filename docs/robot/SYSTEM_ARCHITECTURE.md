@@ -381,7 +381,7 @@ model does not move durable task state to that server.
 | Robot → Body Control | Robot initiates authenticated `/robot`, default port **8790**; gateway assigns session epochs and command sequences |
 | Operator → Body Control | Dashboard HTTP, default **8791**, independent of Ainekio OS's web UI |
 | Simulator browser → Body Control | Body Control serves the local simulator on **8792** by default. The virtual robot connects through authenticated `/robot` on **8790** |
-| Bridge → Body Control | Authenticated `/environment` on **8790**; gateway accepts loopback peers. Remote SSH/Cloudflare forwarding terminates there |
+| Bridge → Body Control | Authenticated `/environment` on **8790** (`Authorization: Bearer` `hmac.compare_digest` + handshake token over `ws://` loopback/LAN/private/WireGuard or `wss://`) |
 | Bridge ↔ Ainekio OS Core | Loopback-only service-token `/api/environment-bridge/*` (`observation`, `action-result`, `visual-result`, `telemetry`, `diagnostics/audio`, `behavior-settings`, and `/stream` SSE); owner-guarded `/api/environment-bridge/{status,diagnostics/media}` and `/api/executions/:executionId/frames/:frameId` (for `Conversation Image Output`) |
 | Freestyle executor → generator | Configured HTTP endpoint, default `127.0.0.1:8794`; generator calls shared `llama.cpp` or Big Brother over SSH |
 | Gateway ↔ neural gait service | Local HTTP/MuJoCo policy service, default `127.0.0.1:8796` |
@@ -754,7 +754,7 @@ Paths below are implementation owners, not proposed replacement services.
 | Authenticated robot maintenance HTTP | Ainekio [`robot_learning_transport.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/robot_learning_transport.py); gait service owns its supplied persistent transport, while Freestyle owns its supplied sparse transport |
 | Learned movement generation and execution | Ainekio [`experiments/freestyle/`](https://github.com/Greg-Aster/Ainekio-bot/tree/dev/experiments/freestyle) (`bridge.py` RAM-sensor fast path and `neural_pose/goals.py` `< 2 ms` sit-aware `compile_parameterized_intent`, loaded by `dashboard/server.py`; procedural `neural_pose/presence.py` is retired) and Core [`environment-interface/posture-intent.ts`](../../packages/core/src/environment-interface/posture-intent.ts) (`deriveRobotPostureStance`, `extractToolMotionIntent`, `shouldDispatchConcurrentTerminalEmote`); this is an active runtime dependency despite the directory name |
 | Compact episode diagnostics | Ainekio [`Master/gateway/episodes.py`](https://github.com/Greg-Aster/Ainekio-bot/blob/dev/Master/gateway/episodes.py), served at `GET /api/episodes` by `dashboard/server.py` and via `python3 -m gateway.episodes` |
-| Host selection, reconnect and tunnel lifecycle | Ainekio OS [connection lifecycle](../../brain/agents/environment-bridge/), [`forwarder.ts`](../../brain/agents/environment-bridge/forwarder.ts) and Bridge `core.ts` |
+| Host selection, mDNS discovery and reconnect lifecycle | Ainekio OS [connection lifecycle](../../brain/agents/environment-bridge/connections.ts), [`mdns-discovery.ts`](../../brain/agents/environment-bridge/mdns-discovery.ts), [`bridge-connection-config.ts`](../../packages/core/src/environment-interface/bridge-connection-config.ts), and Bridge `core.ts` |
 | Work admission and finite execution | Core [`queue/queue-system.ts`](../../packages/core/src/queue/queue-system.ts), `execution-engine.ts`; other processes submit through `work-submission.ts` |
 | Graph execution, suspension, results and recovery | Core [`graph-executor.ts`](../../packages/core/src/graph-executor.ts) and [`durable-execution/`](../../packages/core/src/durable-execution/) |
 | Task-selection schema, validation, context and planning-delegation contract | Core [`environment-interface/task-selection.ts`](../../packages/core/src/environment-interface/task-selection.ts); graph nodes and training-evidence readers consume this domain contract |
@@ -849,15 +849,18 @@ motion execution; Ainekio OS owns cognition and durable objectives. Model-backed
 behavior selection remains with the relevant models, while transport and UI
 layers report observations and outcomes.
 
-One Environment Bridge owns the gateway connection. With **Follow active Body
-Control across saved hosts** enabled, it watches the configured local host and
-saved SSH or Cloudflare route concurrently while maintaining a single Body
-Control action stream. An authenticated host remains usable without a physical
+One Environment Bridge owns the gateway connection over native `ws://` / `wss://`
+WebSockets authenticated with the 256-bit Bearer adapter token. It automatically
+prioritizes local loopback (`ws://127.0.0.1:8790/environment`), then LAN mDNS
+(`_ainekio._tcp`) and any additional private/WireGuard (`ws://`) or public
+(`wss://`) endpoints saved in gitignored host-local overrides via
+[`bridge-connection-config.ts`](../../packages/core/src/environment-interface/bridge-connection-config.ts),
+maintaining a single Body Control action stream without subprocess tunnel wrappers
+or manual mode lockouts. An authenticated host remains usable without a physical
 robot (including for host computer speech). A host advertising an active robot
 takes precedence over a host without one, and the bridge follows whichever
-active robot Body Control reports. Manual mode connects only to the explicitly
-selected host (manual Local closes the remote forwarder). WireGuard remains an
-OS-managed interface.
+active robot Body Control reports. WireGuard (`wg-robot`) remains an OS-managed
+interface treated as standard private IP space (`10.0.0.0/8`).
 
 Authenticated Body Control availability, physical robot availability, and Core
 stream readiness are reported separately. Agent Monitor exposes Environment

@@ -29,6 +29,7 @@ import {
   getEnvironmentActionSubscriberCount,
   getEnvironmentBridgeDiagnosticsSnapshot,
   summarizeEnvironmentBridgeState,
+  validateBridgeUrl,
 } from './environment-interface/index.js';
 import type {
   AgentDataPanel,
@@ -505,15 +506,7 @@ function coerceAgentVariable(value: unknown, descriptor: AgentVariableDescriptor
     }
     const text = String(value ?? '').trim();
     if (text) {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(text);
-      } catch {
-        throw new Error(`${descriptor.label} must be a valid ws:// or wss:// URL`);
-      }
-      if (parsedUrl.protocol !== 'ws:' && parsedUrl.protocol !== 'wss:') {
-        throw new Error(`${descriptor.label} must use ws:// or wss:// scheme`);
-      }
+      return validateBridgeUrl(text, ['ws:', 'wss:'], descriptor.label).toString();
     }
     return text;
   }

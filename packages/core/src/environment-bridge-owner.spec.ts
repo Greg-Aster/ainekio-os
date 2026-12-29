@@ -11,10 +11,21 @@ process.env.METAHUMAN_ROOT = fixture;
 fs.mkdirSync(path.join(fixture, 'etc'), { recursive: true });
 fs.symlinkSync(path.join(sourceRoot, 'node_modules'), path.join(fixture, 'node_modules'), 'dir');
 const ids = ['environment-bridge'];
+const initialServicesJson = JSON.stringify({
+  services: Object.fromEntries(ids.map(id => [id, {
+    id,
+    enabled: true,
+    type: 'manual',
+    startOnSystemBoot: true,
+    agentPath: 'environment-bridge/index.ts',
+    adapterUrl: 'ws://127.0.0.1:8790/environment',
+    mdnsDiscovery: true,
+    mdnsService: '_ainekio._tcp',
+    graph: 'environment',
+  }])),
+}, null, 2);
 fs.writeFileSync(path.join(fixture, 'etc/agents.json'), JSON.stringify({ agents: {} }));
-fs.writeFileSync(path.join(fixture, 'etc/services.json'), JSON.stringify({ services: Object.fromEntries(ids.map(id => [id, {
-  id, enabled: true, type: 'manual', startOnSystemBoot: true, agentPath: 'environment-bridge/index.ts',
-}])) }));
+fs.writeFileSync(path.join(fixture, 'etc/services.json'), initialServicesJson);
 for (const id of ids) {
   const directory = path.join(fixture, 'brain/agents/environment-bridge');
   fs.mkdirSync(directory, { recursive: true });
@@ -31,43 +42,46 @@ const { setAuditEnabled } = await import('./audit.js');
 const { eventBus } = await import('./infrastructure/event-bus/client.js');
 setAuditEnabled(false);
 
-test('connection settings use the existing service owner and retain both remote routes', async () => {
+test('connection settings persist in gitignored etc/environment-bridge.json without mutating etc/services.json', async () => {
   const { setAgentVariable } = await import('./agent-monitor.js');
-  setAgentVariable(ids[0], 'cloudflareHostname', 'bridge.example.invalid');
-  setAgentVariable(ids[0], 'sshTarget', 'operator@workshop-host');
-  setAgentVariable(ids[0], 'sshGatewayPort', 9876);
-  setAgentVariable(ids[0], 'transport', 'ssh');
   setAgentVariable(ids[0], 'adapterUrl', 'ws://127.0.0.1:8790/environment');
-  setAgentVariable(ids[0], 'remoteAdapterUrl', 'ws://127.0.0.1:18790/environment');
-  setAgentVariable(ids[0], 'followRobot', true);
-  let config = JSON.parse(fs.readFileSync(path.join(fixture, 'etc/services.json'), 'utf8'));
-  assert.equal(config.services[ids[0]].remoteAdapterUrl, 'ws://127.0.0.1:18790/environment');
-  assert.equal(config.services[ids[0]].followRobot, true);
-  assert.equal(config.services[ids[0]].transport, 'ssh');
-  assert.equal(config.services[ids[0]].sshTarget, 'operator@workshop-host');
-  assert.equal(config.services[ids[0]].sshGatewayPort, 9876);
-  assert.equal(config.services[ids[0]].cloudflareHostname, 'bridge.example.invalid');
-  setAgentVariable(ids[0], 'transport', 'cloudflare');
-  config = JSON.parse(fs.readFileSync(path.join(fixture, 'etc/services.json'), 'utf8'));
-  assert.equal(config.services[ids[0]].sshTarget, 'operator@workshop-host');
-  assert.equal(config.services[ids[0]].transport, 'cloudflare');
-  setAgentVariable(ids[0], 'transport', 'local');
-  config = JSON.parse(fs.readFileSync(path.join(fixture, 'etc/services.json'), 'utf8'));
-  assert.equal(config.services[ids[0]].transport, 'local');
-  assert.equal(config.services[ids[0]].sshTarget, 'operator@workshop-host');
-  assert.equal(config.services[ids[0]].remoteAdapterUrl, 'ws://127.0.0.1:18790/environment');
+  setAgentVariable(ids[0], 'mdnsDiscovery', false);
+  setAgentVariable(
+    ids[0],
+    'additionalEndpoints',
+    'ws://10.77.42.3:8790/environment\nws://192.168.0.44:8790/environment\nwss://remote.example/environment',
+  );
+
+  assert.equal(
+    fs.readFileSync(path.join(fixture, 'etc/services.json'), 'utf8'),
+    initialServicesJson,
+    'UI / monitor connection saves must never mutate git-tracked etc/services.json',
+  );
+
+  const localOverrides = JSON.parse(fs.readFileSync(path.join(fixture, 'etc/environment-bridge.json'), 'utf8'));
+  assert.equal(localOverrides.adapterUrl, 'ws://127.0.0.1:8790/environment');
+  assert.equal(localOverrides.mdnsDiscovery, false);
+  assert.deepEqual(localOverrides.additionalEndpoints, [
+    'ws://10.77.42.3:8790/environment',
+    'ws://192.168.0.44:8790/environment',
+    'wss://remote.example/environment',
+  ]);
+
+  assert.throws(
+    () => setAgentVariable(ids[0], 'additionalEndpoints', 'ws://public-host.example:8790/environment'),
+    /must use wss:\/\/ for non-loopback public hosts/,
+  );
   assert.equal(getRunningAgents().length, 0, 'saving alone must not start a connection');
 });
 
-test('one catalogued connection owner starts once and preserves configured endpoints', async () => {
+test('one catalogued connection owner starts once and preserves tracked service config', async () => {
   const result = await startAgentProcess(ids[0], { source: 'connection-fixture', useBootstrap: false,
     waitForMs: 3000, checkLock: true });
   assert.equal(result.success, true, result.error);
   const again = await startAgentProcess(ids[0], { source: 'connection-fixture', checkLock: true });
   assert.equal(again.alreadyRunning, true);
   assert.equal(getRunningAgents().filter(agent => ids.includes(agent.name)).length, 1);
-  const config = JSON.parse(fs.readFileSync(path.join(fixture, 'etc/services.json'), 'utf8'));
-  assert.deepEqual(Object.keys(config.services), ids);
+  assert.equal(fs.readFileSync(path.join(fixture, 'etc/services.json'), 'utf8'), initialServicesJson);
 });
 
 test.after(async () => {

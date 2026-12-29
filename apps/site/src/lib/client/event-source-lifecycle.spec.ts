@@ -842,25 +842,25 @@ test('Monitor body connection saves settings, reports exact partial-save failure
     return monitorResponse({ success: true, taskId: 'fixture-task' });
   });
   try {
-    await ui.read("connectBody('environment-bridge', { adapterUrl: 'ws://fixture', followRobot: true })");
+    await ui.read("connectBody('environment-bridge', { adapterUrl: 'ws://127.0.0.1:8790/environment', mdnsDiscovery: true })");
     assert.deepEqual(ui.requests.map(request => request.url), ['/api/monitor/agent-variable', '/api/monitor/agent-variable', '/api/agents/run']);
     ui.read("runningAgents = [{ name: 'environment-bridge' }]");
-    await ui.read("connectBody('environment-bridge', { transport: 'local' })");
+    await ui.read("connectBody('environment-bridge', { mdnsDiscovery: false })");
     assert.deepEqual(JSON.parse(String(ui.requests.at(-1)?.options?.body)), { action: 'restart', agent: 'environment-bridge' });
 
     // Partial save failure on second key reports saved first key and failed second key without requesting a switch.
     const before = ui.requests.length;
-    failOnKey = 'transport';
-    await ui.read("connectBody('environment-bridge', { adapterUrl: 'ws://ok', transport: 'ssh' })");
+    failOnKey = 'additionalEndpoints';
+    await ui.read("connectBody('environment-bridge', { adapterUrl: 'ws://127.0.0.1:8790/environment', additionalEndpoints: 'ws://10.77.42.2:8790/environment' })");
     assert.equal(ui.requests.length, before + 2, 'partial settings failure must stop before requesting a connection switch');
     assert.match(ui.read('feedback.text'), /no connection switch requested/);
-    assert.match(ui.read('feedback.text'), /Saved adapterUrl before failing on transport/);
+    assert.match(ui.read('feedback.text'), /Saved adapterUrl before failing on additionalEndpoints/);
 
     // Unmount aborts in-flight connectBody cleanly.
     failOnKey = '';
     holdNext = true;
     ui.mount();
-    const pendingConnect = ui.read("connectBody('environment-bridge', { adapterUrl: 'ws://abort', transport: 'ssh' })");
+    const pendingConnect = ui.read("connectBody('environment-bridge', { adapterUrl: 'ws://127.0.0.1:8790/environment', mdnsDiscovery: true })");
     assert.equal(ui.requests.at(-1)?.options?.signal?.aborted, false);
     ui.unmount();
     assert.equal(ui.requests.at(-1)?.options?.signal?.aborted, true);

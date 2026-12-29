@@ -123,6 +123,7 @@ profiles/*/etc/*.pem
 /etc/legacy/
 /etc/default-user.txt
 /etc/model-registry.json
+/etc/environment-bridge.json
 /etc/cognitive-graphs/backups/
 /etc/cognitive-graphs/custom/
 /etc/cognitive-graphs/*.backup-*

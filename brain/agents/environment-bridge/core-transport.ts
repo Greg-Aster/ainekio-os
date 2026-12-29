@@ -1,38 +1,26 @@
 import type { RawData } from 'ws';
-import type { EnvironmentObservation } from '@metahuman/core/environment-interface';
+import {
+  isLoopbackBridgeHost,
+  isPrivateOrMdnsBridgeHost,
+  validateBridgeUrl,
+  type EnvironmentObservation,
+} from '@metahuman/core/environment-interface';
 import type { ParsedAudioUtterance } from './audio-transport.js';
+
+export {
+  isLoopbackBridgeHost,
+  isPrivateOrMdnsBridgeHost,
+  validateBridgeUrl,
+};
 
 const MAX_ACTION_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 const AUDIO_UTTERANCE_MAGIC = Buffer.from('AIKAUD01', 'ascii');
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
-
-function isLoopbackHost(hostname: string): boolean {
-  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
-}
-
-export function validateBridgeUrl(
-  raw: string,
-  protocols: readonly [string, string],
-  label: string,
-): URL {
-  const parsed = new URL(raw);
-  if (!protocols.includes(parsed.protocol)) {
-    throw new Error(`${label} must use ${protocols[0]}// or ${protocols[1]}//`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error(`${label} must not embed credentials`);
-  }
-  if (parsed.protocol === protocols[0] && !isLoopbackHost(parsed.hostname)) {
-    throw new Error(`${label} must use ${protocols[1]}// for non-loopback hosts`);
-  }
-  return parsed;
-}
 
 export interface BridgeConfig {
   adapterUrl: string;
-  transport?: 'local' | 'ssh' | 'cloudflare';
-  followRobot?: boolean;
-  remoteAdapterUrl?: string;
+  additionalEndpoints?: string[];
+  mdnsDiscovery?: boolean;
+  mdnsService?: string;
   adapterToken: string;
   coreUrl: string;
   serviceToken: string;

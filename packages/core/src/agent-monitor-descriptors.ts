@@ -6,8 +6,10 @@ import { systemPaths } from './path-builder.js';
 import {
   getEnvironmentActionSubscriberCount,
   readEnvironmentBridgeState,
+  resolveBridgeConnectionSettings,
   setEnvironmentBridgeEnabled,
   summarizeEnvironmentBridgeState,
+  writeBridgeHostOverrides,
 } from './environment-interface/index.js';
 import type {
   AgentBootEntry,
@@ -55,14 +57,6 @@ export const SERVICE_LIFECYCLE_FIELDS = new Set([
   'maxRetries',
   'interval',
   'inactivityThreshold',
-  'adapterUrl',
-  'remoteAdapterUrl',
-  'followRobot',
-  'transport',
-  'sshTarget',
-  'sshGatewayPort',
-  'cloudflareHostname',
-  'accessEnvFile',
   'graph',
   'environmentGraph',
   'jitterMs',
@@ -72,6 +66,9 @@ export const SERVICE_LIFECYCLE_FIELDS = new Set([
 
 export const ENVIRONMENT_BRIDGE_FIELDS = new Set([
   'deliveryEnabled',
+  'adapterUrl',
+  'mdnsDiscovery',
+  'additionalEndpoints',
 ]);
 
 const SERVICE_CONFIG_LOCK = 'service-config';
@@ -313,15 +310,37 @@ function serviceLifecycleVariables(config: AgentCatalogEntry | undefined, id: st
   }
 
   if (id === 'environment-bridge') {
+    const resolvedConnection = resolveBridgeConnectionSettings(
+      effective as unknown as Record<string, unknown>,
+      systemPaths.root,
+    );
     variables.push(
       {
         key: 'adapterUrl',
-        label: 'Adapter URL',
+        label: 'Primary local adapter URL',
         type: 'url',
-        value: typeof effective.adapterUrl === 'string' ? effective.adapterUrl : '',
+        value: resolvedConnection.adapterUrl,
         applyMode: 'restart',
         writable: true,
-        description: 'Authenticated full-duplex WebSocket endpoint exposed by the environment adapter.',
+        description: 'Highest-priority local WebSocket endpoint (saved locally in gitignored etc/environment-bridge.json).',
+      },
+      {
+        key: 'mdnsDiscovery',
+        label: 'LAN mDNS discovery',
+        type: 'toggle',
+        value: resolvedConnection.mdnsDiscovery,
+        applyMode: 'restart',
+        writable: true,
+        description: `Automatically discover Body Control gateways advertised via ${resolvedConnection.mdnsService} on the local network.`,
+      },
+      {
+        key: 'additionalEndpoints',
+        label: 'Additional private / remote endpoints',
+        type: 'text',
+        value: resolvedConnection.additionalEndpoints.join('\n'),
+        applyMode: 'restart',
+        writable: true,
+        description: 'Optional newline- or comma-separated ws:// (LAN / WireGuard / private) or wss:// (public TLS) endpoints watched after local and mDNS.',
       },
       {
         key: 'graph',
@@ -332,34 +351,6 @@ function serviceLifecycleVariables(config: AgentCatalogEntry | undefined, id: st
         writable: true,
         description: 'Cognitive graph mode used for returned observations.',
       },
-    );
-  }
-
-  if (id === 'environment-bridge') {
-    variables.push(
-      { key: 'remoteAdapterUrl', label: 'Remote adapter URL', type: 'url',
-        value: typeof effective.remoteAdapterUrl === 'string' ? effective.remoteAdapterUrl : '',
-        applyMode: 'restart', writable: true, description: 'Forwarded loopback endpoint when SSH or Cloudflare Access is selected.' },
-      { key: 'followRobot', label: 'Follow active Body Control across saved hosts', type: 'toggle',
-        value: effective.followRobot === true, applyMode: 'restart', writable: true,
-        description: 'Watch both local and saved remote Body Control hosts and automatically follow whichever robot Body Control reports active.' },
-      { key: 'transport', label: 'Connection route', type: 'select',
-        value: typeof effective.transport === 'string' ? effective.transport : 'local',
-        options: ['local', 'ssh', 'cloudflare'], applyMode: 'restart', writable: true,
-        description: 'Local uses this computer only. SSH or Cloudflare Access starts a loopback forwarder.' },
-      { key: 'sshTarget', label: 'SSH destination', type: 'text',
-        value: typeof effective.sshTarget === 'string' ? effective.sshTarget : '',
-        applyMode: 'restart', writable: true,
-        description: 'user@hostname, user@IP, or a configured SSH host alias. Requires established host trust and noninteractive SSH authentication on the MetaHuman host.' },
-      { key: 'sshGatewayPort', label: 'Gateway port on remote machine', type: 'port',
-        value: typeof effective.sshGatewayPort === 'number' ? effective.sshGatewayPort : 8790,
-        applyMode: 'restart', writable: true, description: 'The remote gateway adapter port, not its dashboard port.' },
-      { key: 'cloudflareHostname', label: 'Cloudflare Hostname', type: 'text',
-        value: typeof effective.cloudflareHostname === 'string' ? effective.cloudflareHostname : '',
-        applyMode: 'restart', writable: true, description: 'Access TCP hostname for remote Body Control.' },
-      { key: 'accessEnvFile', label: 'Service Token File', type: 'text',
-        value: typeof effective.accessEnvFile === 'string' ? effective.accessEnvFile : '',
-        applyMode: 'restart', writable: true, description: 'Private environment file with the existing Cloudflare service token. Empty uses browser login.' },
     );
   }
 
@@ -512,8 +503,24 @@ export function bootEntryForDescriptor(descriptor: AgentDescriptor): AgentBootEn
 }
 
 export function updateEnvironmentBridgeVariable(key: string, value: string | number | boolean | string[] | null): void {
-  if (key !== 'deliveryEnabled') {
-    throw new Error(`Environment Bridge variable is not editable: ${key}`);
+  if (key === 'deliveryEnabled') {
+    setEnvironmentBridgeEnabled(Boolean(value));
+    return;
   }
-  setEnvironmentBridgeEnabled(Boolean(value));
+  if (key === 'adapterUrl') {
+    writeBridgeHostOverrides({ adapterUrl: String(value ?? '') }, systemPaths.root);
+    return;
+  }
+  if (key === 'mdnsDiscovery') {
+    writeBridgeHostOverrides({ mdnsDiscovery: Boolean(value) }, systemPaths.root);
+    return;
+  }
+  if (key === 'additionalEndpoints') {
+    writeBridgeHostOverrides(
+      { additionalEndpoints: Array.isArray(value) ? value : String(value ?? '').split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean) },
+      systemPaths.root,
+    );
+    return;
+  }
+  throw new Error(`Environment Bridge variable is not editable: ${key}`);
 }

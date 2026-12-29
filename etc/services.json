@@ -51,15 +51,10 @@
       "autoRestart": true,
       "maxRetries": 3,
       "adapterUrl": "ws://127.0.0.1:8790/environment",
+      "mdnsDiscovery": true,
+      "mdnsService": "_ainekio._tcp",
       "graph": "environment",
-      "comment": "One connection owner connects only to the selected Local, SSH, or Cloudflare Body Control host.",
-      "cloudflareHostname": "bridge.ainek.io",
-      "accessEnvFile": "/home/greggles/.cloudflared/ainekio-environment-access.env",
-      "transport": "local",
-      "sshTarget": "greggles@10.77.42.2",
-      "sshGatewayPort": 8790,
-      "remoteAdapterUrl": "ws://127.0.0.1:18790/environment",
-      "followRobot": false
+      "comment": "Native WebSocket bridge prioritizing local loopback, LAN mDNS discovery, and host-local configured endpoints."
     }
   }
 }
