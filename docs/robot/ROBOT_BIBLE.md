@@ -222,7 +222,7 @@ owner-confirmed and non-negotiable:
    - **Switch Stage 2 — Body Control Speech Output switch (Ainekio `speech-output.json`):**
      When routed to `Body Control`, directs playback to either **`robot`**
      (physical robot I2S speaker via `gateway.tts_speak` for streamed PCM or
-     `gateway.kiolec_speak` for single-packet `"kiolec_v1"` `KLC1` melodic-formant
+     `gateway.kiolec_speak` for single-packet `"kiolec_v2"` `KLC2` melodic-formant
      synthesis) or **`computer`** (host computer audio device via
      `_process_computer_speech`, while driving simulated robot speech state via
      `set_external_speech`).
