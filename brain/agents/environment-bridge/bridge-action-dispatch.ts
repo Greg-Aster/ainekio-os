@@ -221,13 +221,13 @@ export function createBridgeActionDispatcher(params: BridgeActionDispatcherParam
       ? action.metadata as Record<string, unknown>
       : undefined;
     const speechFormat = actionMeta?.speechFormat;
-    const inlineKiolecBase64 = speechFormat === 'kiolec_v1' && typeof actionMeta?.speechKiolecBase64 === 'string'
+    const inlineKiolecBase64 = speechFormat === 'kiolec_v2' && typeof actionMeta?.speechKiolecBase64 === 'string'
       ? actionMeta.speechKiolecBase64
       : undefined;
-    if (speechFormat === 'kiolec_v1' && !inlineKiolecBase64 && !artifactId.startsWith('klc1:')) {
+    if (speechFormat === 'kiolec_v2' && !inlineKiolecBase64 && !artifactId.startsWith('klc2:')) {
       if (actionId) {
         awaitingAdapterAcceptance.delete(actionId);
-        await reportActionDelivery(actionId, 'robot kiolec_v1 speech payload is unavailable', 'prepare');
+        await reportActionDelivery(actionId, 'robot kiolec_v2 speech payload is unavailable', 'prepare');
       }
       return;
     }
@@ -285,7 +285,7 @@ export function createBridgeActionDispatcher(params: BridgeActionDispatcherParam
       });
       params.diagnostics.outboundBytes += packet.length;
       params.diagnostics.outboundMessages += 1;
-      const payloadBytes = artifact.format === 'kiolec_v1' && artifact.kiolec
+      const payloadBytes = artifact.format === 'kiolec_v2' && artifact.kiolec
         ? artifact.kiolec.length
         : artifact.pcm.length;
       params.recordEvent({

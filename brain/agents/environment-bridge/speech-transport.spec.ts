@@ -135,7 +135,7 @@ test('robot speech packet encodes coarticulation utteranceId, beatIndex, and chu
   assert.equal(metadata.text, 'Move along!');
 });
 
-test('encodeRobotSpeechMessage frames kiolec_v1 without pcmBytes/frameBytes and rejects corrupt or mismatched KLC1 packets', () => {
+test('encodeRobotSpeechMessage frames kiolec_v2 without pcmBytes/frameBytes and rejects corrupt or mismatched KLC2 packets', () => {
   const klc = encodeKiolec('Warm melodic greeting!', {
     flags: KIOLEC_FLAG_AFFECT_ACTIVE,
     rootMidiQ2: 92,
@@ -148,8 +148,8 @@ test('encodeRobotSpeechMessage frames kiolec_v1 without pcmBytes/frameBytes and 
     actionId: 'action-klc-1',
     durationMs,
     artifact: {
-      id: `klc1:${encodeKiolecBase64(klc)}`,
-      format: 'kiolec_v1',
+      id: `klc2:${encodeKiolecBase64(klc)}`,
+      format: 'kiolec_v2',
       pcm: Buffer.alloc(0),
       kiolec: klc,
       durationMs,
@@ -163,25 +163,25 @@ test('encodeRobotSpeechMessage frames kiolec_v1 without pcmBytes/frameBytes and 
   });
 
   const parsed = decodeRobotSpeechMessage(packet);
-  assert.equal(parsed.metadata.format, 'kiolec_v1');
+  assert.equal(parsed.metadata.format, 'kiolec_v2');
   assert.equal(parsed.metadata.kiolecBytes, klc.length);
   assert.equal(parsed.metadata.durationMs, durationMs);
-  assert.equal('pcmBytes' in parsed.metadata, false, 'kiolec_v1 metadata must omit pcmBytes');
-  assert.equal('frameBytes' in parsed.metadata, false, 'kiolec_v1 metadata must omit frameBytes');
+  assert.equal('pcmBytes' in parsed.metadata, false, 'kiolec_v2 metadata must omit pcmBytes');
+  assert.equal('frameBytes' in parsed.metadata, false, 'kiolec_v2 metadata must omit frameBytes');
   assert.match(parsed.metadata.speechId, /^[a-zA-Z0-9_-]{1,160}$/);
   assert.deepEqual(parsed.payload, klc);
   assert.equal(decodeKiolec(parsed.payload).text, 'Warm melodic greeting!');
 
-  // Reject 0-cell empty KLC1 packet
+  // Reject 0-cell empty KLC2 packet
   const emptyKlc = encodeKiolec('');
   assert.throws(
     () => encodeRobotSpeechMessage({
       sessionId: 'ainekio-01',
       actionId: 'action-empty-klc',
       durationMs: 20,
-      artifact: { id: 'speech-klc1-empty', format: 'kiolec_v1', pcm: Buffer.alloc(0), kiolec: emptyKlc, durationMs: 20 },
+      artifact: { id: 'speech-klc2-empty', format: 'kiolec_v2', pcm: Buffer.alloc(0), kiolec: emptyKlc, durationMs: 20 },
     }),
-    /outside KLC1 bounds|at least one cell/i,
+    /outside KLC2 bounds|at least one cell/i,
   );
 
   // Reject duration mismatch
@@ -190,12 +190,12 @@ test('encodeRobotSpeechMessage frames kiolec_v1 without pcmBytes/frameBytes and 
       sessionId: 'ainekio-01',
       actionId: 'action-bad-dur',
       durationMs: durationMs + 20,
-      artifact: { id: 'speech-klc1-dur', format: 'kiolec_v1', pcm: Buffer.alloc(0), kiolec: klc, durationMs },
+      artifact: { id: 'speech-klc2-dur', format: 'kiolec_v2', pcm: Buffer.alloc(0), kiolec: klc, durationMs },
     }),
     /duration mismatch/i,
   );
 
-  // Reject corrupt KLC1 magic/bytes
+  // Reject corrupt KLC2 magic/bytes
   const corruptKlc = Buffer.from(klc);
   corruptKlc[0] = 0x00;
   assert.throws(
@@ -203,25 +203,25 @@ test('encodeRobotSpeechMessage frames kiolec_v1 without pcmBytes/frameBytes and 
       sessionId: 'ainekio-01',
       actionId: 'action-corrupt-klc',
       durationMs,
-      artifact: { id: 'speech-klc1-corrupt', format: 'kiolec_v1', pcm: Buffer.alloc(0), kiolec: corruptKlc, durationMs },
+      artifact: { id: 'speech-klc2-corrupt', format: 'kiolec_v2', pcm: Buffer.alloc(0), kiolec: corruptKlc, durationMs },
     }),
-    /KLC1|magic/i,
+    /KLC2|magic/i,
   );
 
-  // Reject oversized > 520 B payload
+  // Reject oversized > 522 B payload
   assert.throws(
     () => encodeRobotSpeechMessage({
       sessionId: 'ainekio-01',
       actionId: 'action-oversize-klc',
       durationMs,
-      artifact: { id: 'speech-klc1-big', format: 'kiolec_v1', pcm: Buffer.alloc(0), kiolec: Buffer.alloc(521, 1), durationMs },
+      artifact: { id: 'speech-klc2-big', format: 'kiolec_v2', pcm: Buffer.alloc(0), kiolec: Buffer.alloc(523, 1), durationMs },
     }),
-    /outside KLC1 bounds/i,
+    /outside KLC2 bounds/i,
   );
 });
 
 test('cross-process EnvironmentAction -> bridge-action-dispatch claims inline speechKiolecBase64 with empty in-memory cache and zero disk files', async () => {
-  const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-bridge-klc1-'));
+  const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-bridge-klc2-'));
   const spoolDir = path.join(isolatedRoot, 'speech-spool');
   const prevSpool = process.env.MH_ENVIRONMENT_SPEECH_SPOOL;
   process.env.MH_ENVIRONMENT_SPEECH_SPOOL = spoolDir;
@@ -239,14 +239,14 @@ test('cross-process EnvironmentAction -> bridge-action-dispatch claims inline sp
       state: { adapterConnected: true, body: { authenticated: true, speakerReady: true } },
     });
 
-    // Reject malformed kiolec_v1 metadata at prepareEnvironmentCommand admission
+    // Reject malformed kiolec_v2 metadata at prepareEnvironmentCommand admission
     assert.throws(
       () => prepareEnvironmentCommand({
         type: 'speak',
         sessionId: 'cross-proc-body',
-        speechArtifactId: 'speech-klc1-bad-meta',
+        speechArtifactId: 'speech-klc2-bad-meta',
         speechDurationMs: 200,
-        metadata: { owner: 'tts-out', speechFormat: 'kiolec_v1', speechKiolecBase64: 'not valid base64!!!' },
+        metadata: { owner: 'tts-out', speechFormat: 'kiolec_v2', speechKiolecBase64: 'not valid base64!!!' },
       }, { allowedActions: ['speak'], source: 'system', username: 'bridge-test-user' }),
       /tts-out renderer action/i,
     );
@@ -258,7 +258,7 @@ test('cross-process EnvironmentAction -> bridge-action-dispatch claims inline sp
       warmthTiltQ7: 48,
     });
     const staged = stageRobotSpeech({
-      format: 'kiolec_v1',
+      format: 'kiolec_v2',
       kiolec: klc,
       durationMs: kiolecDurationMs(klc),
     });
@@ -270,7 +270,7 @@ test('cross-process EnvironmentAction -> bridge-action-dispatch claims inline sp
       speechDurationMs: staged.durationMs,
       metadata: {
         owner: 'tts-out',
-        speechFormat: 'kiolec_v1',
+        speechFormat: 'kiolec_v2',
         speechKiolecBase64: staged.kiolecBase64,
         speechText: 'Cross-process bridge handoff!',
         speechUtteranceId: 'utt-cross-1',
@@ -295,7 +295,7 @@ test('cross-process EnvironmentAction -> bridge-action-dispatch claims inline sp
     const sseWireAction = JSON.parse(JSON.stringify(dispatched[0])) as Record<string, unknown>;
     assert.equal(
       (sseWireAction.metadata as Record<string, unknown>)?.speechFormat,
-      'kiolec_v1',
+      'kiolec_v2',
     );
     assert.equal(
       (sseWireAction.metadata as Record<string, unknown>)?.speechKiolecBase64,
@@ -354,7 +354,7 @@ test('cross-process EnvironmentAction -> bridge-action-dispatch claims inline sp
     assert.equal(fs.existsSync(spoolDir), false, 'zero disk spool directory or .klc/.pcm files touched');
 
     const decodedWire = decodeRobotSpeechMessage(sentPackets[0]!);
-    assert.equal(decodedWire.metadata.format, 'kiolec_v1');
+    assert.equal(decodedWire.metadata.format, 'kiolec_v2');
     assert.equal(decodedWire.metadata.kiolecBytes, klc.length);
     assert.equal(decodedWire.metadata.utteranceId, 'utt-cross-1');
     assert.equal(decodedWire.metadata.executionId, 'exec-cross-1');
@@ -410,8 +410,8 @@ test('AIKSPK01 wire compatibility between TypeScript encodeRobotSpeechMessage an
       actionId: 'turn-inner-klc',
       durationMs: kiolecDurationMs(innerKlc),
       artifact: {
-        id: 'speech-klc1-inner-1',
-        format: 'kiolec_v1',
+        id: 'speech-klc2-inner-1',
+        format: 'kiolec_v2',
         pcm: Buffer.alloc(0),
         kiolec: innerKlc,
         durationMs: kiolecDurationMs(innerKlc),
@@ -438,8 +438,8 @@ test('AIKSPK01 wire compatibility between TypeScript encodeRobotSpeechMessage an
       actionId: 'turn-klc-c0',
       durationMs: kiolecDurationMs(replyChunk0),
       artifact: {
-        id: 'speech-klc1-c0',
-        format: 'kiolec_v1',
+        id: 'speech-klc2-c0',
+        format: 'kiolec_v2',
         pcm: Buffer.alloc(0),
         kiolec: replyChunk0,
         durationMs: kiolecDurationMs(replyChunk0),
@@ -456,8 +456,8 @@ test('AIKSPK01 wire compatibility between TypeScript encodeRobotSpeechMessage an
       actionId: 'turn-klc-c1',
       durationMs: kiolecDurationMs(replyChunk1),
       artifact: {
-        id: 'speech-klc1-c1',
-        format: 'kiolec_v1',
+        id: 'speech-klc2-c1',
+        format: 'kiolec_v2',
         pcm: Buffer.alloc(0),
         kiolec: replyChunk1,
         durationMs: kiolecDurationMs(replyChunk1),
@@ -513,7 +513,7 @@ test('AIKSPK01 wire compatibility between TypeScript encodeRobotSpeechMessage an
   assert.equal(parsed.length, 4);
 
   assert.equal(parsed[0]!.action_id, 'turn-inner-klc');
-  assert.equal(parsed[0]!.format, 'kiolec_v1');
+  assert.equal(parsed[0]!.format, 'kiolec_v2');
   assert.equal(parsed[0]!.pcm_len, 0);
   assert.equal(parsed[0]!.kiolec_hex, innerKlc.toString('hex'));
   assert.equal(parsed[0]!.duration_ms, kiolecDurationMs(innerKlc));
@@ -525,13 +525,13 @@ test('AIKSPK01 wire compatibility between TypeScript encodeRobotSpeechMessage an
   assert.equal(parsed[1]!.utterance_id, 'exec-7:step:1:beat:0');
 
   assert.equal(parsed[2]!.action_id, 'turn-klc-c0');
-  assert.equal(parsed[2]!.format, 'kiolec_v1');
+  assert.equal(parsed[2]!.format, 'kiolec_v2');
   assert.equal(parsed[2]!.kiolec_hex, replyChunk0.toString('hex'));
   assert.equal(parsed[2]!.chunk_index, 0);
   assert.equal(parsed[2]!.chunk_count, 2);
 
   assert.equal(parsed[3]!.action_id, 'turn-klc-c1');
-  assert.equal(parsed[3]!.format, 'kiolec_v1');
+  assert.equal(parsed[3]!.format, 'kiolec_v2');
   assert.equal(parsed[3]!.kiolec_hex, replyChunk1.toString('hex'));
   assert.equal(parsed[3]!.chunk_index, 1);
   assert.equal(parsed[3]!.chunk_count, 2);

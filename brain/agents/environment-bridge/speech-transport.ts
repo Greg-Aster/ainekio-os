@@ -41,8 +41,8 @@ function resolveWireSpeechId(artifactId: string, actionId: string): string {
   if (SAFE_WIRE_IDENTIFIER_RE.test(artifactId)) {
     return artifactId;
   }
-  if (artifactId.startsWith('klc1:')) {
-    const fallback = `speech-klc1-${actionId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 120)}`;
+  if (artifactId.startsWith('klc2:')) {
+    const fallback = `speech-klc2-${actionId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 120)}`;
     if (SAFE_WIRE_IDENTIFIER_RE.test(fallback)) return fallback;
   }
   throw new Error('Robot speech transport requires a safe speech identifier');
@@ -70,7 +70,7 @@ export function encodeRobotSpeechMessage(params: {
     throw new Error('Robot speech duration is outside the supported range');
   }
 
-  const isKiolec = params.artifact.format === 'kiolec_v1'
+  const isKiolec = params.artifact.format === 'kiolec_v2'
     || (params.artifact.kiolec !== undefined
       && params.artifact.kiolec.length > 0
       && (!params.artifact.pcm || params.artifact.pcm.length === 0));
@@ -103,16 +103,16 @@ export function encodeRobotSpeechMessage(params: {
       || rawKiolec.length <= KIOLEC_HEADER_BYTES
       || rawKiolec.length > KIOLEC_MAX_PACKET_BYTES
     ) {
-      throw new Error('Robot kiolec_v1 speech payload size is outside KLC1 bounds');
+      throw new Error('Robot kiolec_v2 speech payload size is outside KLC2 bounds');
     }
     const header = validateKiolec(rawKiolec);
     if (header.cellCount < 1) {
-      throw new Error('Robot kiolec_v1 speech packet must contain at least one cell');
+      throw new Error('Robot kiolec_v2 speech packet must contain at least one cell');
     }
     const computedDurationMs = kiolecDurationMs(rawKiolec);
     const roundedDurationMs = Math.round(params.durationMs);
     if (computedDurationMs <= 0 || roundedDurationMs !== computedDurationMs) {
-      throw new Error(`Robot kiolec_v1 speech duration mismatch (${roundedDurationMs} != ${computedDurationMs})`);
+      throw new Error(`Robot kiolec_v2 speech duration mismatch (${roundedDurationMs} != ${computedDurationMs})`);
     }
     binaryPayload = Buffer.isBuffer(rawKiolec) ? rawKiolec : Buffer.from(rawKiolec);
     baseMetadata = {
@@ -121,7 +121,7 @@ export function encodeRobotSpeechMessage(params: {
       sessionId: params.sessionId,
       actionId: params.actionId,
       speechId: resolveWireSpeechId(params.artifact.id, params.actionId),
-      format: 'kiolec_v1',
+      format: 'kiolec_v2',
       sampleRateHz: robotSpeechAudioLimits.sampleRateHz,
       channels: 1,
       durationMs: computedDurationMs,

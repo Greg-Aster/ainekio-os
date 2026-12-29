@@ -147,8 +147,8 @@ function normalizeAction(
     if (options.source !== 'system' || action.metadata?.owner !== 'tts-out'
       || typeof action.speechArtifactId !== 'string' || !/^speech-[a-zA-Z0-9-]{1,96}$/.test(action.speechArtifactId)
       || !Number.isFinite(action.speechDurationMs) || action.speechDurationMs! <= 0
-      || (fmt !== undefined && fmt !== 'pcm_s16le' && fmt !== 'kiolec_v1')
-      || (fmt === 'kiolec_v1' && (typeof klcB64 !== 'string' || !klcB64 || klcB64.length > 696 || !/^[A-Za-z0-9+/]+=*$/.test(klcB64)))) {
+      || (fmt !== undefined && fmt !== 'pcm_s16le' && fmt !== 'kiolec_v2')
+      || (fmt === 'kiolec_v2' && (typeof klcB64 !== 'string' || !klcB64 || klcB64.length > 696 || !/^[A-Za-z0-9+/]+=*$/.test(klcB64)))) {
       throw new Error('Environment speech must be a tts-out renderer action');
     }
   }

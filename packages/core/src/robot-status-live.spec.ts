@@ -25,7 +25,7 @@ function observation(now = Date.now()) {
   const timestamp = new Date(now).toISOString()
   return { environmentId: 'robot', adapter: 'ainekio-gateway', sessionId: 'robot-session', timestamp,
     capabilities: { actions: ['move' as const, 'stop' as const], movement: true, visual: true },
-    state: { body: { authenticated: true, robotId: 'p4', cameraReady: true },
+    state: { body: { authenticated: true, robotId: 'p4', activeFace: 'curious', cameraReady: true },
       gateway: { robots: { p4: { epoch: 1, connection_state: 'online', body_command_sequence: 3,
         body_command_source: 'coordinator', active_walk_sequence: 3, camera_frames: { received: 20, counter: 1, age_ms: 50 },
         active_walk: { name: 'walk', speed: 40, forward: 60, turn: 20 } } } },
@@ -82,6 +82,7 @@ test('status ages observations and face evidence at read time without mutating h
   const now = Date.now(); reset(observation(now))
   const before = JSON.stringify(readEnvironmentBridgeState()); const jobs = getQueueManager().getAllTasks().length
   const fresh = await readRobotStatusLive('status-user', 'robot-session', now + 200)
+  assert.equal(fresh.activeFace, 'curious')
   assert.equal(fresh.recognition.peopleCount, 1); assert.equal(fresh.recognition.status, 'fresh')
   assert.equal(fresh.recognition.people![0].identity!.faceAgeMs, 400)
   assert.equal(fresh.recognition.observationAgeMs, 250); assert.equal(fresh.camera.receivingFrames, true)

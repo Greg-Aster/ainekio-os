@@ -189,6 +189,7 @@ export async function readRobotStatusLive(username: string, requestedSessionId?:
     return {
       readAt: new Date(now).toISOString(), sessionId: session?.sessionId ?? requestedSessionId ?? null,
       robotId: body.robotId ?? null, gatewayInstance, epoch: robot.epoch ?? null,
+      activeFace: connected && body.authenticated && typeof body.activeFace === 'string' ? body.activeFace : null,
       connection: session?.status ?? 'unavailable', sourceObservationAt: observation?.timestamp ?? null,
       camera: { enabled: null, ready: typeof body.cameraReady === 'boolean' ? body.cameraReady : null,
         receivingFrames: connected && receivingAgeMs !== null && receivingWindowMs !== null

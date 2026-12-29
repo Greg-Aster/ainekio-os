@@ -277,7 +277,7 @@ export interface ActionCoarticulationEnvelope {
 
 export interface EnvironmentSpeechActionMetadata extends Record<string, unknown> {
   owner?: 'tts-out';
-  speechFormat?: 'pcm_s16le' | 'kiolec_v1';
+  speechFormat?: 'pcm_s16le' | 'kiolec_v2';
   speechKiolecBase64?: string;
   speechRequestId?: string;
   speechChunkIndex?: number;
