@@ -9,47 +9,26 @@ import { openExecutionStore } from '../durable-execution/storage.js';
 import { contentHash } from '../durable-execution/store.js';
 import { ExecutionConflictError, type NewExecutionEvent } from '../durable-execution/types.js';
 import type {
-  EnvironmentAction,
-  EnvironmentActionContext,
-  EnvironmentActionType,
-  EnvironmentBridgeState,
-  EnvironmentBridgeSummary,
-  EnvironmentObservation,
-  EnvironmentSessionState,
-  EnvironmentVisualFrame,
+  EnvironmentAction, EnvironmentActionContext, EnvironmentActionType, EnvironmentBridgeState,
+  EnvironmentBridgeSummary, EnvironmentObservation, EnvironmentSessionState, EnvironmentVisualFrame,
 } from './types.js';
 import { validEnvironmentJpegDataUrl } from './visual-correlation.js';
 import {
-  immutableEnvironmentVisualFrame,
-  mergeEnvironmentActionTiming,
-  withoutEnvironmentDeliveryTiming,
+  immutableEnvironmentVisualFrame, mergeEnvironmentActionTiming, withoutEnvironmentDeliveryTiming,
 } from './timing.js';
 import { projectCurrentEnvironmentPerception, retainedEnvironmentPerception } from './perception.js';
+import { clearEnvironmentBridgeDiagnosticMedia, getEnvironmentBridgeDiagnosticsSnapshot } from './diagnostics.js';
 import {
-  clearEnvironmentBridgeDiagnosticMedia,
-  getEnvironmentBridgeDiagnosticsSnapshot,
-} from './diagnostics.js';
-import {
-  STALE_AFTER_MS,
-  UNSAFE_KEYS,
-  assertSafeKey,
-  boundedFeedback,
-  cloneBridgeJson,
-  commandStatus,
-  environmentBodyEpoch,
-  getOwnRecordValue,
-  isRecord,
-  isSafeKey,
-  normalizeOriginatingInstruction,
-  nowIso,
-  peekEnvironmentBridgeState,
-  readEnvironmentBridgeState,
-  sessionLastSeenMs,
-  sessionStatus,
-  withBridgeStateLock,
-  writeEnvironmentBridgeState,
+  STALE_AFTER_MS, UNSAFE_KEYS, assertSafeKey, boundedFeedback, cloneBridgeJson, commandStatus,
+  environmentBodyEpoch, getOwnRecordValue, isRecord, isSafeKey, normalizeOriginatingInstruction,
+  nowIso, peekEnvironmentBridgeState, readEnvironmentBridgeState, sessionLastSeenMs,
+  sessionStatus, withBridgeStateLock, writeEnvironmentBridgeState,
 } from './bridge-state-persistence.js';
 import { getEnvironmentActionSubscriberCount } from './command-stream-bus.js';
+import {
+  buildFallbackEnvironmentActionContext, compareVisualTimestampsDesc, hasPrunableOtherSessions,
+  isObservationSupersededByExisting, lookupDurableActionDispatch, monotonicIsoTimestamp,
+} from './receipt-correlation.js';
 
 const LOCAL_BACKEND_PROVIDERS = new Set<LocalBackendType>(['llama-cpp', 'ollama']);
 
@@ -227,26 +206,23 @@ function immutableObservation(observation: EnvironmentObservation): EnvironmentO
 
 export function getEnvironmentActionContext(
   observation: EnvironmentObservation,
+  username?: string | null,
 ): EnvironmentActionContext | null {
   const actionId = bridgeObservationActionId(observation);
   if (!actionId) return null;
   const task = getQueueManager().findTask(candidate => candidate.type === 'environment_command'
     && (candidate.input.id === actionId || (!candidate.input.id && candidate.id === actionId)));
-  if (!task || task.type !== 'environment_command') return null;
+  if (!task || task.type !== 'environment_command') {
+    return buildFallbackEnvironmentActionContext(observation, actionId, username);
+  }
   const requested = task.input as Partial<EnvironmentAction>;
-  const taskInputMetadata = isRecord(task.input?.metadata)
-    ? task.input.metadata
-    : null;
+  const taskInputMetadata = isRecord(task.input?.metadata) ? task.input.metadata : null;
   const taskMetadata = isRecord(task.metadata) ? task.metadata : null;
-  const originatingInstruction = normalizeOriginatingInstruction(
-    taskMetadata?.originatingInstruction,
-  );
+  const originatingInstruction = normalizeOriginatingInstruction(taskMetadata?.originatingInstruction);
   const resultFeedback = isRecord(task.result?.feedback) ? task.result.feedback : null;
   const taskFeedbackData = isRecord(resultFeedback?.data) ? resultFeedback.data : null;
   const observationFeedbackData = observation.feedback
-    ?.filter(item => item.actionId === actionId)
-    .map(item => item.data)
-    .filter(isRecord);
+    ?.filter(item => item.actionId === actionId).map(item => item.data).filter(isRecord);
   const actionTiming = mergeEnvironmentActionTiming(
     task.input?.timing,
     { queueEnteredAt: task.createdAt, leaseGrantedAt: task.startedAt },
@@ -256,9 +232,7 @@ export function getEnvironmentActionContext(
   );
   return {
     actionId,
-    status: typeof resultFeedback?.type === 'string'
-      ? resultFeedback.type
-      : commandStatus(task),
+    status: typeof resultFeedback?.type === 'string' ? resultFeedback.type : commandStatus(task),
     requested: {
       type: requested.type,
       ...(requested.description ? { description: requested.description } : {}),
@@ -270,17 +244,11 @@ export function getEnvironmentActionContext(
     ...(originatingInstruction ? { originatingInstruction } : {}),
     queuedAt: task.createdAt,
     ...(task.completedAt ? { completedAt: task.completedAt } : {}),
-    ...(resultFeedback
-      ? {
-          result: {
-            type: typeof resultFeedback.type === 'string' ? resultFeedback.type : undefined,
-            message: typeof resultFeedback.message === 'string' ? resultFeedback.message : undefined,
-          },
-        }
-      : {}),
-    ...(isRecord(taskInputMetadata?.robotObserver)
-      ? { robotObserver: taskInputMetadata.robotObserver }
-      : {}),
+    ...(resultFeedback ? { result: {
+      type: typeof resultFeedback.type === 'string' ? resultFeedback.type : undefined,
+      message: typeof resultFeedback.message === 'string' ? resultFeedback.message : undefined,
+    } } : {}),
+    ...(isRecord(taskInputMetadata?.robotObserver) ? { robotObserver: taskInputMetadata.robotObserver } : {}),
     actionTiming,
   };
 }
@@ -293,17 +261,33 @@ export function sanitizeEnvironmentBridgeObservation(
 
 function persistEnvironmentObservation(
   observation: EnvironmentObservation,
+  options?: { causalFloorIso?: string },
 ): { summary: EnvironmentBridgeSummary; observation: EnvironmentObservation } {
   const sessionId = assertSafeKey(observation.sessionId, 'sessionId');
   const contextualObservation = environmentBridgeObservation(cloneBridgeJson(observation));
   const { written, poseAwareObservation, replacedSessions } = withBridgeStateLock(() => {
+    const current = peekEnvironmentBridgeState();
+    const currentExisting = getOwnRecordValue(current.sessions, sessionId);
+    const now = nowIso();
+    if (currentExisting && isObservationSupersededByExisting(currentExisting.latestObservation, contextualObservation, options?.causalFloorIso)) {
+      const nextLastSeenAt = monotonicIsoTimestamp(currentExisting.lastSeenAt, contextualObservation.timestamp, now);
+      const replacedMatch = { environmentId: currentExisting.environmentId, adapter: currentExisting.adapter };
+      const poseAware = carryEnvironmentState(contextualObservation, currentExisting.latestObservation);
+      if (currentExisting.status === 'connected' && nextLastSeenAt === currentExisting.lastSeenAt && !hasPrunableOtherSessions(current, sessionId, replacedMatch)) {
+        return { written: current, poseAwareObservation: poseAware, replacedSessions: [] as string[] };
+      }
+      const state = readEnvironmentBridgeState();
+      const existing = getOwnRecordValue(state.sessions, sessionId)!;
+      const session: EnvironmentSessionState = { ...existing, status: 'connected', lastSeenAt: nextLastSeenAt };
+      session.connectionRevision = connectionRevision(existing, session);
+      const replaced = pruneInactiveSessions(state, session.sessionId, { replacedMatch });
+      state.sessions[sessionId] = session;
+      return { written: writeEnvironmentBridgeState(state), poseAwareObservation: poseAware, replacedSessions: replaced };
+    }
+
     const state = readEnvironmentBridgeState();
     const existing = getOwnRecordValue(state.sessions, sessionId);
-    const poseAware = carryEnvironmentState(
-      contextualObservation,
-      existing?.latestObservation,
-    );
-    const now = nowIso();
+    const poseAware = carryEnvironmentState(contextualObservation, existing?.latestObservation);
     const sameVisualSource = existing?.environmentId === poseAware.environmentId
       && existing.adapter === poseAware.adapter
       && environmentBodyEpoch(existing.latestObservation) === environmentBodyEpoch(poseAware)
@@ -314,14 +298,14 @@ function persistEnvironmentObservation(
       ...(poseAware.visual ? [poseAware.visual] : []),
       ...(poseAware.visuals ?? []),
     ].filter(frame => validEnvironmentJpegDataUrl(frame.dataUrl))
-      .sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? ''))[0];
+      .sort(compareVisualTimestampsDesc)[0];
     const session: EnvironmentSessionState = {
       sessionId: poseAware.sessionId,
       environmentId: poseAware.environmentId,
       adapter: poseAware.adapter,
       status: 'connected',
       firstSeenAt: existing?.firstSeenAt ?? poseAware.timestamp ?? now,
-      lastSeenAt: poseAware.timestamp ?? now,
+      lastSeenAt: monotonicIsoTimestamp(existing?.lastSeenAt, poseAware.timestamp, now),
       latestObservation: poseAware,
       latestBodyEvent: retainedBodyEvent(poseAware, existing?.latestBodyEvent),
       latestVisual,
@@ -332,22 +316,11 @@ function persistEnvironmentObservation(
       replacedMatch: { environmentId: session.environmentId, adapter: session.adapter },
     });
     state.sessions[sessionId] = session;
-    if (poseAware.feedback?.length) {
-      state.feedback = boundedFeedback([...state.feedback, ...poseAware.feedback]);
-    }
-    return {
-      written: writeEnvironmentBridgeState(state),
-      poseAwareObservation: poseAware,
-      replacedSessions: replaced,
-    };
+    if (poseAware.feedback?.length) state.feedback = boundedFeedback([...state.feedback, ...poseAware.feedback]);
+    return { written: writeEnvironmentBridgeState(state), poseAwareObservation: poseAware, replacedSessions: replaced };
   });
-  for (const staleSessionId of replacedSessions) {
-    clearEnvironmentBridgeDiagnosticMedia(staleSessionId);
-  }
-  return {
-    summary: summarizeEnvironmentBridgeState(written),
-    observation: poseAwareObservation,
-  };
+  for (const staleSessionId of replacedSessions) clearEnvironmentBridgeDiagnosticMedia(staleSessionId);
+  return { summary: summarizeEnvironmentBridgeState(written), observation: poseAwareObservation };
 }
 
 export function recordEnvironmentObservation(
@@ -435,23 +408,34 @@ export function publishEnvironmentObservation(
 ): { summary: EnvironmentBridgeSummary; workId: string; executionId?: string } {
   const actionId = bridgeObservationActionId(observation);
   const parentWork = actionId ? getQueueManager().findTask(task => task.type === 'environment_command'
-    && task.input.id === actionId) : null;
+    && (task.input.id === actionId || (!task.input.id && task.id === actionId))) : null;
   if (parentWork && parentWork.input.sessionId !== observation.sessionId) {
     throw new Error('Observation belongs to a different robot session');
   }
+  const fallbackDurable = !parentWork && actionId && options.username
+    ? lookupDurableActionDispatch(options.username, actionId)
+    : null;
+  if (fallbackDurable?.sessionId && fallbackDurable.sessionId !== observation.sessionId) {
+    throw new Error('Observation belongs to a different robot session');
+  }
   const hasUserInput = observation.text?.some(event => event.source === 'player' && event.text?.trim());
-  if (parentWork?.durable && !hasUserInput) {
-    if (parentWork.username !== options.username) throw new Error('Robot result belongs to a different profile');
-    const store = openExecutionStore(parentWork.username);
+  const durableTarget = parentWork?.durable
+    ? { username: parentWork.username, executionId: parentWork.durable.executionId, effectId: parentWork.durable.effectId, workItemId: parentWork.id }
+    : (fallbackDurable?.executionActive && fallbackDurable.effectId
+        ? { username: fallbackDurable.username, executionId: fallbackDurable.executionId, effectId: fallbackDurable.effectId, workItemId: fallbackDurable.workItemId ?? actionId }
+        : null);
+  if (durableTarget && !hasUserInput) {
+    if (durableTarget.username !== options.username) throw new Error('Robot result belongs to a different profile');
+    const store = openExecutionStore(durableTarget.username);
     try {
-      const effect = store.dispatch(parentWork.durable.effectId);
+      const effect = store.dispatch(durableTarget.effectId);
       if (effect.actionId !== actionId) throw new Error('Observation does not match the dispatched action');
       let incoming: NewExecutionEvent = {
         eventId: `observation:${observation.sessionId}:${observation.id || observation.timestamp}`,
-        kind: 'observation_received', actionId, workItemId: parentWork.id,
+        kind: 'observation_received', actionId, workItemId: durableTarget.workItemId,
         payload: { environmentObservation: immutableObservation(options.sourceObservation ?? observation), environmentObservationCurrent: true },
       };
-      const previous = store.findEvent(parentWork.durable.executionId, incoming.eventId);
+      const previous = store.findEvent(durableTarget.executionId, incoming.eventId);
       if (previous) {
         const persisted: NewExecutionEvent = { eventId: previous.eventId, kind: previous.kind, payload: previous.payload,
           actionId: previous.actionId, workItemId: previous.workItemId, parentEventId: previous.parentEventId };
@@ -464,15 +448,17 @@ export function publishEnvironmentObservation(
         // receipt; compare their immutable evidence using the current contract.
         incoming = persisted;
       }
-      const event = store.deliverEvent(parentWork.durable.executionId, incoming);
-      const recorded = persistEnvironmentObservation(observation);
-      return { summary: recorded.summary, workId: `${parentWork.durable.executionId}:resume:${event.eventId}`,
-        executionId: parentWork.durable.executionId };
+      const event = store.deliverEvent(durableTarget.executionId, incoming);
+      const recorded = persistEnvironmentObservation(observation, {
+        causalFloorIso: parentWork?.createdAt,
+      });
+      return { summary: recorded.summary, workId: `${durableTarget.executionId}:resume:${event.eventId}`,
+        executionId: durableTarget.executionId };
     } finally { store.close(); }
   }
   const recorded = persistEnvironmentObservation(observation);
   const bridgeObservation = recorded.observation;
-  const actionContext = getEnvironmentActionContext(bridgeObservation);
+  const actionContext = getEnvironmentActionContext(bridgeObservation, options.username);
   const hasActionFeedback = Boolean(actionId || bridgeObservation.feedback?.length);
   const hasStimulus = Boolean(
     hasUserInput
@@ -484,7 +470,9 @@ export function publishEnvironmentObservation(
     || isRecord(actionContext?.robotObserver),
   );
   if (hasActionFeedback && !parentWork && !hasStimulus) {
-    console.warn(`[Environment Bridge] Dropping unmatched action receipt without stimulus: ${actionId ?? bridgeObservation.id ?? bridgeObservation.sessionId}`);
+    if (!fallbackDurable) {
+      console.warn(`[Environment Bridge] Dropping unmatched action receipt without stimulus: ${actionId ?? bridgeObservation.id ?? bridgeObservation.sessionId}`);
+    }
     return { summary: recorded.summary, workId: '' };
   }
   const observerTriggerSource = isRecord(bridgeObservation.metadata?.robotObserver)

@@ -39,6 +39,12 @@ import {
   notifyEnvironmentActionSubscribers,
 } from './command-stream-bus.js';
 import { getLatestEnvironmentObservation } from './session-presence.js';
+import {
+  recordFallbackDurableActionResult,
+  type RecordedEnvironmentActionResult,
+} from './receipt-correlation.js';
+
+export type { RecordedEnvironmentActionResult } from './receipt-correlation.js';
 
 const DEFAULT_MAX_ACTION_DURATION_MS = 1_500;
 const ACTION_TYPES = new Set<EnvironmentActionType>([
@@ -459,22 +465,15 @@ export function releaseEnvironmentStreamWork(
   }
 }
 
-export interface RecordedEnvironmentActionResult {
-  action: EnvironmentCommandWork;
-  feedback: EnvironmentFeedback;
-  username: string;
-  commandSource?: string;
-  /** Permission for an adapter's pre-wire acceptance handshake, not a historical receipt. */
-  admitted?: boolean;
-}
-
 export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): RecordedEnvironmentActionResult | undefined {
   if (!feedback.actionId) return undefined;
 
   const manager = getQueueManager();
   const task = manager.findTask(candidate => candidate.type === 'environment_command'
     && (candidate.input.id === feedback.actionId || (!candidate.input.id && candidate.id === feedback.actionId)));
-  if (!task || task.type !== 'environment_command') return undefined;
+  if (!task || task.type !== 'environment_command') {
+    return recordFallbackDurableActionResult(feedback);
+  }
   if (feedback.type === 'accepted' && !['leased', 'waiting'].includes(task.state)) return undefined;
   let admitted = feedback.type === 'accepted' && manager.hasCurrentBodyLease(task.id)
     && !task.cancellationRequestedAt && (!task.deadline || Date.parse(task.deadline) > Date.now());

@@ -62,6 +62,14 @@ export {
 } from './session-presence.js';
 
 export {
+  classifyEnvironmentObservationCognition,
+  flushExternalActionReceiptDiagnostics,
+  lookupDurableActionDispatch,
+  recordExternalActionReceiptsIgnored,
+  type DurableActionDispatchLookup,
+} from './receipt-correlation.js';
+
+export {
   prepareEnvironmentCommand,
   enqueueEnvironmentAction,
   enqueueConnectedEnvironmentStops,

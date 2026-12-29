@@ -29,6 +29,7 @@ let wireUpdates: Record<string, any>[] = [];
 let wireCancellations: Record<string, any>[] = [];
 let acknowledgements: Record<string, unknown>[] = [];
 let audioResults: Record<string, any>[] = [];
+let observationAcks: Record<string, any>[] = [];
 let finishFixture = () => {};
 let audioFinished = () => {};
 let observationAcknowledged = () => {};
@@ -70,6 +71,7 @@ class FakeWebSocket extends EventEmitter {
       audioResults.push(message);
       audioFinished();
     } else if (message.type === 'environment.observation.ack') {
+      observationAcks.push(message);
       observationAcknowledged();
     } else if (message.type === 'behavior.settings.result') {
       behaviorSettingsResults.push(message);
@@ -1181,6 +1183,111 @@ test('concurrent action feedbacks remain correlated per actionId without overwri
     const obsB = observations.find(o => o.id === 'obs-b');
     assert.deepEqual(obsA?.feedback?.map((f: any) => f.id), ['fb-a'], 'Action B feedback must not overwrite Action A pending feedback');
     assert.deepEqual(obsB?.feedback?.map((f: any) => f.id), ['fb-b']);
+  } finally {
+    controller.abort();
+    await running;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('environment.observation.ack maps Core acknowledged field independently of graphQueued and sends no ACK on HTTP failure', async () => {
+  scenario = 'perception';
+  observationAcks = [];
+  const originalFetch = globalThis.fetch;
+  const controller = new AbortController();
+  let streamReady = false;
+  const until = async (predicate: () => boolean) => {
+    const deadline = Date.now() + 2000;
+    while (!predicate()) {
+      assert.ok(Date.now() < deadline, 'Timed out waiting for observation ACKs');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+  globalThis.fetch = async (url, options) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === '/api/environment-bridge/stream') {
+      return new Response(new ReadableStream<Uint8Array>({ start(stream) {
+        options?.signal?.addEventListener('abort', () => stream.close(), { once: true });
+        streamReady = true;
+      } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (pathname === '/api/environment-bridge/observation') {
+      const body = JSON.parse(String(options?.body));
+      if (body.id === 'obs-state-only') {
+        return Response.json({
+          success: true,
+          graphQueued: false,
+          acknowledged: true,
+          reason: 'state_only_observation',
+        });
+      }
+      if (body.id === 'obs-no-owner') {
+        return Response.json({
+          success: true,
+          graphQueued: false,
+          acknowledged: false,
+          reason: 'no_active_authorized_user',
+        });
+      }
+      if (body.id === 'obs-http-503') {
+        return new Response(JSON.stringify({ error: 'Core temporarily unavailable' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return Response.json({ success: true, graphQueued: true, acknowledged: true });
+    }
+    return Response.json({ success: true });
+  };
+  const running = runEnvironmentBridgeAgent(controller.signal, config);
+  try {
+    await until(() => streamReady);
+    for (const id of ['obs-state-only', 'obs-no-owner']) {
+      fixtureSocket.emit('message', JSON.stringify({
+        type: 'environment.observation',
+        observation: {
+          id,
+          environmentId: 'ainekio',
+          adapter: 'ainekio-gateway',
+          sessionId: 'robot-session',
+          timestamp: new Date().toISOString(),
+          capabilities: { actions: [] },
+        },
+      }), false);
+    }
+    await until(() => observationAcks.length >= 2);
+    assert.deepEqual(observationAcks[0], {
+      type: 'environment.observation.ack',
+      observationId: 'obs-state-only',
+      admitted: true,
+      reason: 'state_only_observation',
+    });
+    assert.deepEqual(observationAcks[1], {
+      type: 'environment.observation.ack',
+      observationId: 'obs-no-owner',
+      admitted: false,
+      reason: 'no_active_authorized_user',
+    });
+
+    // HTTP 503 failure must fail the socket rather than sending a false admitted: true ACK
+    const closedPromise = new Promise<void>(resolve => fixtureSocket.once('close', () => resolve()));
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.observation',
+      observation: {
+        id: 'obs-http-503',
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        sessionId: 'robot-session',
+        timestamp: new Date().toISOString(),
+        capabilities: { actions: [] },
+      },
+    }), false);
+    await closedPromise;
+    assert.equal(
+      observationAcks.some(ack => ack.observationId === 'obs-http-503'),
+      false,
+      'HTTP 503 failure must never emit environment.observation.ack',
+    );
   } finally {
     controller.abort();
     await running;

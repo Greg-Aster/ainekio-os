@@ -467,4 +467,502 @@ test('bridge.enabled === false mutes inbound text, voice, and body_event cogniti
   } as any, () => 'fixture')
   assert.equal(unmutedRes.status, 200)
   assert.equal((unmutedRes.data as any).graphQueued, true)
+  assert.equal((unmutedRes.data as any).acknowledged, true)
+})
+
+test('transport acknowledgment separates state-only handling (acknowledged: true) from transient non-delivery (acknowledged: false)', async () => {
+  const { enqueueEnvironmentAction } = await import('../../environment-interface/store.js')
+  const sessionId = 'ack-contract-session'
+  const now = Date.now()
+  const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString()
+
+  // 1. Parallel-reflex / display-feedback non-durable faceExpression completion -> graphQueued: false, acknowledged: true
+  const faceCmd = enqueueEnvironmentAction(
+    { id: 'reflex-face-ack-1', type: 'faceExpression', expression: 'happy', sessionId },
+    { username: 'fixture', source: 'autonomy', originatingInstruction: 'Parallel reflex expression: happy' },
+  )
+  const faceObsRes = await handleEnvironmentBridgeObservation({
+    body: {
+      id: 'obs-face-ack-1',
+      sessionId,
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      timestamp: iso(10),
+      capabilities: { actions: ['faceExpression'] },
+      feedback: [{
+        id: 'ainekio-result-reflex-face-ack-1-completed',
+        actionId: faceCmd.id,
+        type: 'completed',
+        message: 'done',
+        timestamp: iso(10),
+        data: { command: 'face' },
+      }],
+    },
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(faceObsRes.status, 200)
+  assert.equal((faceObsRes.data as any).graphQueued, false)
+  assert.equal((faceObsRes.data as any).acknowledged, true)
+  assert.equal((faceObsRes.data as any).reason, 'state_only_observation')
+
+  // 2. servo_feedback_fault health state-only observation -> graphQueued: false, acknowledged: true
+  const healthRes = await handleEnvironmentBridgeObservation({
+    body: {
+      id: 'obs-health-ack-1',
+      sessionId,
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      timestamp: iso(20),
+      capabilities: { actions: ['faceExpression'] },
+      metadata: { perceptionEvent: 'body_event' },
+      state: {
+        bodyEvent: {
+          name: 'body_event',
+          event_id: 'health-ack-ev-1',
+          data: { kind: 'servo_feedback_fault', feedback: { enabled: true, usable: false } },
+        },
+      },
+    },
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(healthRes.status, 200)
+  assert.equal((healthRes.data as any).graphQueued, false)
+  assert.equal((healthRes.data as any).acknowledged, true)
+  assert.equal((healthRes.data as any).reason, 'state_only_observation')
+
+  // 3. audioUtteranceId paired camera snapshot without transcript -> graphQueued: false, acknowledged: true
+  const uttPhotoRes = await handleEnvironmentBridgeObservation({
+    body: {
+      id: 'obs-utt-photo-ack-1',
+      sessionId,
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      timestamp: iso(30),
+      capabilities: { actions: ['captureImage'], visual: true },
+      metadata: { audioUtteranceId: 'utt-photo-1', perceptionEvent: 'audio_utterance' },
+      visual: {
+        id: 'utt-frame-1',
+        timestamp: iso(30),
+        mimeType: 'image/jpeg',
+        dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+      },
+    },
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(uttPhotoRes.status, 200)
+  assert.equal((uttPhotoRes.data as any).graphQueued, false)
+  assert.equal((uttPhotoRes.data as any).acknowledged, true)
+  assert.equal((uttPhotoRes.data as any).reason, 'state_only_observation')
+
+  // 4. Transient non-delivery (no_active_authorized_user) -> graphQueued: false, acknowledged: false
+  const noUserRes = await handleEnvironmentBridgeObservation({
+    body: {
+      id: 'obs-no-user-ack-1',
+      sessionId,
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      timestamp: iso(40),
+      capabilities: { actions: ['requestMotion'] },
+      text: [{ id: 't-no-user', source: 'player', text: 'Hold this in outbox until login.', timestamp: iso(40) }],
+    },
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => null)
+  assert.equal(noUserRes.status, 200)
+  assert.equal((noUserRes.data as any).graphQueued, false)
+  assert.equal((noUserRes.data as any).acknowledged, false)
+  assert.equal((noUserRes.data as any).reason, 'no_active_authorized_user')
+
+  // 5. Invalid graph header on cognitive input -> graphQueued: false, acknowledged: false
+  const badGraphRes = await handleEnvironmentBridgeObservation({
+    body: {
+      id: 'obs-bad-graph-ack-1',
+      sessionId,
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      timestamp: iso(50),
+      capabilities: { actions: ['requestMotion'] },
+      text: [{ id: 't-bad-graph', source: 'player', text: 'Bad graph header.', timestamp: iso(50) }],
+    },
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'bad/graph/name' },
+  } as any, () => 'fixture')
+  assert.equal(badGraphRes.status, 200)
+  assert.equal((badGraphRes.data as any).graphQueued, false)
+  assert.equal((badGraphRes.data as any).acknowledged, false)
+  assert.equal((badGraphRes.data as any).reason, 'invalid_graph')
+})
+
+test('ExecutionStore fallback correlates active and retired durable actions after UnifiedQueueManager 200-task eviction without false external warnings', async () => {
+  const { openExecutionStore } = await import('../../durable-execution/storage.js')
+  const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js')
+  const { prepareEnvironmentCommand } = await import('../../environment-interface/store.js')
+  const { flushExternalActionReceiptDiagnostics } = await import('./environment-bridge.js')
+  const manager = getQueueManager()
+  const username = 'fixture'
+  const sessionId = 'eviction-fallback-session'
+  const definition = {
+    graphId: 'Environment Mode',
+    graphHash: 'eviction-fallback-v1',
+    runtimeVersion: 'langgraph-svelteflow-v1',
+    checkpointSchemaVersion: 2,
+    nodeVersions: { embodied_tool_dispatch: '1.0.0' },
+  }
+
+  const warnings: string[] = []
+  const origWarn = console.warn
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '))
+  }
+
+  const store = openExecutionStore(username)
+  let activeExecId = ''
+  const activeActionId = 'durable-active-evicted-action-1'
+  const retiredActionId = 'durable-retired-evicted-action-2'
+  try {
+    // 1. Active waiting durable execution whose coordinator_work is NOT in UnifiedQueueManager (simulating 200-task eviction)
+    const activeExec = store.create(username, definition)
+    activeExecId = activeExec.executionId
+    const activeLease = store.claim(activeExecId, definition)
+    const activeEffectId = `${activeExecId}:effect:active`
+    await new ExecutionCheckpointer(store, activeLease).put(
+      { configurable: { thread_id: activeExecId } },
+      {
+        v: 4,
+        id: 'cp-active-1',
+        ts: new Date().toISOString(),
+        channel_versions: {},
+        versions_seen: {},
+        channel_values: {
+          executionTransition: {
+            transitionId: 'tr-active-1',
+            dispatches: [{
+              effectId: activeEffectId,
+              actionId: activeActionId,
+              kind: 'coordinator_work',
+              payload: prepareEnvironmentCommand(
+                { id: activeActionId, type: 'requestMotion', description: 'stretch', sessionId },
+                { username, source: 'user' },
+              ),
+            }],
+          },
+        },
+      },
+      { source: 'loop', step: 0, parents: {} },
+    )
+    store.acknowledgeAdmission(activeEffectId, 'evicted-work-active-1')
+    store.acceptAction(activeEffectId)
+    store.settle(activeLease, 'waiting', 'robot_result')
+    store.release(activeLease)
+
+    // 2. Already-completed durable execution whose coordinator_work was evicted past UnifiedQueueManager's 200-task historyLimit
+    const retiredExec = store.create(username, definition)
+    const retiredLease = store.claim(retiredExec.executionId, definition)
+    const retiredEffectId = `${retiredExec.executionId}:effect:retired`
+    await new ExecutionCheckpointer(store, retiredLease).put(
+      { configurable: { thread_id: retiredExec.executionId } },
+      {
+        v: 4,
+        id: 'cp-retired-1',
+        ts: new Date().toISOString(),
+        channel_versions: {},
+        versions_seen: {},
+        channel_values: {
+          queue: [],
+          executionTransition: {
+            transitionId: 'tr-retired-1',
+            dispatches: [{
+              effectId: retiredEffectId,
+              actionId: retiredActionId,
+              kind: 'coordinator_work',
+              payload: prepareEnvironmentCommand(
+                { id: retiredActionId, type: 'faceExpression', expression: 'curious', sessionId },
+                { username, source: 'autonomy' },
+              ),
+            }],
+          },
+        },
+      },
+      { source: 'loop', step: 0, parents: {} },
+    )
+    store.acknowledgeAdmission(retiredEffectId, 'evicted-work-retired-2')
+    store.acceptAction(retiredEffectId)
+    store.deliverActionResult(
+      retiredExec.executionId,
+      retiredActionId,
+      {
+        eventId: 'fb-evicted-retired-1',
+        kind: 'physical_result',
+        actionId: retiredActionId,
+        workItemId: 'evicted-work-retired-2',
+        payload: {
+          feedback: {
+            id: 'fb-evicted-retired-1',
+            actionId: retiredActionId,
+            type: 'completed',
+            message: 'done',
+            timestamp: new Date().toISOString(),
+          },
+        },
+      },
+      false,
+      false,
+      undefined,
+      { executionEnded: true },
+    )
+    store.settle(retiredLease, 'completed')
+    store.release(retiredLease)
+    assert.equal(store.get(retiredExec.executionId).status, 'completed')
+  } finally {
+    store.close()
+  }
+
+  // Confirm neither task exists in UnifiedQueueManager
+  assert.equal(manager.findTask(t => t.input?.id === activeActionId), null)
+  assert.equal(manager.findTask(t => t.input?.id === retiredActionId), null)
+
+  const originalFetch = globalThis.fetch
+  fs.mkdirSync(path.join(root, 'logs', 'run', 'queue'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'logs', 'run', 'queue', 'service-token'), 'fixture-coordinator-token')
+  globalThis.fetch = async (url, options) => {
+    const pathname = new URL(String(url)).pathname
+    if (pathname === '/api/internal/work-coordinator/enqueue') {
+      const input = JSON.parse(String(options?.body))
+      return new Response(JSON.stringify({ task: manager.enqueue(input) }), { status: 200 })
+    }
+    throw new Error(`Unexpected fetch ${pathname}`)
+  }
+
+  try {
+    const ts1 = new Date().toISOString()
+    // (a) Active durable action correlates into ExecutionStore even after QueueManager eviction
+    const activeRes = await handleEnvironmentBridgeObservation({
+      body: {
+        id: 'obs-evicted-active-1',
+        sessionId,
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        timestamp: ts1,
+        capabilities: { actions: ['requestMotion'] },
+        metadata: { actionId: activeActionId },
+        feedback: [{
+          id: 'fb-evicted-active-1',
+          actionId: activeActionId,
+          type: 'completed',
+          message: 'completed',
+          timestamp: ts1,
+          data: { command: 'requestMotion' },
+        }],
+      },
+      headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+    } as any, () => username)
+    assert.equal(activeRes.status, 200)
+    assert.equal((activeRes.data as any).graphQueued, true)
+    assert.equal((activeRes.data as any).acknowledged, true)
+    const verifyStore = openExecutionStore(username)
+    try {
+      const events = verifyStore.events(activeExecId)
+      assert.equal(events.some(ev => ev.kind === 'observation_received' && ev.actionId === activeActionId), true)
+    } finally {
+      verifyStore.close()
+    }
+
+    // (b) Completed/retired durable action settles quietly as state-only with acknowledged: true and ZERO unmatched warning
+    const ts2 = new Date(Date.now() + 10).toISOString()
+    const retiredRes = await handleEnvironmentBridgeObservation({
+      body: {
+        id: 'obs-evicted-retired-1',
+        sessionId,
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        timestamp: ts2,
+        capabilities: { actions: ['faceExpression'] },
+        metadata: { actionId: retiredActionId },
+        feedback: [{
+          id: 'fb-evicted-retired-1',
+          actionId: retiredActionId,
+          type: 'completed',
+          message: 'done',
+          timestamp: ts2,
+          data: { command: 'face' },
+        }],
+      },
+      headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+    } as any, () => username)
+    assert.equal(retiredRes.status, 200)
+    assert.equal((retiredRes.data as any).graphQueued, false)
+    assert.equal((retiredRes.data as any).acknowledged, true)
+    assert.equal((retiredRes.data as any).reason, 'state_only_observation')
+    flushExternalActionReceiptDiagnostics()
+    assert.equal(
+      warnings.some(w => w.includes(activeActionId) || w.includes(retiredActionId)),
+      false,
+      `Known ExecutionStore actions must never emit unmatched external warnings; got: ${warnings.join(' | ')}`,
+    )
+
+    // (c) Burst of genuinely external CLI action receipts (including duplicate actionId envelopes) coalesces into 1 warning
+    warnings.length = 0
+    for (const [idx, extId] of [
+      ['1', 'kiolec-live-smoke-c83421c7'],
+      ['2', '3d33a43b-external-dup'],
+      ['3', '3d33a43b-external-dup'],
+      ['4', 'ab-kokoro-p1-c1-1a8e5e'],
+    ] as const) {
+      const extTs = new Date(Date.now() + 20 + Number(idx)).toISOString()
+      const extRes = await handleEnvironmentBridgeObservation({
+        body: {
+          id: `obs-ext-${idx}`,
+          sessionId,
+          environmentId: 'ainekio',
+          adapter: 'ainekio-gateway',
+          timestamp: extTs,
+          capabilities: { actions: ['speak'] },
+          metadata: { actionId: extId },
+          feedback: [{
+            id: `fb-ext-${idx}`,
+            actionId: extId,
+            type: 'completed',
+            message: 'speech_played',
+            timestamp: extTs,
+            data: { command: 'speak' },
+          }],
+        },
+        headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+      } as any, () => username)
+      assert.equal(extRes.status, 200)
+      assert.equal((extRes.data as any).graphQueued, false)
+      assert.equal((extRes.data as any).acknowledged, true)
+    }
+    flushExternalActionReceiptDiagnostics()
+    const externalWarnings = warnings.filter(w => w.includes('Ignoring unmatched external action receipt'))
+    assert.equal(externalWarnings.length, 1, `Expected 1 coalesced warning for external burst, got ${externalWarnings.length}: ${externalWarnings.join(' | ')}`)
+    assert.match(externalWarnings[0]!, /\(3\)/, 'Duplicate envelopes for the same external actionId must deduplicate in the coalesced count')
+  } finally {
+    console.warn = origWarn
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('stale historical 2026-12-22 outbox replay + JPEG cannot overwrite newer 2026-12-29 bridge.ready observation, visual, or lastSeenAt and skips disk rewrites', async () => {
+  const {
+    getEnvironmentBridgeStatePath,
+    getLatestEnvironmentObservation,
+    getLatestEnvironmentVisual,
+    summarizeEnvironmentBridgeState,
+  } = await import('../../environment-interface/store.js')
+
+  const sessionId = 'freshness-guard-session'
+  const currentTs = new Date().toISOString()
+  const currentVisual = {
+    id: 'current-2026-12-29-frame',
+    timestamp: currentTs,
+    mimeType: 'image/jpeg',
+    dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
+    metadata: { robotId: 'ainekio-p4-e6ebe5', gatewayInstance: '439fcabe', epoch: 2, counter: 10 },
+  }
+  const bridgeReadyObs = {
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId,
+    timestamp: currentTs,
+    capabilities: { actions: ['faceExpression', 'captureImage', 'requestMotion'], visual: true, movement: true },
+    visual: currentVisual,
+    state: {
+      adapterConnected: true,
+      body: { robotId: 'ainekio-p4-e6ebe5', authenticated: true, cameraReady: true },
+      gateway: { robots: { 'ainekio-p4-e6ebe5': { epoch: 2, connection_state: 'online' } } },
+      activeMovementUpdates: { version: 1, available: true, gatewayInstance: '439fcabe', robotId: 'ainekio-p4-e6ebe5', epoch: 2 },
+    },
+  }
+
+  const readyRes = await handleEnvironmentBridgeObservation({
+    body: bridgeReadyObs,
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(readyRes.status, 200)
+
+  const statePath = getEnvironmentBridgeStatePath()
+  const statAfterReady = fs.statSync(statePath, { bigint: true })
+
+  // Replay historical 2026-12-22 audioUtteranceId JPEG + old gatewayInstance/epoch face receipt
+  const staleJpegReplay = {
+    id: 'stale-2026-12-22-utt-jpeg',
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId,
+    timestamp: '2026-12-22T22:41:43.461125+00:00',
+    capabilities: { actions: ['faceExpression', 'captureImage'], visual: true },
+    metadata: { audioUtteranceId: 'audio:ainekio-p4-e6ebe5:1:42', perceptionEvent: 'audio_utterance' },
+    visual: {
+      id: 'stale-2026-12-22-frame',
+      timestamp: '2026-12-22T22:41:43.400000+00:00',
+      mimeType: 'image/jpeg',
+      dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//9k=',
+      metadata: { robotId: 'ainekio-p4-e6ebe5', gatewayInstance: '28607b96', epoch: 1, counter: 3 },
+    },
+    state: {
+      adapterConnected: true,
+      body: { robotId: 'ainekio-p4-e6ebe5', authenticated: true, cameraReady: true },
+      gateway: { robots: { 'ainekio-p4-e6ebe5': { epoch: 1, connection_state: 'online' } } },
+      activeMovementUpdates: { version: 1, available: true, gatewayInstance: '28607b96', robotId: 'ainekio-p4-e6ebe5', epoch: 1 },
+    },
+  }
+  const staleFaceReplay = {
+    id: 'stale-2026-12-22-face',
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId,
+    timestamp: '2026-12-22T22:40:56.963142+00:00',
+    capabilities: { actions: ['faceExpression'], visual: false },
+    feedback: [{
+      id: 'ainekio-result-stale-face-completed',
+      actionId: 'stale-face-2026-12-22',
+      type: 'completed',
+      message: 'done',
+      timestamp: '2026-12-22T22:40:56.963142+00:00',
+      data: { command: 'face', robotId: 'ainekio-p4-e6ebe5', epoch: 1, sequence: 234 },
+    }],
+    state: {
+      adapterConnected: true,
+      body: { robotId: 'ainekio-p4-e6ebe5', authenticated: false, cameraReady: false },
+      gateway: { robots: { 'ainekio-p4-e6ebe5': { epoch: 1, connection_state: 'stale' } } },
+      activeMovementUpdates: { version: 1, available: false, gatewayInstance: '28607b96', robotId: 'ainekio-p4-e6ebe5', epoch: 1 },
+    },
+  }
+  // Same timestamp as currentTs, but superseded epoch (epoch 1 < epoch 2 on same gatewayInstance '439fcabe')
+  const supersededEpochReplay = {
+    ...staleFaceReplay,
+    id: 'superseded-epoch-replay',
+    timestamp: currentTs,
+    state: {
+      adapterConnected: true,
+      body: { robotId: 'ainekio-p4-e6ebe5', authenticated: false, cameraReady: false },
+      gateway: { robots: { 'ainekio-p4-e6ebe5': { epoch: 1, connection_state: 'stale' } } },
+      activeMovementUpdates: { version: 1, available: false, gatewayInstance: '439fcabe', robotId: 'ainekio-p4-e6ebe5', epoch: 1 },
+    },
+  }
+
+  for (const replay of [staleJpegReplay, staleFaceReplay, supersededEpochReplay]) {
+    const res = await handleEnvironmentBridgeObservation({
+      body: replay,
+      headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+    } as any, () => 'fixture')
+    assert.equal(res.status, 200)
+    assert.equal((res.data as any).graphQueued, false)
+    assert.equal((res.data as any).acknowledged, true)
+  }
+
+  const statAfterStaleDrain = fs.statSync(statePath, { bigint: true })
+  assert.equal(
+    statAfterStaleDrain.ino,
+    statAfterReady.ino,
+    'Stale outbox replay drain must skip redundant atomic environment-bridge-state.json disk rewrites',
+  )
+  assert.equal(statAfterStaleDrain.mtimeNs, statAfterReady.mtimeNs)
+
+  const sessionSnapshot = readEnvironmentBridgeState().sessions[sessionId]!
+  assert.equal(sessionSnapshot.lastSeenAt, currentTs, 'Stale replay must never regress session.lastSeenAt backward')
+  const summarySession = summarizeEnvironmentBridgeState().sessions.find(s => s.sessionId === sessionId)!
+  assert.equal(summarySession.status, 'connected', 'Stale replay must not flip connected session to stale')
+  assert.equal(getLatestEnvironmentObservation(sessionId)?.timestamp, currentTs)
+  assert.equal((getLatestEnvironmentObservation(sessionId)?.state?.activeMovementUpdates as any)?.gatewayInstance, '439fcabe')
+  assert.equal(getLatestEnvironmentVisual(sessionId)?.id, 'current-2026-12-29-frame', 'Stale 2026-12-22 JPEG must not overwrite current visual')
 })

@@ -25,6 +25,8 @@ import {
   releaseEnvironmentStreamWork,
   pendingEnvironmentCancellations,
   attachEnvironmentObservationTiming,
+  classifyEnvironmentObservationCognition,
+  flushExternalActionReceiptDiagnostics,
   getEnvironmentBridgeDiagnosticMedia,
   getLatestEnvironmentObservation,
   publishEnvironmentObservation,
@@ -37,6 +39,7 @@ import {
   recordEnvironmentBridgeTelemetry,
   recordEnvironmentBodyConnections,
   recordEnvironmentActionResult,
+  recordExternalActionReceiptsIgnored,
   sanitizeEnvironmentBridgeObservation,
   setEnvironmentBridgeEnabled,
   summarizeEnvironmentBridgeState,
@@ -371,74 +374,16 @@ function findAdmittedBodyEventExecutionId(
   }
 }
 
-function observationFeedbackNeedsCognition(
-  observation: EnvironmentObservation,
-  explicitActionId?: unknown,
-): boolean {
-  if (!observation.feedback?.length) return false;
-  if (isPlainObject(observation.metadata?.robotObserver)) return true;
-  const actionIds = new Set<string>();
-  if (typeof explicitActionId === 'string' && explicitActionId.trim()) {
-    actionIds.add(explicitActionId.trim());
-  }
-  for (const item of observation.feedback) {
-    if (typeof item?.actionId === 'string' && item.actionId.trim()) {
-      actionIds.add(item.actionId.trim());
-    }
-  }
-  if (actionIds.size === 0) return true;
-  const queueManager = getQueueManager();
-  const unmatchedActionIds: string[] = [];
-  for (const candidateActionId of actionIds) {
-    const parentWork = queueManager.findTask(task => task.type === 'environment_command'
-      && (task.input.id === candidateActionId || (!task.input.id && task.id === candidateActionId)));
-    if (!parentWork) {
-      unmatchedActionIds.push(candidateActionId);
-      continue;
-    }
-    if (parentWork.durable) return true;
-    const inputMetadata = isPlainObject(parentWork.input?.metadata)
-      ? parentWork.input.metadata as Record<string, unknown>
-      : null;
-    if (inputMetadata && isPlainObject(inputMetadata.robotObserver)) return true;
-  }
-  if (unmatchedActionIds.length > 0) {
-    console.warn(
-      `[Environment Bridge] Ignoring unmatched external action receipt(s) on session ${observation.sessionId}: ${unmatchedActionIds.join(', ')}`,
-    );
-    audit({
-      level: 'warn',
-      category: 'action',
-      event: 'unmatched_environment_action_receipt_ignored',
-      actor: 'environment-bridge',
-      details: { sessionId: observation.sessionId, actionIds: unmatchedActionIds },
-    });
-  }
-  return false;
-}
+export { flushExternalActionReceiptDiagnostics };
 
 export function environmentObservationNeedsCognition(
   observation: EnvironmentObservation,
+  username?: string | null,
 ): boolean {
-  const hasText = observation.text?.some(event => event.text.trim().length > 0) === true;
-  const hasVisual = Boolean(observation.visual) || Boolean(observation.visuals?.length);
-  const hasFeedback = Boolean(observation.feedback?.length);
-  // A capture paired with a spoken turn can arrive after transcription has
-  // already been admitted. Retain that image as context, not a second turn.
-  const actionId = observation.metadata?.actionId ?? observation.visual?.metadata?.actionId;
-  if (observation.metadata?.audioUtteranceId && !hasText && !hasFeedback && !actionId) return false;
-  const feedbackNeedsCognition = observationFeedbackNeedsCognition(observation, actionId);
-  const perceptionEvent = observation.metadata?.perceptionEvent;
-  const bodyEvent = observation.state?.bodyEvent as { data?: { kind?: unknown } } | undefined;
-  const feedbackHealth = perceptionEvent === 'body_event'
-    && (bodyEvent?.data?.kind === 'servo_feedback_fault' || bodyEvent?.data?.kind === 'servo_feedback_restored');
-  // Feedback health remains recorded state and body-owned recovery evidence.
-  // A health change alone is not a separate conversational invocation.
-  const hasPerceptionMetadata = Boolean(perceptionEvent) && !feedbackHealth;
-  if (hasText || hasVisual || feedbackNeedsCognition || hasPerceptionMetadata) {
-    return true;
-  }
-  return false;
+  const resolvedUser = username !== undefined
+    ? (username?.trim() || undefined)
+    : (resolveEnvironmentObservationUser()?.trim() || undefined);
+  return classifyEnvironmentObservationCognition(observation, resolvedUser).needsCognition;
 }
 
 export function environmentObservationStartsUserTurn(
@@ -629,11 +574,16 @@ export async function handleEnvironmentBridgeObservation(
     const bridgeEnabled = readEnvironmentBridgeState().enabled;
     const graph = isBodyTriggerObservation(observation) ? resolveBodyEventGraph(observation)
       : requestHeader(req, 'x-metahuman-environment-graph')?.trim() || 'environment';
-    const stateOnly = !environmentObservationNeedsCognition(observation);
+    const classification = classifyEnvironmentObservationCognition(observation, username || undefined);
+    if (username && classification.externalActionIds.length > 0) {
+      recordExternalActionReceiptsIgnored(observation.sessionId, classification.externalActionIds);
+    }
+    const stateOnly = !classification.needsCognition;
     const graphQueued = bridgeEnabled && Boolean(username) && /^[a-zA-Z0-9_-]{1,80}$/.test(graph) && !stateOnly;
     if (!graphQueued) {
       const reason = !bridgeEnabled ? 'bridge_disabled'
         : !username ? 'no_active_authorized_user' : stateOnly ? 'state_only_observation' : 'invalid_graph';
+      const acknowledged = reason === 'state_only_observation' || reason === 'bridge_disabled';
       const stateSnapshot: EnvironmentObservation = !bridgeEnabled && observation.text
         ? { ...observation, text: undefined, metadata: { ...observation.metadata, suppressedReason: 'bridge_disabled' } }
         : observation;
@@ -649,7 +599,7 @@ export async function handleEnvironmentBridgeObservation(
           actor: username || 'system',
         });
       }
-      return bridgeSuccess({ success: true, bridge, graphQueued: false, reason });
+      return bridgeSuccess({ success: true, bridge, graphQueued: false, acknowledged, reason });
     }
     const bodyIdentity = bodyTriggerEventIdentity(observation);
     if (bodyIdentity) {
@@ -660,7 +610,7 @@ export async function handleEnvironmentBridgeObservation(
           await recordEnvironmentLocomotionMeasurement(observation.sessionId,
             observation.state.locomotionMeasurement, undefined, username);
         }
-        return bridgeSuccess({ success: true, bridge, graphQueued: true, workId: existingWorkId });
+        return bridgeSuccess({ success: true, bridge, graphQueued: true, acknowledged: true, workId: existingWorkId });
       }
       const existingExecutionId = findAdmittedBodyEventExecutionId(username, observation.sessionId, bodyIdentity);
       if (existingExecutionId) {
@@ -673,6 +623,7 @@ export async function handleEnvironmentBridgeObservation(
           success: true,
           bridge,
           graphQueued: false,
+          acknowledged: true,
           executionId: existingExecutionId,
           reason: 'duplicate_body_event',
         });
@@ -700,6 +651,7 @@ export async function handleEnvironmentBridgeObservation(
         success: true,
         bridge,
         graphQueued: false,
+        acknowledged: true,
         suppressed: true,
         reason: 'local_tts_echo',
       });
@@ -717,7 +669,13 @@ export async function handleEnvironmentBridgeObservation(
       const store = openExecutionStore(username);
       try { await relayExecutionOutbox(store, published.executionId); } finally { store.close(); }
     }
-    return bridgeSuccess({ success: true, bridge: published.summary, graphQueued: true, workId: published.workId });
+    return bridgeSuccess({
+      success: true,
+      bridge: published.summary,
+      graphQueued: Boolean(published.workId),
+      acknowledged: true,
+      workId: published.workId,
+    });
   } catch (error) {
     if (error instanceof ExecutionConflictError && !isInternalError(error)) {
       return bridgeFailure(

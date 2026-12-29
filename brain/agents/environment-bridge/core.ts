@@ -416,7 +416,9 @@ async function connectOnce(
                 enriched as unknown as Record<string, unknown>,
                 localAbort.signal,
               );
-              const admitted = obsResult?.graphQueued !== false;
+              const admitted = typeof obsResult?.acknowledged === 'boolean'
+                ? obsResult.acknowledged
+                : obsResult?.graphQueued !== false;
               sendMessage({
                 type: 'environment.observation.ack',
                 observationId: receivedObservation.id,
