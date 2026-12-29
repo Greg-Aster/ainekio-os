@@ -100,3 +100,100 @@ test('Dreamer graph has one persistence path and no persona-learning branch', ()
   )
   assert.doesNotMatch(continuationSource, /captureEvent|submitInnerDream|submitInnerReasoning/)
 })
+
+test('DreamerDreamGeneratorNode forwards cognitiveMode, projects taskBrief cleanly, strips <think>, and blocks HTML refusals', async t => {
+  const http = await import('node:http')
+  const os = await import('node:os')
+  const { registerProfileStorageConfigGetter } = await import('../../path-builder.js')
+  const { invalidateModelCache } = await import('../../model-resolver.js')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dreamer-cogmode-'))
+  const username = `dreamer-cogmode-${process.pid}`
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  registerProfileStorageConfigGetter(candidate => (candidate === username ? { path: root, type: 'internal' } : undefined))
+
+  const seenBodies: any[] = []
+  let nextReply = '<think>Weaving workbench memories</think>\nLantern light ripples across brass gears floating gently above the workshop rug.'
+  const server = http.createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    if (body) seenBodies.push(JSON.parse(body))
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify({
+      model: 'qwen4-35b-a3b',
+      choices: [{ message: { content: nextReply }, finish_reason: 'stop' }],
+    }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const endpoint = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`
+
+  const etcDir = path.join(root, 'etc')
+  fs.mkdirSync(etcDir, { recursive: true })
+  fs.writeFileSync(path.join(etcDir, 'models.json'), JSON.stringify({
+    version: '1.0.0',
+    description: 'Agent-mode mapping fixture',
+    globalSettings: { includePersonaSummary: false },
+    defaults: { persona: 'wrong-default' },
+    models: {
+      'wrong-default': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Unreachable default endpoint',
+        roles: ['persona'],
+        adapters: [],
+        capabilities: ['text'],
+        options: { endpoint: 'http://127.0.0.1:1' },
+      },
+      'agent-persona': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Agent mode persona',
+        roles: ['persona'],
+        adapters: [],
+        capabilities: ['text'],
+        options: { endpoint },
+      },
+    },
+    cognitiveModeMappings: {
+      agent: { persona: 'agent-persona' },
+    },
+  }))
+  invalidateModelCache()
+
+  const memories = [
+    { id: 'm1', content: 'Calibrated servo linkage' },
+    { id: 'm2', content: 'Afternoon sun across the rug' },
+    { id: 'm3', content: 'Greg humming by the desk' },
+  ]
+  const rawTaskBrief = JSON.stringify({
+    instruction: 'Drift through a daydream.',
+    reason: 'SubconsciousCore escalate_daydream (conf=0.77, EVC=0.69)',
+    subconsciousSituation: {
+      environmentContext: { environmentSummary: 'Quiet afternoon workshop' },
+      affect: { curiosityDrive: 0.71, restlessness: 0.42 },
+    },
+  })
+
+  const out = await DreamerDreamGeneratorNode.execute!(
+    { memories, personaPrompt: 'Bootstrap persona should be suppressed in Stage 3', taskBrief: rawTaskBrief },
+    { username, userId: username, cognitiveMode: 'agent', mode: 'daydream' },
+    {},
+  )
+  assert.equal(out.daydream, 'Lantern light ripples across brass gears floating gently above the workshop rug.')
+  assert.equal(out.thinking, 'Weaving workbench memories')
+  assert.equal(seenBodies.length, 1)
+  assert.doesNotMatch(seenBodies[0].messages[0].content, /Bootstrap persona should be suppressed/)
+  assert.match(seenBodies[0].messages[1].content, /Quiet afternoon workshop/)
+  assert.doesNotMatch(seenBodies[0].messages[1].content, /"instruction"|EVC=|conf=/)
+
+  nextReply = '<div class="privacy-boundary">Automated prompt rejected.</div>'
+  await assert.rejects(
+    () => DreamerDreamGeneratorNode.execute!(
+      { memories, taskBrief: rawTaskBrief },
+      { username, userId: username, cognitiveMode: 'agent', mode: 'daydream' },
+      {},
+    ),
+    /rejected by hygiene gate/,
+  )
+})

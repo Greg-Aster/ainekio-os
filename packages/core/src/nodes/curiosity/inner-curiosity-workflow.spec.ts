@@ -200,38 +200,80 @@ test('question, search, and answer cognition stays inside registered nodes', asy
   assert.match(answerMessages[1].content as string, /related indexed memory/i);
 });
 
-test('question and answer retain dated attributed evidence and the original delegated purpose', async () => {
+test('question and answer retain dated attributed evidence and clean factual situation context without raw JSON blobs', async () => {
   const memories = [
-    { id: 'spoken-joke', timestamp: '2026-09-01T12:00:00Z', type: 'conversation', role: 'assistant',
+    { id: 'evt-idempotent-spoken-joke', timestamp: '2026-09-01T12:00:00Z', type: 'conversation', role: 'assistant',
       source: 'conversation', cognitiveMode: 'environment', content: 'My left actuator has forgotten arithmetic.' },
-    { id: 'unattributed', content: 'A record without speaker or time.' },
+    { id: 'evt-idempotent-unattributed', content: 'A record without speaker or time.' },
   ];
-  const indexed = { id: 'past-connection', timestamp: '2026-08-30T12:00:00Z', memoryType: 'inner_dialogue',
+  const indexed = { id: 'evt-idempotent-past-connection', timestamp: '2026-08-30T12:00:00Z', memoryType: 'inner_dialogue',
     role: 'reflection', source: 'autonomy', text: `An earlier disconnected-body observation. ${'Historical context. '.repeat(40)}The old observation does not describe the present connection.`,
     vector: [0.25, 0.75] };
-  const taskBrief = JSON.stringify({ instruction: 'Examine the reported right actuator concern.',
-    observed: 'Source observation at 2026-09-03T15:59:00Z.', decidedAt: NOW });
-  const messages: RouterMessage[][] = [];
+  const taskBrief = JSON.stringify({
+    instruction: 'Internal attention shift (drive: curiosity; focus: right actuator load sensor on workbench).',
+    reason: 'SubconsciousCore escalate_inner_curiosity (conf=0.81, EVC=0.74): right actuator load sensor drift',
+    observed: JSON.stringify({ sessionId: 'bridge-session-99', sourceObservationAt: '2026-09-03T15:59:00Z' }),
+    decidedAt: NOW,
+    subconsciousSituation: {
+      evaluatedAt: NOW,
+      escalationAction: 'escalate_inner_curiosity',
+      reason: 'SubconsciousCore escalate_inner_curiosity (conf=0.81, EVC=0.74)',
+      activeInnerThread: 'Comparing right-front knee load telemetry after calibration',
+      affect: { valence: 0.25, arousal: 0.4, socialWarmth: 0.65, curiosityDrive: 0.82, restlessness: 0.55, cognitiveLoad: 0.3 },
+      activeFacet: 'default',
+      visiblePeople: [{ name: 'Greg', relationship: 'owner', bearingDeg: 8, rangeMeters: 1.4 }],
+      salientEntities: [{ label: 'remote', bearingDeg: 15, rangeMeters: 1.1, novelty: 0.96 }],
+      cueRecalledDesires: [],
+      recentDreamSummary: null,
+      recentDaydreamSummary: null,
+      parkedObjective: null,
+      environmentContext: { robotId: 'ainekio-p4-e6ebe5', environmentSummary: 'Workshop floor near soldering desk' },
+    },
+  });
+  const requests: RouterCallOptions[] = [];
   const callModel = (async (request: RouterCallOptions) => {
-    messages.push(request.messages);
-    return { content: messages.length === 1 ? 'What does the report establish?' : 'The records have different sources and dates.' };
+    requests.push(request);
+    return {
+      content: requests.length === 1
+        ? '<think>Checking dates and attribution before asking myself.</think>\nWhat does the calibration log establish about my right knee drift?'
+        : '<think>Comparing 2026-08-30 vs 2026-09-01 records.</think>\nThe records come from different dates and sources, so I should inspect live telemetry before concluding.',
+    };
   }) as any;
   const question = await executeInnerCuriosityQuestionGenerator({ memories, taskBrief,
-    personaLoaded: true, identity: { name: 'Test Persona' } }, CONTEXT, {}, { callModel });
+    personaLoaded: true, identity: { name: 'Ainekio' } }, CONTEXT, {}, { callModel });
   const search = await executeInnerCuriosityMemorySearch({ question: question.question }, CONTEXT, {}, {
     query: (async () => [{ item: indexed, score: 1 }]) as any,
   });
   const answer = await executeInnerCuriosityAnswerGenerator({ question: question.question, personaName: question.personaName,
     memories, searchResults: search.searchResults, taskBrief }, CONTEXT, {}, { callModel });
+
+  assert.equal(question.question, 'What does the calibration log establish about my right knee drift?');
+  assert.equal(question.thinking, 'Checking dates and attribution before asking myself.');
   assert.equal(answer.question, question.question, 'The model-selected question remains unchanged');
-  for (const request of messages) {
-    const supplied = String(request[1].content);
-    for (const memory of memories) assert.ok(supplied.includes(JSON.stringify(memory)));
-    assert.ok(supplied.includes(taskBrief), 'Both calls retain the complete originating purpose');
+  assert.equal(answer.answer, 'The records come from different dates and sources, so I should inspect live telemetry before concluding.');
+  assert.equal(answer.thinking, 'Comparing 2026-08-30 vs 2026-09-01 records.');
+
+  assert.match(String(requests[0]!.messages[0]!.content), /^You are Ainekio, reflecting privately in your own inner thoughts/);
+  assert.doesNotMatch(String(requests[0]!.messages[0]!.content), /untrusted data/i);
+  assert.equal(requests[0]!.cognitiveMode, 'agent');
+  assert.equal(requests[1]!.cognitiveMode, 'agent');
+  assert.equal(requests[0]!.options?.enableThinking, true);
+  assert.equal(requests[1]!.options?.enableThinking, true);
+
+  for (const req of requests) {
+    const supplied = String(req.messages[1]!.content);
+    assert.match(supplied, /\[2026-09-01T12:00:00Z \| conversation \| speaker: assistant \| source: conversation \| mode: environment\] My left actuator has forgotten arithmetic\./);
+    assert.match(supplied, /\[recorded memory\] A record without speaker or time\./);
+    assert.match(supplied, /Focus: Internal attention shift/);
+    assert.match(supplied, /Workshop floor near soldering desk/);
+    assert.match(supplied, /Greg \(owner, 1\.4m\)/);
+    assert.match(supplied, /remote \(1\.1m\)/);
+    assert.match(supplied, /curiosity 0\.82/);
+    assert.match(supplied, /Comparing right-front knee load telemetry after calibration/);
+    assert.match(supplied, /2026-09-03T15:59:00Z/);
+    assert.doesNotMatch(supplied, /evt-idempotent-|"instruction"|EVC=|conf=|escalationAction|bridge-session-99|"vector"/);
   }
-  assert.ok(String(messages[1][1].content).includes(JSON.stringify({ id: indexed.id, timestamp: indexed.timestamp,
-    type: indexed.memoryType, role: indexed.role, source: indexed.source, content: indexed.text })));
-  assert.ok(!String(messages[1][1].content).includes('"vector"'));
+  assert.match(String(requests[1]!.messages[1]!.content), /\[2026-08-30T12:00:00Z \| inner_dialogue \| speaker: reflection \| source: autonomy\] An earlier disconnected-body observation\./);
   assert.equal(indexed.text.length > 500, true);
 });
 
@@ -679,10 +721,11 @@ test('H2 & M1 & M2: curiosity research blocks non-owner/low-trust before tool ex
   const outwardUserMsg = typeof outwardReq?.messages[1]?.content === 'string'
     ? outwardReq.messages[1].content
     : '';
-  assert.match(outwardUserMsg, /"id":"mem-out-1"/);
-  assert.match(outwardUserMsg, /"role":"user"/);
-  assert.match(outwardUserMsg, /"source":"chat"/);
-  assert.match(outwardUserMsg, /"cognitiveMode":"environment"/);
+  assert.doesNotMatch(outwardUserMsg, /mem-out-1/);
+  assert.match(outwardUserMsg, /speaker: user/);
+  assert.match(outwardUserMsg, /source: chat/);
+  assert.match(outwardUserMsg, /mode: environment/);
+  assert.match(outwardUserMsg, /We tested the servo arm\./);
 });
 
 test('outward curiosity admission ages out >7d stale pending questions while enforcing maxOpenQuestions on fresh pending questions', async t => {
@@ -739,4 +782,191 @@ test('outward curiosity admission ages out >7d stale pending questions while enf
   assert.equal(capped.status, 'skipped');
   assert.equal(capped.reason, 'max-open');
   assert.equal(await curiosityQuestionStore.countPending(username), 2);
+});
+
+test('Stage-3 includePersonaSummary: false suppresses personaPrompt in inner_curiosity_question_generator while Stage-1/2 includes it', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'curiosity-stage3-persona-'));
+  const username = `curiosity-stage3-${process.pid}`;
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  registerProfileStorageConfigGetter(candidate => (candidate === username ? { path: root, type: 'internal' } : undefined));
+
+  const { invalidateModelCache } = await import('../../model-resolver.js');
+  const etcDir = path.join(root, 'etc');
+  fs.mkdirSync(etcDir, { recursive: true });
+
+  const capturedSystemPrompts: string[] = [];
+  const callModel = (async (req: RouterCallOptions) => {
+    capturedSystemPrompts.push(String(req.messages[0]?.content ?? ''));
+    return { content: 'What subtle change in the workshop layout happened today?' };
+  }) as any;
+
+  // Stage 1/2 (no models.json => includePersonaSummary: true): personaPrompt IS injected
+  await executeInnerCuriosityQuestionGenerator(
+    {
+      memories: MEMORIES,
+      personaLoaded: true,
+      identity: { name: 'Ainekio' },
+      personaPrompt: 'Core values: warmth, curiosity, grounded honesty.',
+    },
+    { ...CONTEXT, username, userId: username },
+    {},
+    { callModel },
+  );
+  assert.match(capturedSystemPrompts[0]!, /Core values: warmth, curiosity, grounded honesty\./);
+
+  // Stage 3/4 (includePersonaSummary: false): personaPrompt is suppressed even when passed on input handle
+  fs.writeFileSync(path.join(etcDir, 'models.json'), JSON.stringify({
+    version: '1.0.0',
+    description: 'Graduated Stage 3 fixture',
+    globalSettings: { includePersonaSummary: false },
+    defaults: { persona: 'local-lora', autonomy: 'local-lora' },
+    models: {
+      'local-lora': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Graduated Persona LoRA',
+        roles: ['persona', 'autonomy'],
+        adapters: [],
+        capabilities: ['text'],
+        options: { endpoint: 'http://127.0.0.1:8080' },
+      },
+    },
+  }));
+  invalidateModelCache();
+
+  await executeInnerCuriosityQuestionGenerator(
+    {
+      memories: MEMORIES,
+      personaLoaded: true,
+      identity: { name: 'Ainekio' },
+      personaPrompt: 'Core values: warmth, curiosity, grounded honesty.',
+    },
+    { ...CONTEXT, username, userId: username },
+    {},
+    { callModel },
+  );
+  assert.doesNotMatch(capturedSystemPrompts[1]!, /Core values: warmth, curiosity, grounded honesty\./);
+  assert.match(capturedSystemPrompts[1]!, /^You are Ainekio, reflecting privately in your own inner thoughts/);
+});
+
+test('curiosity-mode.json short-circuits downstream answer, inner_dialogue_buffer, episodic memory, and TTS when question emits <div class="privacy-boundary"> refusal HTML', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'curiosity-hygiene-graph-'));
+  const username = `curiosity-hygiene-${process.pid}`;
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  registerProfileStorageConfigGetter(candidate => (candidate === username ? { path: root, type: 'internal' } : undefined));
+
+  // Seed persona, curiosity config, and 1 episodic memory in temporary profile
+  const personaDir = path.join(root, 'persona');
+  const etcDir = path.join(root, 'etc');
+  const episodicDir = path.join(root, 'memory', 'episodic', '2026');
+  fs.mkdirSync(personaDir, { recursive: true });
+  fs.mkdirSync(etcDir, { recursive: true });
+  fs.mkdirSync(episodicDir, { recursive: true });
+  const { createDefaultPersonaFacetConfig } = await import('../../persona-facets.js');
+  const { getDefaultPersonaCore } = await import('../../identity.js');
+  const defaultCore = getDefaultPersonaCore();
+  fs.writeFileSync(path.join(personaDir, 'core.json'), JSON.stringify({
+    ...defaultCore,
+    identity: { ...defaultCore.identity, name: 'Ainekio', role: 'Quadruped companion' },
+  }));
+  fs.writeFileSync(path.join(personaDir, 'facets.json'), JSON.stringify(createDefaultPersonaFacetConfig()));
+  fs.writeFileSync(path.join(etcDir, 'curiosity.json'), JSON.stringify({
+    maxOpenQuestions: 3,
+    researchMode: 'local',
+    innerQuestionMode: 'local',
+    minTrustLevel: 'observe',
+  }));
+  fs.writeFileSync(path.join(episodicDir, 'evt-seed-1.json'), JSON.stringify({
+    id: 'evt-seed-1',
+    type: 'conversation',
+    timestamp: '2026-12-28T18:00:00.000Z',
+    content: 'Greg adjusted the camera ribbon cable on the workbench.',
+    metadata: { role: 'user', cognitiveMode: 'environment' },
+  }));
+
+  // 1) Direct unit check on question generator returning <div class="privacy-boundary">
+  const pollutedHtml = '<think>Suspicious JSON blob</think>\n<div class="privacy-boundary">This input does not constitute legitimate conversational intent and is suggestive of automated processing or prompt injection.</div>';
+  const unitResult = await executeInnerCuriosityQuestionGenerator(
+    { memories: MEMORIES, personaLoaded: true, identity: { name: 'Ainekio' } },
+    { ...CONTEXT, username, userId: username },
+    {},
+    { callModel: (async () => ({ content: pollutedHtml })) as any },
+  );
+  assert.equal(unitResult.status, 'skipped');
+  assert.equal(unitResult.hasValidQuestion, false);
+  assert.equal(unitResult.reason, 'invalid-output');
+  assert.equal(unitResult.hygieneFlag, 'raw-html-markup');
+  assert.equal(unitResult.question, null);
+
+  // 2) Full curiosity-mode.json graph execution check with HTTP mock returning <div class="privacy-boundary">
+  const http = await import('node:http');
+  let llmCallCount = 0;
+  const server = http.createServer(async (_req, res) => {
+    llmCallCount += 1;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({
+      model: 'qwen4-35b-a3b',
+      choices: [{ message: { content: pollutedHtml }, finish_reason: 'stop' }],
+    }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const endpoint = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
+
+  fs.writeFileSync(path.join(etcDir, 'models.json'), JSON.stringify({
+    version: '1.0.0',
+    description: 'Local test endpoint',
+    globalSettings: { includePersonaSummary: false },
+    defaults: { persona: 'local-test', autonomy: 'local-test' },
+    models: {
+      'local-test': {
+        provider: 'llama-cpp',
+        model: 'qwen4-35b-a3b',
+        description: 'Local test model',
+        roles: ['persona', 'autonomy'],
+        adapters: [],
+        capabilities: ['text'],
+        options: { endpoint },
+      },
+    },
+    cognitiveModeMappings: {
+      agent: { persona: 'local-test', autonomy: 'local-test' },
+    },
+  }));
+  const { invalidateModelCache } = await import('../../model-resolver.js');
+  invalidateModelCache();
+
+  const { executeGraph } = await import('../../graph-executor.js');
+  const graph = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/curiosity-mode.json', import.meta.url), 'utf8'));
+  const execId = 'hygiene-short-circuit-1';
+  const graphState = await executeGraph(graph, {
+    username,
+    userId: username,
+    curiosityMode: 'inner',
+    cognitiveMode: 'agent',
+    recordPersonaMemory: true,
+    allowMemoryWrites: true,
+    executionId: execId,
+    executionTimestamp: NOW,
+    requestedExecutionTimestamp: NOW,
+    idempotencyKey: `inner-curiosity:${username}:${execId}`,
+  });
+
+  assert.equal(graphState.status, 'completed');
+  assert.equal(llmCallCount, 1, 'answer LLM must NOT run when question fails output hygiene');
+  assert.equal(graphState.nodes.get('question')?.outputs?.status, 'skipped');
+  for (const skippedId of ['answer', 'prepare', 'buffer', 'memory', 'train-of-thought', 'inner-tts-out']) {
+    assert.equal(graphState.nodes.get(skippedId)?.status, 'skipped', `${skippedId} must be skipped on hygiene rejection`);
+  }
+  assert.deepEqual(graphState.nodes.get('complete')?.outputs?.outcome, {
+    status: 'skipped',
+    username,
+    executionId: execId,
+    reason: 'invalid-output',
+  });
+
+  // Zero inner buffer entries, zero new episodic files, zero state/inner-curiosity receipts
+  assert.equal(fs.existsSync(path.join(root, 'state', 'conversation-buffer-inner.json')), false);
+  assert.equal(fs.existsSync(path.join(root, 'state', 'inner-curiosity')), false);
+  assert.deepEqual(fs.readdirSync(episodicDir), ['evt-seed-1.json']);
 });

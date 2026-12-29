@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { callLLM, type RouterMessage } from '../../model-router.js';
 import { audit } from '../../audit.js';
-import { parseThinkingBlocks } from '../output/thinking-stripper.node.js';
+import { sanitizeCompanionThoughtOutput } from '../curiosity/inner-curiosity-memory-context.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
 interface DreamContinuation {
@@ -157,20 +157,29 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
       { role: 'user', content: userPrompt },
     ];
 
+    const enableThinking = properties?.enableThinking === true;
     const response = await callLLM({
       role,
       messages,
       userId: username,
-      options: { enableThinking: properties?.enableThinking === true, temperature, maxTokens },
+      cognitiveMode: context.cognitiveMode,
+      options: {
+        enableThinking,
+        ...(enableThinking ? { reasoningEffort: 'low' } : {}),
+        temperature,
+        maxTokens,
+      },
       signal,
     });
 
     throwIfAborted(signal);
-    const rawContinuation = response.content.trim();
-    if (!rawContinuation) throw new Error('LLM returned an empty dream continuation');
-
-    const { stripped: continuation, thinking } = parseThinkingBlocks(rawContinuation);
-    if (!continuation) throw new Error('Dream continuation contained reasoning but no dream content');
+    const sanitized = sanitizeCompanionThoughtOutput(response.content, response.thinking);
+    if (sanitized.emptyRaw) throw new Error('LLM returned an empty dream continuation');
+    if (!sanitized.valid) {
+      throw new Error(`Dream continuation rejected by hygiene gate (${sanitized.flag}): ${sanitized.reason}`);
+    }
+    const continuation = sanitized.text;
+    const thinking = sanitized.thinking;
 
     lastDream = continuation;
     continuationIndex++;

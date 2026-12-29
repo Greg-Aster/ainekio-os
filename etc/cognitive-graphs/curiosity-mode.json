@@ -86,6 +86,7 @@
         "label": "Generate Curiosity Question",
         "nodeType": "inner_curiosity_question_generator",
         "properties": {
+          "enableThinking": true,
           "temperature": 0.8,
           "outwardTemperature": 0.6,
           "maxTokens": -1
@@ -106,7 +107,10 @@
         "nodeType": "curiosity_question_saver",
         "properties": {},
         "activation": {
-          "when": [{ "nodeId": "state", "output": "shouldGenerateOutward", "equals": true }]
+          "when": [
+            { "nodeId": "state", "output": "shouldGenerateOutward", "equals": true },
+            { "nodeId": "question", "output": "status", "equals": "generated" }
+          ]
         }
       }
     },
@@ -145,6 +149,7 @@
         "label": "Search & Answer Private Question",
         "nodeType": "inner_curiosity_answer_generator",
         "properties": {
+          "enableThinking": true,
           "temperature": 0.7,
           "maxTokens": -1,
           "maxTerms": 3,
@@ -152,7 +157,10 @@
           "maxResults": 9
         },
         "activation": {
-          "when": [{ "nodeId": "state", "output": "shouldGenerate", "equals": true }]
+          "when": [
+            { "nodeId": "state", "output": "shouldGenerate", "equals": true },
+            { "nodeId": "question", "output": "status", "equals": "generated" }
+          ]
         }
       }
     },
@@ -338,7 +346,11 @@
       "target": "4",
       "sourceHandle": "question",
       "targetHandle": "question",
-      "data": { "type": "string", "comment": "Generated outward question → Save Outward Question" }
+      "data": {
+        "type": "string",
+        "when": { "output": "status", "equals": "generated" },
+        "comment": "Generated outward question → Save Outward Question (only when valid)"
+      }
     },
     {
       "id": "e-sample-memories-4-memories",
@@ -378,7 +390,11 @@
       "target": "answer",
       "sourceHandle": "question",
       "targetHandle": "question",
-      "data": { "type": "string", "comment": "Answer the exact generated private question" }
+      "data": {
+        "type": "string",
+        "when": { "output": "status", "equals": "generated" },
+        "comment": "Answer the exact generated private question when valid"
+      }
     },
     {
       "id": "e-question-answer-persona",
@@ -386,7 +402,11 @@
       "target": "answer",
       "sourceHandle": "personaName",
       "targetHandle": "personaName",
-      "data": { "type": "string", "comment": "Preserve the canonical persona identity" }
+      "data": {
+        "type": "string",
+        "when": { "output": "status", "equals": "generated" },
+        "comment": "Preserve the canonical persona identity"
+      }
     },
     {
       "id": "e-sample-answer-memories",
@@ -395,6 +415,18 @@
       "sourceHandle": "memories",
       "targetHandle": "memories",
       "data": { "type": "array", "comment": "Ground the answer in the original bounded sample" }
+    },
+    {
+      "id": "e-sample-answer-diagnostics",
+      "source": "sample",
+      "target": "answer",
+      "sourceHandle": "diagnostics",
+      "targetHandle": "sampling",
+      "data": {
+        "type": "object",
+        "when": { "output": "hasMemories", "equals": true },
+        "comment": "Forward bounded-sampling diagnostics through validated answer stage"
+      }
     },
     {
       "id": "delegated-task-answer-context",
@@ -423,7 +455,11 @@
       "target": "prepare",
       "sourceHandle": "question",
       "targetHandle": "question",
-      "data": { "type": "string", "comment": "Checkpoint the exact question" }
+      "data": {
+        "type": "string",
+        "when": { "output": "status", "equals": "generated" },
+        "comment": "Checkpoint the exact validated question"
+      }
     },
     {
       "id": "e-answer-prepare-answer",
@@ -431,7 +467,11 @@
       "target": "prepare",
       "sourceHandle": "answer",
       "targetHandle": "answer",
-      "data": { "type": "string", "comment": "Checkpoint the exact answer" }
+      "data": {
+        "type": "string",
+        "when": { "output": "status", "equals": "generated" },
+        "comment": "Checkpoint the exact validated answer"
+      }
     },
     {
       "id": "e-answer-prepare-results",
@@ -439,30 +479,34 @@
       "target": "prepare",
       "sourceHandle": "searchResults",
       "targetHandle": "searchResults",
-      "data": { "type": "array", "comment": "Record related-memory provenance" }
+      "data": {
+        "type": "array",
+        "when": { "output": "status", "equals": "generated" },
+        "comment": "Record related-memory provenance"
+      }
     },
     {
-      "id": "e-sample-prepare-memories",
-      "source": "sample",
+      "id": "e-answer-prepare-memories",
+      "source": "answer",
       "target": "prepare",
       "sourceHandle": "memories",
       "targetHandle": "memories",
       "data": {
         "type": "array",
-        "when": { "output": "hasMemories", "equals": true },
-        "comment": "Record source-memory provenance"
+        "when": { "output": "status", "equals": "generated" },
+        "comment": "Record source-memory provenance only when question and answer passed hygiene"
       }
     },
     {
-      "id": "e-sample-prepare-diagnostics",
-      "source": "sample",
+      "id": "e-answer-prepare-diagnostics",
+      "source": "answer",
       "target": "prepare",
-      "sourceHandle": "diagnostics",
+      "sourceHandle": "sampling",
       "targetHandle": "sampling",
       "data": {
         "type": "object",
-        "when": { "output": "hasMemories", "equals": true },
-        "comment": "Retain bounded-sampling diagnostics"
+        "when": { "output": "status", "equals": "generated" },
+        "comment": "Retain bounded-sampling diagnostics only when question and answer passed hygiene"
       }
     },
     {
@@ -507,6 +551,30 @@
         "type": "number",
         "when": { "output": "hasMemories", "equals": false },
         "comment": "Emit the explicit no-memories skip outcome when zero memories were sampled"
+      }
+    },
+    {
+      "id": "e-question-complete-skipped",
+      "source": "question",
+      "target": "complete",
+      "sourceHandle": "reason",
+      "targetHandle": "skipReason",
+      "data": {
+        "type": "string",
+        "when": { "output": "status", "equals": "skipped" },
+        "comment": "Short-circuit cycle cleanly when question output fails hygiene"
+      }
+    },
+    {
+      "id": "e-answer-complete-skipped",
+      "source": "answer",
+      "target": "complete",
+      "sourceHandle": "reason",
+      "targetHandle": "skipReason",
+      "data": {
+        "type": "string",
+        "when": { "output": "status", "equals": "skipped" },
+        "comment": "Short-circuit cycle cleanly when answer output fails hygiene"
       }
     },
     {

@@ -11,12 +11,13 @@ import type { CuriosityMemorySample } from '../../curiosity-memory-sampling.js';
 import { loadTrustLevel } from '../../skills.js';
 import { storageClient } from '../../storage-client.js';
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js';
+import { sanitizeCompanionThoughtOutput } from './inner-curiosity-memory-context.js';
 
 const RECEIPT_SCHEMA_VERSION = 1;
 const MAX_RECEIPTS = 768;
 const MAX_EXECUTION_ID_CHARS = 400;
 
-type InnerCuriositySkipReason = 'disabled' | 'no-memories';
+type InnerCuriositySkipReason = 'disabled' | 'no-memories' | 'invalid-output';
 
 type InnerCuriosityOutcome =
   | {
@@ -651,8 +652,18 @@ export async function executeInnerCuriosityPrepare(
   const execution = inputs.execution !== undefined
     ? requiredExecution(inputs.execution)
     : executionIdentity(context);
-  const question = requiredString(inputs.question, 'Inner Curiosity question', 1_500);
-  const answer = requiredString(inputs.answer, 'Inner Curiosity answer', 10_000);
+  const rawQuestion = requiredString(inputs.question, 'Inner Curiosity question', 1_500);
+  const rawAnswer = requiredString(inputs.answer, 'Inner Curiosity answer', 10_000);
+  const cleanQuestion = sanitizeCompanionThoughtOutput(rawQuestion);
+  const cleanAnswer = sanitizeCompanionThoughtOutput(rawAnswer);
+  if (!cleanQuestion.valid) {
+    throw new Error(`Inner Curiosity question failed output hygiene (${cleanQuestion.flag}): ${cleanQuestion.reason}`);
+  }
+  if (!cleanAnswer.valid) {
+    throw new Error(`Inner Curiosity answer failed output hygiene (${cleanAnswer.flag}): ${cleanAnswer.reason}`);
+  }
+  const question = cleanQuestion.text;
+  const answer = cleanAnswer.text;
   const prepared: PreparedInnerCuriosityReceipt = {
     schemaVersion: RECEIPT_SCHEMA_VERSION,
     kind: 'inner-curiosity-execution',
@@ -713,6 +724,18 @@ export async function executeInnerCuriosityComplete(
   dependencies: InnerCuriosityCompleteDependencies = DEFAULT_COMPLETE_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
   throwIfAborted(context);
+  if (inputs.prepared === undefined && inputs.skipReason === 'invalid-output') {
+    const execution = inputs.execution !== undefined
+      ? requiredExecution(inputs.execution)
+      : executionIdentity(context);
+    const outcome: InnerCuriosityOutcome = {
+      status: 'skipped',
+      username: execution.username,
+      executionId: execution.executionId,
+      reason: 'invalid-output',
+    };
+    return { ...outcome, outcome };
+  }
   if (inputs.prepared === undefined && inputs.memoryCount === 0) {
     const execution = inputs.execution !== undefined
       ? requiredExecution(inputs.execution)
@@ -825,6 +848,7 @@ export const InnerCuriosityCompleteNode: NodeDefinition = defineNode({
   inputs: [
     { name: 'execution', type: 'object', optional: true },
     { name: 'memoryCount', type: 'number', optional: true },
+    { name: 'skipReason', type: 'string', optional: true, description: 'Upstream output-hygiene skip reason when generation was blocked' },
     { name: 'prepared', type: 'object', optional: true },
     { name: 'deduplicated', type: 'boolean', optional: true },
     { name: 'bufferPersisted', type: 'boolean', optional: true },

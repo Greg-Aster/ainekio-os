@@ -22,7 +22,7 @@ const GRAPH_FILE = 'curiosity-mode.json'
 const MAX_EXECUTION_ID_CHARS = 400
 const GRAPH_CACHE: Record<string, CachedGraphEntry | null> = {}
 
-type InnerCuriositySkipReason = 'disabled' | 'no-memories'
+type InnerCuriositySkipReason = 'disabled' | 'no-memories' | 'invalid-output'
 
 interface InnerCuriosityFollowOnOutcome {
   admitted: boolean
@@ -169,7 +169,7 @@ function parseOutcome(value: unknown): InnerCuriosityOutcome {
     MAX_EXECUTION_ID_CHARS,
   )
   if (record.status === 'skipped') {
-    if (record.reason !== 'disabled' && record.reason !== 'no-memories') {
+    if (record.reason !== 'disabled' && record.reason !== 'no-memories' && record.reason !== 'invalid-output') {
       throw new Error(`Inner Curiosity graph returned an invalid skip reason: ${String(record.reason)}`)
     }
     return { status: 'skipped', username, executionId, reason: record.reason }

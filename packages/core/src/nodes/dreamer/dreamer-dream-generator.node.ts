@@ -7,7 +7,8 @@ import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { callLLM, type RouterMessage } from '../../model-router.js';
-import { parseThinkingBlocks } from '../output/thinking-stripper.node.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
+import { projectCuriosityTaskBrief, sanitizeCompanionThoughtOutput } from '../curiosity/inner-curiosity-memory-context.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
 interface Memory {
@@ -113,11 +114,13 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     };
   }
 
-  const taskBrief = typeof inputs.taskBrief === 'string'
+  const rawTaskBrief = typeof inputs.taskBrief === 'string'
     ? inputs.taskBrief
     : typeof context.taskBrief === 'string'
       ? context.taskBrief
       : '';
+  const taskBrief = projectCuriosityTaskBrief(rawTaskBrief, context.subconsciousSituation)
+    || 'Quiet idle moment in your current space.';
   const memoriesText = mode === 'daydream'
     ? memories
       .map((m: Memory, i: number) => `${i + 1}. ${m.content || ''}`)
@@ -146,12 +149,21 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   const maxTokens = typeof configuredMaxTokens === 'number' && Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0
     ? configuredMaxTokens
     : undefined;
+  const effectivePersonaPrompt = isPersonaPromptInjectionEnabled(
+    typeof username === 'string' ? username : undefined,
+    typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
+  )
+    ? inputs.personaPrompt
+    : '';
+  const enableThinking = properties?.enableThinking === true;
   const response = await callLLM({
     role,
-    messages: buildDreamerMessages(systemPrompt, userPrompt, inputs.personaPrompt),
+    messages: buildDreamerMessages(systemPrompt, userPrompt, effectivePersonaPrompt),
     userId: username,
+    cognitiveMode: context.cognitiveMode,
     options: {
-      enableThinking: properties?.enableThinking === true,
+      enableThinking,
+      ...(enableThinking ? { reasoningEffort: 'low' } : {}),
       temperature,
       ...(maxTokens !== undefined ? { maxTokens } : {}),
     },
@@ -159,12 +171,17 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
   });
 
   throwIfAborted(signal);
-  const rawDream = response.content.trim();
-  const { stripped: dream, thinking } = parseThinkingBlocks(rawDream);
-  if (mode === 'daydream') {
-    if (!dream || dream.length < 20) throw new Error('LLM returned insufficient daydream content');
-  } else if (!dream) {
-    throw new Error('LLM returned empty dream');
+  const sanitized = sanitizeCompanionThoughtOutput(response.content, response.thinking);
+  if (sanitized.emptyRaw) {
+    throw new Error(mode === 'daydream' ? 'LLM returned insufficient daydream content' : 'LLM returned empty dream');
+  }
+  if (!sanitized.valid) {
+    throw new Error(`Dreamer output rejected by hygiene gate (${sanitized.flag}): ${sanitized.reason}`);
+  }
+  const dream = sanitized.text;
+  const thinking = sanitized.thinking;
+  if (mode === 'daydream' && dream.length < 20) {
+    throw new Error('LLM returned insufficient daydream content');
   }
 
   return {
