@@ -10,7 +10,7 @@
 
   interface PiperVoice { id: string; name: string; language: string; quality: string; }
   interface KokoroVoice { id: string; name: string; lang: string; gender: string; quality: string; isCustom?: boolean; }
-  interface KiolecSettings { rootMidiQ2: number; tempoScaleQ6: number; warmthTiltQ7: number; affectModulation: boolean; }
+  interface KiolecSettings { tractScaleQ6: number; rootMidiQ2: number; tempoScaleQ6: number; warmthTiltQ7: number; affectModulation: boolean; }
   type InnerVoiceProvider = 'same' | 'piper' | 'kokoro' | 'kiolec';
 
   interface VoiceConfig {
@@ -54,6 +54,7 @@
   let saving = false;
   let error: string | null = null;
   let successMessage: string | null = null;
+  let previewFace: NonNullable<import('../lib/client/composables/useTTS').KiolecPreviewTuning['facePreset']> = 'auto';
   let testText = 'Hello! This is a test of the text to speech system.';
   const ttsApi = useTTS();
   let previewRequestId: string | null = null;
@@ -100,7 +101,7 @@
   ] as const;
 
   function defaultKiolecSettings(): KiolecSettings {
-    return { rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true };
+    return { tractScaleQ6: 64, rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true };
   }
 
   function formatKiolecPitch(rootMidiQ2: number): string {
@@ -142,6 +143,7 @@
     const kiolec: KiolecSettings = {
       rootMidiQ2: typeof kiolecRaw?.rootMidiQ2 === 'number' ? Math.max(0, Math.min(160, Math.round(kiolecRaw.rootMidiQ2))) : 100,
       tempoScaleQ6: typeof kiolecRaw?.tempoScaleQ6 === 'number' ? Math.max(32, Math.min(128, Math.round(kiolecRaw.tempoScaleQ6))) : 46,
+      tractScaleQ6: typeof kiolecRaw?.tractScaleQ6 === 'number' ? Math.max(51, Math.min(80, Math.round(kiolecRaw.tractScaleQ6))) : 64,
       warmthTiltQ7: typeof kiolecRaw?.warmthTiltQ7 === 'number' ? Math.max(0, Math.min(128, Math.round(kiolecRaw.warmthTiltQ7))) : 70,
       affectModulation: typeof kiolecRaw?.affectModulation === 'boolean' ? kiolecRaw.affectModulation : true,
     };
@@ -278,14 +280,7 @@
         ...(typeof config.speakInnerDialogue === 'boolean' ? { speakInnerDialogue: config.speakInnerDialogue } : {}),
         outputTarget: config.outputTarget,
         speechDisabled: Boolean(config.speechDisabled),
-        ...(config.kiolec ? {
-          kiolec: {
-            rootMidiQ2: Number(config.kiolec.rootMidiQ2),
-            tempoScaleQ6: Number(config.kiolec.tempoScaleQ6),
-            warmthTiltQ7: Number(config.kiolec.warmthTiltQ7),
-            affectModulation: Boolean(config.kiolec.affectModulation),
-          },
-        } : {}),
+        ...(config.kiolec ? { kiolec: { ...config.kiolec } } : {}),
         ...(config.piper ? {
           piper: {
             currentVoice: config.piper.currentVoice,
@@ -444,12 +439,7 @@
         options.langCode = config.kokoro.langCode;
         options.speed = config.kokoro.speed;
       } else if (provider === 'kiolec' && config.kiolec) {
-        options.kiolec = {
-          rootMidiQ2: Number(config.kiolec.rootMidiQ2),
-          tempoScaleQ6: Number(config.kiolec.tempoScaleQ6),
-          warmthTiltQ7: Number(config.kiolec.warmthTiltQ7),
-          affectModulation: Boolean(config.kiolec.affectModulation),
-        };
+        options.kiolec = { ...config.kiolec, facePreset: previewFace };
       }
       if (previewRequestId !== requestId) return;
       const outcome = await ttsApi.speak(testText, options);
@@ -820,6 +810,16 @@
         </div>
 
         <div class="mb-5">
+          <label for="kiolec-tract" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">
+            Voice Personality · {(config.kiolec.tractScaleQ6 / 64).toFixed(2)}×
+          </label>
+          <input id="kiolec-tract" type="range" min="51" max="80" step="1" bind:value={config.kiolec.tractScaleQ6} disabled={saving} class="range-slider" />
+          <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400 mt-1">
+            <span>Fuller · 0.80×</span><span>Natural · 1.00×</span><span>Brighter · 1.25×</span>
+          </div>
+        </div>
+
+        <div class="mb-5">
           <label for="kiolec-tempo-scale" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">
             Tempo: {(config.kiolec.tempoScaleQ6 / 64).toFixed(2)}x
           </label>
@@ -847,6 +847,19 @@
         </div>
 
         <div class="pt-5 border-t border-emerald-500/25">
+          <label for="kiolec-face" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Face expression for Kiolec preview</label>
+          <select id="kiolec-face" class="input-field" bind:value={previewFace} disabled={testingVoice || saving}>
+            <option value="auto">Auto · current face</option>
+            <option value="neutral">Neutral</option>
+            <option value="happy">Happy</option>
+            <option value="angry">Angry</option>
+            <option value="curious">Curious</option>
+            <option value="sleepy">Sleepy</option>
+            <option value="confused">Confused</option>
+            <option value="affectionate">Affectionate</option>
+            <option value="focused">Focused</option>
+          </select>
+          <p class="mt-1 mb-4 text-xs text-gray-500 dark:text-gray-400">Preview only. The robot follows its displayed face during speech.</p>
           <label for="kiolec-test-text" class="block text-[0.95rem] font-semibold text-gray-800 dark:text-gray-100 mb-2">Live Preview (Browser Audio — Does Not Interrupt Body Control)</label>
           <textarea id="kiolec-test-text" bind:value={testText} rows="2" placeholder="Enter text to preview Conversation or Inner Dialogue voice..." disabled={testingVoice || saving} class="input-field"></textarea>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">

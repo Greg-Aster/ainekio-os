@@ -1594,6 +1594,7 @@ test('Voice Settings previews preserve draft options, failed saves and request o
       speed: 1.0,
     },
   });
+  vm.runInContext("previewFace = 'curious'; config.kiolec.tractScaleQ6 = 72", state);
   await state.testVoice(undefined, 'inner');
   assert.equal(saved.length, savesBeforePreview, 'inner dialogue live preview must not save unsaved drafts');
   assert.deepEqual(JSON.parse(JSON.stringify(spoken.at(-1))), {
@@ -1603,14 +1604,14 @@ test('Voice Settings previews preserve draft options, failed saves and request o
       provider: 'kiolec',
       mode: 'inner',
       requestId: 'voice-preview-5',
-      kiolec: { rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true },
+      kiolec: { rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true, tractScaleQ6: 72, facePreset: 'curious' },
     },
   });
   assert.equal(await state.saveSettings(), true);
   assert.equal((saved.at(-1) as Record<string, any>).innerProvider, 'kiolec');
   assert.equal((saved.at(-1) as Record<string, any>).speakInnerDialogue, true);
   assert.deepEqual((saved.at(-1) as Record<string, any>).kiolec, {
-    rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true,
+    rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true, tractScaleQ6: 72,
   });
 });
 
@@ -1639,6 +1640,9 @@ test('Voice Settings renders Kiolec tuning panel, presets, inner dialogue note, 
   assert.match(voiceBody, /Spec Alto B♭3/);
   assert.match(voiceBody, /Oliver \/ PuppyCat C4/);
   assert.match(voiceBody, /B♭3 · 233\.1 Hz/);
+  assert.match(voiceBody, /Voice Personality/);
+  assert.match(voiceBody, /id="kiolec-face"/);
+  assert.match(voiceBody, /Confused/);
   assert.match(voiceBody, /Test Conversation Voice/);
   assert.match(voiceBody, /Test Inner Dialogue Voice/);
 

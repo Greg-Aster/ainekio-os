@@ -17,6 +17,8 @@ export interface KiolecPreviewTuning {
   rootMidiQ2?: number;
   tempoScaleQ6?: number;
   warmthTiltQ7?: number;
+  tractScaleQ6?: number;
+  facePreset?: 'auto' | 'neutral' | 'happy' | 'angry' | 'curious' | 'sleepy' | 'confused' | 'affectionate' | 'focused';
   affectModulation?: boolean;
 }
 
