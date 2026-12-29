@@ -127,6 +127,7 @@ assert.deepEqual(voiceTemplate.tts?.kiolec, {
   rootMidiQ2: 100,
   tempoScaleQ6: 46,
   warmthTiltQ7: 70,
+  tractScaleQ6: 64,
   affectModulation: true,
   outputFormat: 'wav',
 }, 'voice template must document canonical tts.kiolec defaults while keeping kokoro as template default')

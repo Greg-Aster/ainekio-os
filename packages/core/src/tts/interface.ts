@@ -41,6 +41,8 @@ export interface TTSSynthesizeOptions {
   innerMode?: boolean;
   /** Plain numeric homeostatic affect scalars passed down from Layer 3 */
   affect?: TTSAffectScalars;
+  /** Browser rendering samples the selected display at phrase boundaries. */
+  displayFace?: () => string | undefined;
   /** Optional unsaved Kiolec tuning overrides (e.g. Voice Settings live preview) */
   kiolec?: Partial<KiolecConfig>;
   /** Optional robot speaker volume percentage (1..100) for host-rendered PCM providers */
@@ -69,7 +71,7 @@ export type TTSRobotSpeechChunk =
       durationMs: number;
     }
   | {
-      format: 'kiolec_v1';
+      format: 'kiolec_v2';
       index: number;
       total: number;
       text: string;
@@ -81,7 +83,7 @@ export interface TTSProviderCapabilities {
   /** Supports phrase-by-phrase streaming WAV synthesis (`synthesizeStream`). */
   streamingWav: boolean;
   /** Supported robot speech wire format (`null` if unsupported). */
-  robotSpeechFormat: 'kiolec_v1' | 'pcm_s16le' | null;
+  robotSpeechFormat: 'kiolec_v2' | 'pcm_s16le' | null;
   /** Whether the provider requires a background server in `etc/voice-servers.json`. */
   requiresExternalDaemon: boolean;
 }
@@ -99,7 +101,7 @@ export const TTS_PROVIDER_CAPABILITIES: Readonly<Record<TTSProvider, Readonly<TT
   }),
   kiolec: Object.freeze({
     streamingWav: true,
-    robotSpeechFormat: 'kiolec_v1',
+    robotSpeechFormat: 'kiolec_v2',
     requiresExternalDaemon: false,
   }),
 });
@@ -190,7 +192,7 @@ export interface ITextToSpeechService {
   synthesizeStream(text: string, options?: TTSSynthesizeOptions): AsyncGenerator<TTSStreamChunk>;
 
   /**
-   * Stream robot-ready speech chunks (`kiolec_v1` compact packets or `pcm_s16le` 16 kHz frames).
+   * Stream robot-ready speech chunks (`kiolec_v2` compact packets or `pcm_s16le` 16 kHz frames).
    */
   synthesizeRobotFrames(text: string, options?: TTSSynthesizeOptions): AsyncGenerator<TTSRobotSpeechChunk>;
 
@@ -231,7 +233,14 @@ export interface KokoroConfig {
   outputFormat: 'wav';
 }
 
+export const KIOLEC_FACES = [
+  'auto', 'neutral', 'happy', 'angry', 'curious', 'sleepy', 'confused', 'affectionate', 'focused',
+] as const;
+
 export interface KiolecConfig {
+  tractScaleQ6?: number;
+  /** Per-request audition only. Normal delivery tracks the live display. */
+  facePreset?: typeof KIOLEC_FACES[number];
   /** Quarter-semitones above MIDI 36 C2 (0..160; default 88 = MIDI 58.0 Bb3 = 233.08 Hz) */
   rootMidiQ2: number;
   /** Tempo multiplier in Q6 (32..128 -> 0.50x..2.00x; default 64 = 1.00x) */
@@ -241,6 +250,32 @@ export interface KiolecConfig {
   /** Modulate root pitch, tempo, and warmth from factual HomeostaticAffectState scalars */
   affectModulation: boolean;
   outputFormat?: 'wav';
+}
+
+export function parseOptionalKiolecOverrides(raw: unknown): Partial<KiolecConfig> | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<KiolecConfig> = {};
+  for (const [key, min, max] of [
+    ['rootMidiQ2', 0, 160], ['tempoScaleQ6', 32, 128], ['warmthTiltQ7', 0, 128], ['tractScaleQ6', 51, 80],
+  ] as const) {
+    const value = obj[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) return null;
+    if (key === 'tractScaleQ6' && !Number.isInteger(value)) return null;
+    out[key] = Math.round(value);
+  }
+  if (obj.facePreset !== undefined) {
+    const face = KIOLEC_FACES.find(value => value === obj.facePreset);
+    if (!face) return null;
+    out.facePreset = face;
+  }
+  if (obj.affectModulation !== undefined) {
+    if (typeof obj.affectModulation !== 'boolean') return null;
+    out.affectModulation = obj.affectModulation;
+  }
+  return out;
 }
 
 export interface TTSConfig {

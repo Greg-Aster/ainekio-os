@@ -219,8 +219,8 @@ export async function* prepareRobotSpeechChunks(
   })) {
     options.signal?.throwIfAborted();
     await assertRobotSpeechEnabled(options.username, speechMode);
-    const artifact = chunk.format === 'kiolec_v1'
-      ? stageRobotSpeech({ format: 'kiolec_v1', kiolec: chunk.kiolec, durationMs: chunk.durationMs })
+    const artifact = chunk.format === 'kiolec_v2'
+      ? stageRobotSpeech({ format: 'kiolec_v2', kiolec: chunk.kiolec, durationMs: chunk.durationMs })
       : stageRobotSpeech({ format: 'pcm_s16le', pcm: chunk.pcm, durationMs: chunk.durationMs });
     count++;
     yield {
@@ -232,7 +232,7 @@ export async function* prepareRobotSpeechChunks(
         metadata: {
           owner: 'tts-out',
           speechFormat: artifact.format,
-          ...(artifact.format === 'kiolec_v1' && artifact.kiolecBase64
+          ...(artifact.format === 'kiolec_v2' && artifact.kiolecBase64
             ? { speechKiolecBase64: artifact.kiolecBase64 }
             : {}),
           speechRequestId: options.requestId,

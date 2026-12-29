@@ -11,6 +11,7 @@ import {
   updateVoiceServiceDevice,
 } from '../../voice-service-manager.js';
 import {
+  parseOptionalKiolecOverrides,
   isSupportedTTSInnerProvider,
   isSupportedTTSProvider,
   ttsSettingsRequireExternalDaemon,
@@ -210,6 +211,7 @@ type VoiceConfig = {
     kiolec?: {
       rootMidiQ2: number;
       tempoScaleQ6: number;
+      tractScaleQ6: number;
       warmthTiltQ7: number;
       affectModulation: boolean;
       outputFormat?: string;
@@ -272,6 +274,7 @@ function buildDefaultVoiceConfig(
       kiolec: {
         rootMidiQ2: 100,
         tempoScaleQ6: 46,
+        tractScaleQ6: 64,
         warmthTiltQ7: 70,
         affectModulation: true,
         outputFormat: 'wav',
@@ -404,6 +407,8 @@ function normalizeVoiceConfig(
     tempoScaleQ6: typeof rawKiolec.tempoScaleQ6 === 'number' && Number.isFinite(rawKiolec.tempoScaleQ6)
       ? Math.round(clamp(rawKiolec.tempoScaleQ6, 32, 128))
       : 46,
+    tractScaleQ6: typeof rawKiolec.tractScaleQ6 === 'number' && Number.isFinite(rawKiolec.tractScaleQ6)
+      ? Math.round(clamp(rawKiolec.tractScaleQ6, 51, 80)) : 64,
     warmthTiltQ7: typeof rawKiolec.warmthTiltQ7 === 'number' && Number.isFinite(rawKiolec.warmthTiltQ7)
       ? Math.round(clamp(rawKiolec.warmthTiltQ7, 0, 128))
       : 70,
@@ -615,6 +620,7 @@ export async function handleGetVoiceSettings(req: UnifiedRequest): Promise<Unifi
       kiolec: {
         rootMidiQ2: config.tts.kiolec?.rootMidiQ2 ?? 100,
         tempoScaleQ6: config.tts.kiolec?.tempoScaleQ6 ?? 46,
+        tractScaleQ6: config.tts.kiolec?.tractScaleQ6 ?? 64,
         warmthTiltQ7: config.tts.kiolec?.warmthTiltQ7 ?? 70,
         affectModulation: config.tts.kiolec?.affectModulation ?? true,
       },
@@ -837,37 +843,14 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
       const kiolecCfg = config.tts.kiolec || {
         rootMidiQ2: 100,
         tempoScaleQ6: 46,
+        tractScaleQ6: 64,
         warmthTiltQ7: 70,
         affectModulation: true,
         outputFormat: 'wav',
       };
-      if (kiolec.rootMidiQ2 !== undefined) {
-        if (typeof kiolec.rootMidiQ2 !== 'number' || !Number.isFinite(kiolec.rootMidiQ2)
-          || kiolec.rootMidiQ2 < 0 || kiolec.rootMidiQ2 > 160) {
-          return errorResponse('Kiolec rootMidiQ2 must be between 0 and 160', 400);
-        }
-        kiolecCfg.rootMidiQ2 = Math.round(kiolec.rootMidiQ2);
-      }
-      if (kiolec.tempoScaleQ6 !== undefined) {
-        if (typeof kiolec.tempoScaleQ6 !== 'number' || !Number.isFinite(kiolec.tempoScaleQ6)
-          || kiolec.tempoScaleQ6 < 32 || kiolec.tempoScaleQ6 > 128) {
-          return errorResponse('Kiolec tempoScaleQ6 must be between 32 and 128', 400);
-        }
-        kiolecCfg.tempoScaleQ6 = Math.round(kiolec.tempoScaleQ6);
-      }
-      if (kiolec.warmthTiltQ7 !== undefined) {
-        if (typeof kiolec.warmthTiltQ7 !== 'number' || !Number.isFinite(kiolec.warmthTiltQ7)
-          || kiolec.warmthTiltQ7 < 0 || kiolec.warmthTiltQ7 > 128) {
-          return errorResponse('Kiolec warmthTiltQ7 must be between 0 and 128', 400);
-        }
-        kiolecCfg.warmthTiltQ7 = Math.round(kiolec.warmthTiltQ7);
-      }
-      if (kiolec.affectModulation !== undefined) {
-        if (typeof kiolec.affectModulation !== 'boolean') {
-          return errorResponse('Kiolec affectModulation must be boolean', 400);
-        }
-        kiolecCfg.affectModulation = kiolec.affectModulation;
-      }
+      const tuning = parseOptionalKiolecOverrides(kiolec);
+      if (!tuning || tuning.facePreset !== undefined) return errorResponse('Invalid Kiolec settings', 400);
+      Object.assign(kiolecCfg, tuning);
       config.tts.kiolec = kiolecCfg;
     }
 

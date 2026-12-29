@@ -30,8 +30,8 @@ assert.doesNotMatch(
 );
 assert.match(
   ttsInterface,
-  /TTS_PROVIDER_CAPABILITIES[\s\S]*?kiolec:[\s\S]*?robotSpeechFormat:\s*'kiolec_v1'[\s\S]*?requiresExternalDaemon:\s*false/,
-  'ITTSService capability registry must declare kiolec as in-process kiolec_v1 with zero external daemon',
+  /TTS_PROVIDER_CAPABILITIES[\s\S]*?kiolec:[\s\S]*?robotSpeechFormat:\s*'kiolec_v2'[\s\S]*?requiresExternalDaemon:\s*false/,
+  'ITTSService capability registry must declare kiolec as in-process kiolec_v2 with zero external daemon',
 );
 assert.match(
   kokoroService,
@@ -41,7 +41,7 @@ assert.match(
 assert.match(
   kiolecService,
   /normalizeSpeechText[\s\S]*?async \*synthesizeStream[\s\S]*?async \*synthesizeRobotFrames/,
-  'KiolecService must normalize speech text and implement unified streaming WAV and kiolec_v1 robot frame synthesis',
+  'KiolecService must normalize speech text and implement unified streaming WAV and kiolec_v2 robot frame synthesis',
 );
 assert.match(
   piperService,

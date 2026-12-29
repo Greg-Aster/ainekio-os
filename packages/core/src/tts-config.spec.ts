@@ -373,6 +373,21 @@ test('kiolec synthesizes 16 kHz WAV in-process across generateSpeech, /api/tts, 
   assert.equal(apiRes.contentType, 'audio/wav');
   assert.equal(apiRes.binary?.toString('ascii', 0, 4), 'RIFF');
 
+  for (const mode of ['conversation', 'inner']) {
+    const preview = (facePreset: string, tractScaleQ6 = 64) => handleTtsGenerate({
+      method: 'POST', path: '/api/tts', user: userAuth,
+      body: { provider: 'kiolec', text: 'Hey Greg! I heard something.', mode, kiolec: { facePreset, tractScaleQ6 } },
+    } as any);
+    const happy = await preview('happy');
+    const angry = await preview('angry');
+    assert.equal(happy.status, 200);
+    assert.equal(angry.status, 200);
+    assert.notDeepEqual(happy.binary, angry.binary);
+    assert.notDeepEqual(happy.binary, (await preview('happy', 80)).binary);
+    assert.equal((await preview('unknown')).status, 400);
+    assert.equal((await preview('happy', 81)).status, 400);
+  }
+
   // Empty after <think> stripping returns 400 cleanly
   const emptyThinkRes = await handleTtsGenerate({
     method: 'POST',
@@ -403,7 +418,7 @@ test('kiolec synthesizes 16 kHz WAV in-process across generateSpeech, /api/tts, 
   const saveRes = await handleSaveVoiceSettings({
     method: 'POST',
     path: '/api/voice-settings',
-    body: { provider: 'kiolec', kiolec: { rootMidiQ2: 96, tempoScaleQ6: 80, warmthTiltQ7: 90, affectModulation: false } },
+    body: { provider: 'kiolec', kiolec: { rootMidiQ2: 96, tempoScaleQ6: 80, warmthTiltQ7: 90, tractScaleQ6: 73, affectModulation: false } },
     user: userAuth,
   } as any);
   assert.equal(saveRes.status, 200);
@@ -421,6 +436,7 @@ test('kiolec synthesizes 16 kHz WAV in-process across generateSpeech, /api/tts, 
     rootMidiQ2: 96,
     tempoScaleQ6: 80,
     warmthTiltQ7: 90,
+    tractScaleQ6: 73,
     affectModulation: false,
   });
 });

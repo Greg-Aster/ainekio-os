@@ -24,19 +24,21 @@ import {
 import { KiolecService } from './providers/kiolec-service.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CORE_FIXTURE_PATH = path.join(THIS_DIR, 'fixtures', 'kiolec-v1-vectors.json');
+const CORE_FIXTURE_PATH = path.join(THIS_DIR, 'fixtures', 'kiolec-v2-vectors.json');
 const AINEKIO_ROOT = path.resolve(THIS_DIR, '../../../../../Ainekio');
 const AINEKIO_FIXTURE_PATH = path.join(
   AINEKIO_ROOT,
-  'Slave/software/protocol/fixtures/kiolec-v1-vectors.json',
+  'Slave/software/protocol/fixtures/kiolec-v2-vectors.json',
 );
 
 interface GoldenSyllable {
   pitch_degree: number;
   formant: number;
-  onset_formant: number;
+  cell: number;
   flags: number;
-  blocks_20ms: number;
+  ms: number;
+  bend: number;
+  pause: number;
 }
 
 interface GoldenVector {
@@ -47,6 +49,8 @@ interface GoldenVector {
     root_midi_q2: number;
     tempo_scale_q6: number;
     warmth_tilt_q7: number;
+    expressive_state: number;
+    tract_scale_q6: number;
   };
   expected_packet_hex: string;
   expected_packet_base64: string;
@@ -63,22 +67,24 @@ const fixtureDoc = JSON.parse(fs.readFileSync(CORE_FIXTURE_PATH, 'utf8')) as {
   vectors: GoldenVector[];
 };
 
-test('KLC1 Core fixture matches canonical Ainekio golden vector fixture byte-for-byte', () => {
-  assert.equal(fixtureDoc.version, 1);
+test('KLC2 Core fixture matches canonical Ainekio golden vector fixture byte-for-byte', () => {
+  assert.equal(fixtureDoc.version, 2);
   assert.equal(fixtureDoc.vectors.length, 8);
   if (fs.existsSync(AINEKIO_FIXTURE_PATH)) {
     assert.equal(
       fs.readFileSync(CORE_FIXTURE_PATH, 'utf8'),
       fs.readFileSync(AINEKIO_FIXTURE_PATH, 'utf8'),
-      'Core KLC1 fixture must stay byte-identical to Ainekio protocol fixture',
+      'Core KLC2 fixture must stay byte-identical to Ainekio protocol fixture',
     );
   }
 });
 
-test('KLC1 TypeScript codec, coalescer, and float32 synth match all 8 golden vectors', () => {
+test('KLC2 TypeScript codec, coalescer, and float32 synth match all 8 golden vectors', () => {
   for (const vec of fixtureDoc.vectors) {
     const packet = encodeKiolec(vec.text, {
       flags: vec.header.flags,
+      expressiveState: vec.header.expressive_state,
+      tractScaleQ6: vec.header.tract_scale_q6,
       rootMidiQ2: vec.header.root_midi_q2,
       tempoScaleQ6: vec.header.tempo_scale_q6,
       warmthTiltQ7: vec.header.warmth_tilt_q7,
@@ -104,9 +110,11 @@ test('KLC1 TypeScript codec, coalescer, and float32 synth match all 8 golden vec
       coalesced.syllables.map(s => ({
         pitch_degree: s.pitchDegree,
         formant: s.formant,
-        onset_formant: s.onsetFormant,
+        cell: s.cell,
         flags: s.flags,
-        blocks_20ms: s.blocks20ms,
+        ms: s.ms,
+        bend: s.bend,
+        pause: s.pause,
       })),
       vec.expected_syllables,
       `${vec.name}: coalesced syllable frames`,
@@ -134,11 +142,11 @@ test('KLC1 TypeScript codec, coalescer, and float32 synth match all 8 golden vec
       offset += n;
     }
     assert.equal(offset, samples.length, `${vec.name}: 73-sample chunked total length`);
-    assert.deepEqual(chunkedOut, samples, `${vec.name}: 32-sample control-grid chunk invariance`);
+    assert.deepEqual(chunkedOut, samples, `${vec.name}: 16-sample control-grid chunk invariance`);
   }
 });
 
-test('KLC1 TypeScript float32 synth matches C11 libainekio_kiolec.so sample-by-sample within <= 1 LSB', (t) => {
+test('KLC2 TypeScript float32 synth matches C11 libainekio_kiolec.so sample-by-sample within <= 1 LSB', (t) => {
   const nativePy = path.join(AINEKIO_ROOT, 'Slave/software/protocol/kiolec_native.py');
   if (!fs.existsSync(nativePy)) {
     t.skip('Sibling Ainekio kiolec_native.py is not present in this workspace');
@@ -190,7 +198,7 @@ test('KLC1 TypeScript float32 synth matches C11 libainekio_kiolec.so sample-by-s
   }
 });
 
-test('KLC1 validator rejects corrupt magic, trailing padding bits, bad escapes, and invalid UTF-8', () => {
+test('KLC2 validator rejects corrupt magic, trailing padding bits, bad escapes, and invalid UTF-8', () => {
   const valid = encodeKiolec('Hello Kiolec!');
   assert.equal(decodeKiolec(valid).text, 'Hello Kiolec!');
 
@@ -222,7 +230,7 @@ test('KiolecService synthesizes valid 16 kHz mono WAV and compact robot frames w
   const service = new KiolecService();
   assert.equal(service.getStatus().available, true);
   assert.equal(service.capabilities.requiresExternalDaemon, false);
-  assert.equal(service.capabilities.robotSpeechFormat, 'kiolec_v1');
+  assert.equal(service.capabilities.robotSpeechFormat, 'kiolec_v2');
 
   const wav = await service.synthesize('<think>internal</think> **Hello**, `world`!');
   assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
@@ -238,6 +246,8 @@ test('KiolecService synthesizes valid 16 kHz mono WAV and compact robot frames w
     rootMidiQ2: 84,
     tempoScaleQ6: 56,
     warmthTiltQ7: 48,
+    tractScaleQ6: 64,
+    expressiveState: 0,
   });
 
   const robotFrames = [];
@@ -249,8 +259,8 @@ test('KiolecService synthesizes valid 16 kHz mono WAV and compact robot frames w
   }
   assert.equal(robotFrames.length, 1);
   const first = robotFrames[0]!;
-  assert.equal(first.format, 'kiolec_v1');
-  if (first.format === 'kiolec_v1') {
+  assert.equal(first.format, 'kiolec_v2');
+  if (first.format === 'kiolec_v2') {
     const decoded = decodeKiolec(first.kiolec);
     assert.equal(decoded.text, 'Warm greeting!');
     assert.equal(
@@ -259,5 +269,16 @@ test('KiolecService synthesizes valid 16 kHz mono WAV and compact robot frames w
     );
     assert.equal(first.durationMs, kiolecDurationMs(first.kiolec));
     assert.ok(synthesizeKiolecWav(first.kiolec).length > 44);
+  }
+});
+
+test('KLC2 auto follows display aliases while explicit previews remain pinned', () => {
+  for (const innerMode of [false, true]) {
+    const packet = (facePreset: 'auto' | 'happy' | 'neutral') => encodeKiolec(
+      'Hey Greg!', resolveKiolecHeaderOptions({ facePreset }, { innerMode }),
+    );
+    assert.deepEqual(synthesizeKiolecPcm(packet('auto'), 'talk_happy'), synthesizeKiolecPcm(packet('happy')));
+    assert.deepEqual(synthesizeKiolecPcm(packet('neutral'), 'angry'), synthesizeKiolecPcm(packet('auto')));
+    assert.notDeepEqual(synthesizeKiolecPcm(packet('auto'), 'angry'), synthesizeKiolecPcm(packet('happy')));
   }
 });

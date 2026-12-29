@@ -14,11 +14,11 @@ const TARGET_SAMPLE_RATE = 16_000;
 const FRAME_BYTES = 640;
 const ARTIFACT_TTL_MS = 2 * 60_000;
 const ARTIFACT_ID = /^speech-[a-zA-Z0-9-]{1,96}$/;
-const KIOLEC_ID_PREFIX = 'speech-klc1-';
-const INLINE_KIOLEC_PREFIX = 'klc1:';
+const KIOLEC_ID_PREFIX = 'speech-klc2-';
+const INLINE_KIOLEC_PREFIX = 'klc2:';
 const MAX_IN_MEMORY_KIOLEC_ARTIFACTS = 64;
 
-export type RobotSpeechFormat = 'pcm_s16le' | 'kiolec_v1';
+export type RobotSpeechFormat = 'pcm_s16le' | 'kiolec_v2';
 
 export interface RobotSpeechAudio {
   format?: RobotSpeechFormat;
@@ -44,8 +44,8 @@ interface StagedKiolecEntry {
 }
 
 /**
- * Bounded in-process claim-once cache for `kiolec_v1` utterances so compact
- * 40..120 B `KLC1` packets write ZERO `.klc` files to `logs/run/environment-speech/`.
+ * Bounded in-process claim-once cache for `kiolec_v2` utterances so compact
+ * 40..120 B `KLC2` packets write ZERO `.klc` files to `logs/run/environment-speech/`.
  * Cross-process `environment-bridge` claims decode `kiolecBase64` statelessly.
  */
 const stagedKiolecMemory = new Map<string, StagedKiolecEntry>();
@@ -275,14 +275,14 @@ function validatePlayableKiolecPacket(packet: Uint8Array, expectedDurationMs?: n
 } {
   const header = validateKiolec(packet);
   if (header.cellCount < 1) {
-    throw new Error('Robot speech KLC1 packet must contain at least one cell');
+    throw new Error('Robot speech KLC2 packet must contain at least one cell');
   }
   const durationMs = kiolecDurationMs(packet);
   if (durationMs <= 0) {
-    throw new Error('Robot speech KLC1 packet produced zero duration');
+    throw new Error('Robot speech KLC2 packet produced zero duration');
   }
   if (expectedDurationMs !== undefined && Math.round(expectedDurationMs) !== durationMs) {
-    throw new Error(`Robot speech KLC1 duration mismatch: expected ${durationMs} ms`);
+    throw new Error(`Robot speech KLC2 duration mismatch: expected ${durationMs} ms`);
   }
   const kiolec = Buffer.from(packet);
   return {
@@ -293,9 +293,9 @@ function validatePlayableKiolecPacket(packet: Uint8Array, expectedDurationMs?: n
 }
 
 export function stageRobotSpeech(audio: RobotSpeechAudio): RobotSpeechArtifact {
-  if (audio.format === 'kiolec_v1' || audio.kiolec !== undefined) {
+  if (audio.format === 'kiolec_v2' || audio.kiolec !== undefined) {
     if (!audio.kiolec) {
-      throw new Error('Robot speech kiolec_v1 requires KLC1 payload bytes');
+      throw new Error('Robot speech kiolec_v2 requires KLC2 payload bytes');
     }
     const validated = validatePlayableKiolecPacket(audio.kiolec, audio.durationMs);
     const now = Date.now();
@@ -309,7 +309,7 @@ export function stageRobotSpeech(audio: RobotSpeechAudio): RobotSpeechArtifact {
     });
     return {
       id,
-      format: 'kiolec_v1',
+      format: 'kiolec_v2',
       pcm: Buffer.alloc(0),
       kiolec: validated.kiolec,
       kiolecBase64: validated.kiolecBase64,
@@ -342,7 +342,7 @@ export function claimRobotSpeech(id: string, inlineKiolecBase64?: string): Robot
       const validated = validatePlayableKiolecPacket(decoded);
       return {
         id,
-        format: 'kiolec_v1',
+        format: 'kiolec_v2',
         pcm: Buffer.alloc(0),
         kiolec: validated.kiolec,
         kiolecBase64: validated.kiolecBase64,
@@ -360,7 +360,7 @@ export function claimRobotSpeech(id: string, inlineKiolecBase64?: string): Robot
       const validated = validatePlayableKiolecPacket(decoded);
       return {
         id,
-        format: 'kiolec_v1',
+        format: 'kiolec_v2',
         pcm: Buffer.alloc(0),
         kiolec: validated.kiolec,
         kiolecBase64: validated.kiolecBase64,
@@ -378,7 +378,7 @@ export function claimRobotSpeech(id: string, inlineKiolecBase64?: string): Robot
     if (Date.now() - entry.stagedAt > ARTIFACT_TTL_MS) return null;
     return {
       id,
-      format: 'kiolec_v1',
+      format: 'kiolec_v2',
       pcm: Buffer.alloc(0),
       kiolec: entry.kiolec,
       kiolecBase64: entry.kiolecBase64,

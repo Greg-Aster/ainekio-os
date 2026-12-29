@@ -6,21 +6,18 @@ import { systemPaths } from '../../path-builder.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { storageClient } from '../../storage-client.js';
 import {
-  KIOLEC_MAX_ROOT_MIDI_Q2,
-  KIOLEC_MAX_TEMPO_Q6,
-  KIOLEC_MAX_WARMTH_Q7,
-  KIOLEC_MIN_TEMPO_Q6,
   createTTSService,
   isSupportedTTSProvider,
   normalizeSpeechText,
   resolveEffectiveTTSProvider,
-  type KiolecConfig,
   type TTSAffectScalars,
   type TTSConfig,
   type TTSDialogueMode,
   type TTSStreamChunk,
 } from '../../tts.js';
 import { splitSpeechText } from '../../tts/speech-chunks.js';
+import { activeDisplayFace } from './tts.js';
+import { parseOptionalKiolecOverrides } from '../../tts/interface.js';
 import { readForegroundMindState } from '../../subconscious-governor/foreground-mind.js';
 
 const LOGICAL_VOICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -50,33 +47,6 @@ function parseOptionalAffect(raw: unknown): TTSAffectScalars | null | undefined 
       if (typeof obj[key] !== 'number' || !Number.isFinite(obj[key])) return null;
       out[key] = obj[key];
     }
-  }
-  return out;
-}
-
-function parseOptionalKiolecOverrides(raw: unknown): Partial<KiolecConfig> | null | undefined {
-  if (raw === undefined) return undefined;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const out: Partial<KiolecConfig> = {};
-  if (obj.rootMidiQ2 !== undefined) {
-    if (typeof obj.rootMidiQ2 !== 'number' || !Number.isFinite(obj.rootMidiQ2)
-      || obj.rootMidiQ2 < 0 || obj.rootMidiQ2 > KIOLEC_MAX_ROOT_MIDI_Q2) return null;
-    out.rootMidiQ2 = Math.round(obj.rootMidiQ2);
-  }
-  if (obj.tempoScaleQ6 !== undefined) {
-    if (typeof obj.tempoScaleQ6 !== 'number' || !Number.isFinite(obj.tempoScaleQ6)
-      || obj.tempoScaleQ6 < KIOLEC_MIN_TEMPO_Q6 || obj.tempoScaleQ6 > KIOLEC_MAX_TEMPO_Q6) return null;
-    out.tempoScaleQ6 = Math.round(obj.tempoScaleQ6);
-  }
-  if (obj.warmthTiltQ7 !== undefined) {
-    if (typeof obj.warmthTiltQ7 !== 'number' || !Number.isFinite(obj.warmthTiltQ7)
-      || obj.warmthTiltQ7 < 0 || obj.warmthTiltQ7 > KIOLEC_MAX_WARMTH_Q7) return null;
-    out.warmthTiltQ7 = Math.round(obj.warmthTiltQ7);
-  }
-  if (obj.affectModulation !== undefined) {
-    if (typeof obj.affectModulation !== 'boolean') return null;
-    out.affectModulation = obj.affectModulation;
   }
   return out;
 }
@@ -291,6 +261,7 @@ export const handleTtsStream: UnifiedHandler = async (req) => {
       requestId,
       mode: resolvedMode,
       innerMode: resolvedInnerMode,
+      displayFace: activeDisplayFace,
       ...(parsedKiolec ? { kiolec: parsedKiolec } : {}),
       ...(resolvedAffect ? { affect: resolvedAffect } : {}),
     })));

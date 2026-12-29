@@ -691,7 +691,7 @@ test('TTSNode and prepareRobotSpeechChunks route kiolec robot speech with Layer-
     username: kiolecUser,
   });
   assert.equal(command.input.type, 'speak');
-  assert.equal(action.metadata?.speechFormat, 'kiolec_v1');
+  assert.equal(action.metadata?.speechFormat, 'kiolec_v2');
   const rawKlc = decodeKiolecBase64(String(action.metadata?.speechKiolecBase64));
   const decoded = decodeKiolec(rawKlc);
   assert.equal(decoded.text, 'Quiet melodic thought!');
@@ -728,7 +728,7 @@ test('split innerProvider (provider=kokoro, innerProvider=kiolec) and all-kiolec
     },
   });
 
-  // 1. Split configuration: conversation -> Kokoro pcm_s16le; unmuted inner -> Kiolec kiolec_v1 (innerMode=true); muted inner -> suppressed
+  // 1. Split configuration: conversation -> Kokoro pcm_s16le; unmuted inner -> Kiolec kiolec_v2 (innerMode=true); muted inner -> suppressed
   const splitUser = 'split-mode-robot-user';
   const splitCfgPath = getProfilePaths(splitUser).voiceConfig;
   fs.mkdirSync(path.dirname(splitCfgPath), { recursive: true });
@@ -828,7 +828,7 @@ test('split innerProvider (provider=kokoro, innerProvider=kiolec) and all-kiolec
     const claimedPcm = claimRobotSpeech(convChunks[0]!.action.speechArtifactId!);
     assert.equal(claimedPcm?.format, 'pcm_s16le');
 
-    // Unmuted inner -> Kiolec kiolec_v1 (innerMode=true) WITHOUT calling Kokoro
+    // Unmuted inner -> Kiolec kiolec_v2 (innerMode=true) WITHOUT calling Kokoro
     const innerEffects: any[] = [];
     const innerNodeRes = await TTSNode.execute(
       { innerDialogue: 'Audible melodic inner reflection!', sessionId: 'split-mode-body' },
@@ -852,7 +852,7 @@ test('split innerProvider (provider=kokoro, innerProvider=kiolec) and all-kiolec
     }
     assert.equal(kokoroCalls, 1, 'Inner Kiolec synthesis must not touch Kokoro');
     assert.equal(innerChunks.length, 1);
-    assert.equal(innerChunks[0]!.action.metadata?.speechFormat, 'kiolec_v1');
+    assert.equal(innerChunks[0]!.action.metadata?.speechFormat, 'kiolec_v2');
     const innerDecoded = decodeKiolec(decodeKiolecBase64(String(innerChunks[0]!.action.metadata?.speechKiolecBase64)));
     assert.equal(innerDecoded.text, 'Audible melodic inner reflection!');
     assert.notEqual(innerDecoded.header.flags & KIOLEC_FLAG_INNER_MODE, 0);
@@ -860,7 +860,7 @@ test('split innerProvider (provider=kokoro, innerProvider=kiolec) and all-kiolec
     kokoroSpy.mock.restore();
   }
 
-  // 2. All-Kiolec configuration: provider=kiolec, innerProvider=same -> both modes dispatch kiolec_v1 with innerMode false vs true
+  // 2. All-Kiolec configuration: provider=kiolec, innerProvider=same -> both modes dispatch kiolec_v2 with innerMode false vs true
   const allKiolecUser = 'all-kiolec-robot-user';
   const allKiolecCfgPath = getProfilePaths(allKiolecUser).voiceConfig;
   fs.mkdirSync(path.dirname(allKiolecCfgPath), { recursive: true });

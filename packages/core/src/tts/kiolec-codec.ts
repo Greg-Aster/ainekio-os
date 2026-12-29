@@ -1,18 +1,20 @@
 /**
- * Kiolec v1 ("KLC1") Bijective Melodic-Formant Wire Codec
+ * Kiolec v2 ("KLC2") Bijective Melodic-Formant Wire Codec
  *
  * Canonical TypeScript mirror of `../Ainekio/Slave/software/core/src/kiolec.c`.
  *
  * Wire packet layout:
- *   Offset 0..3 : ASCII magic "KLC1" (0x4B, 0x4C, 0x43, 0x31)
- *   Offset 4    : version_flags (bits 7..4 = version 1; bit 0 = affect_active;
+ *   Offset 0..3 : ASCII magic "KLC2" (0x4B, 0x4C, 0x43, 0x32)
+ *   Offset 4    : version_flags (bits 7..4 = version 2; bit 0 = affect_active;
  *                 bit 1 = inner_mode; bits 3..2 = reserved 0)
  *   Offset 5    : root_midi_q2 (0..160 quarter-semitones above MIDI 36 C2;
  *                 default 88 -> MIDI 58.0 Bb3 = 233.08 Hz)
  *   Offset 6    : tempo_scale_q6 (32..128 -> 0.50x..2.00x; default 64 = 1.00x)
  *   Offset 7    : warmth_tilt_q7 (0..128 F2 brightness tilt; default 64)
  *   Offset 8..9 : cell_count (uint16 little-endian, 0..680)
- *   Offset 10.. : ceil(cell_count * 6 / 8) MSB-first bit-packed 6-bit cells
+ *   Offset 10   : preset (4 bits), valence (2), arousal (2)
+ *   Offset 11   : tract scale Q6 (51..80)
+ *   Offset 12.. : ceil(cell_count * 6 / 8) MSB-first bit-packed 6-bit cells
  *                 (unused trailing bits in the final byte MUST be 0).
  *
  * Cell coordinate convention for each 6-bit cell c in [0..63]:
@@ -23,15 +25,15 @@
  *     comes EXCLUSIVELY from the deterministic syllable-prosody coalescer.
  */
 
-import type { KiolecConfig, TTSAffectScalars } from './interface.js';
+import { KIOLEC_FACES, type KiolecConfig, type TTSAffectScalars } from './interface.js';
 
-export const KIOLEC_VERSION = 1;
-export const KIOLEC_HEADER_BYTES = 10;
+export const KIOLEC_VERSION = 2;
+export const KIOLEC_HEADER_BYTES = 12;
 export const KIOLEC_MAX_CELLS = 680;
 export const KIOLEC_MAX_PACKED_BYTES = Math.floor((KIOLEC_MAX_CELLS * 6 + 7) / 8); // 510
-export const KIOLEC_MAX_PACKET_BYTES = KIOLEC_HEADER_BYTES + KIOLEC_MAX_PACKED_BYTES; // 520
+export const KIOLEC_MAX_PACKET_BYTES = KIOLEC_HEADER_BYTES + KIOLEC_MAX_PACKED_BYTES; // 522
 export const KIOLEC_MAX_BASE64_CHARS = Math.floor((KIOLEC_MAX_PACKET_BYTES + 2) / 3) * 4; // 696
-export const KIOLEC_MAX_SYLLABLES = 512;
+export const KIOLEC_MAX_SYLLABLES = KIOLEC_MAX_CELLS;
 
 export const KIOLEC_SAMPLE_RATE_HZ = 16_000;
 export const KIOLEC_BLOCK_MS = 20;
@@ -49,13 +51,6 @@ export const KIOLEC_MAX_TEMPO_Q6 = 128;
 export const KIOLEC_DEFAULT_WARMTH_Q7 = 64;
 export const KIOLEC_MAX_WARMTH_Q7 = 128;
 
-export const KIOLEC_SYL_REST = 1 << 0;
-export const KIOLEC_SYL_WORD_END = 1 << 1;
-export const KIOLEC_SYL_ASPIRATED = 1 << 2;
-export const KIOLEC_SYL_STRESSED = 1 << 3;
-export const KIOLEC_SYL_BRIGHT = 1 << 4;
-export const KIOLEC_SYL_HAS_ONSET = 1 << 5;
-
 export const CELL_SHIFT_UP = 60;
 export const CELL_CAPS_LK = 61;
 export const CELL_SYM_ASC = 62;
@@ -71,6 +66,8 @@ export class KiolecCodecError extends Error {
 }
 
 export interface KiolecHeaderOptions {
+  expressiveState?: number;
+  tractScaleQ6?: number;
   flags?: number;
   rootMidiQ2?: number;
   tempoScaleQ6?: number;
@@ -82,21 +79,26 @@ export interface KiolecHeader {
   rootMidiQ2: number;
   tempoScaleQ6: number;
   warmthTiltQ7: number;
+  expressiveState: number;
+  tractScaleQ6: number;
   cellCount: number;
 }
 
 export interface KiolecSyllable {
   pitchDegree: number;
   formant: number;
-  onsetFormant: number;
+  cell: number;
   flags: number;
-  blocks20ms: number;
+  ms: number;
+  bend: number;
+  pause: number;
 }
 
 export const DEFAULT_KIOLEC_CONFIG: Readonly<KiolecConfig> = Object.freeze({
   rootMidiQ2: KIOLEC_DEFAULT_ROOT_MIDI_Q2,
   tempoScaleQ6: KIOLEC_DEFAULT_TEMPO_Q6,
   warmthTiltQ7: KIOLEC_DEFAULT_WARMTH_Q7,
+  tractScaleQ6: 64,
   affectModulation: true,
   outputFormat: 'wav',
 });
@@ -133,6 +135,8 @@ export function defaultKiolecHeader(): KiolecHeader {
     rootMidiQ2: KIOLEC_DEFAULT_ROOT_MIDI_Q2,
     tempoScaleQ6: KIOLEC_DEFAULT_TEMPO_Q6,
     warmthTiltQ7: KIOLEC_DEFAULT_WARMTH_Q7,
+    expressiveState: 0,
+    tractScaleQ6: 64,
     cellCount: 0,
   };
 }
@@ -142,6 +146,8 @@ export function resolveKiolecHeaderOptions(
   options?: { speakingRate?: number; innerMode?: boolean; affect?: TTSAffectScalars },
 ): Required<KiolecHeaderOptions> {
   let flags = 0;
+  let expressiveState = KIOLEC_FACES.indexOf(config?.facePreset ?? 'auto') << 4;
+  const tractScaleQ6 = config?.tractScaleQ6 ?? 64;
   let rootMidiQ2 = typeof config?.rootMidiQ2 === 'number' && Number.isFinite(config.rootMidiQ2)
     ? clampInt(config.rootMidiQ2, 0, KIOLEC_MAX_ROOT_MIDI_Q2) : KIOLEC_DEFAULT_ROOT_MIDI_Q2;
   let tempoScaleQ6 = typeof config?.tempoScaleQ6 === 'number' && Number.isFinite(config.tempoScaleQ6)
@@ -163,6 +169,7 @@ export function resolveKiolecHeaderOptions(
     const restless = typeof affect.restlessness === 'number' && Number.isFinite(affect.restlessness) ? clampFloat(affect.restlessness, 0, 1) : 0.15;
     const load = typeof affect.cognitiveLoad === 'number' && Number.isFinite(affect.cognitiveLoad) ? clampFloat(affect.cognitiveLoad, 0, 1) : 0.20;
 
+    expressiveState |= (Math.round((valence + 1) * 1.5) << 2) | Math.round(arousal * 3);
     rootMidiQ2 = clampInt(rootMidiQ2 + valence * 4 + (arousal - 0.35) * 4, 0, KIOLEC_MAX_ROOT_MIDI_Q2);
     tempoScaleQ6 = clampInt(tempoScaleQ6 + (arousal - 0.35) * 12 + (restless - 0.15) * 6 - (load - 0.20) * 6, KIOLEC_MIN_TEMPO_Q6, KIOLEC_MAX_TEMPO_Q6);
     warmthTiltQ7 = clampInt(warmthTiltQ7 + (warmth - 0.55) * 24 + valence * 12, 0, KIOLEC_MAX_WARMTH_Q7);
@@ -174,7 +181,7 @@ export function resolveKiolecHeaderOptions(
     tempoScaleQ6 = clampInt(Math.round(tempoScaleQ6 * 0.875), KIOLEC_MIN_TEMPO_Q6, KIOLEC_MAX_TEMPO_Q6);
     warmthTiltQ7 = clampInt(Math.round(warmthTiltQ7 * 0.75), 0, KIOLEC_MAX_WARMTH_Q7);
   }
-  return { flags, rootMidiQ2, tempoScaleQ6, warmthTiltQ7 };
+  return { flags, rootMidiQ2, tempoScaleQ6, warmthTiltQ7, expressiveState, tractScaleQ6 };
 }
 
 function findSingleLowerCell(ch: number): number {
@@ -285,24 +292,28 @@ function packCells(cells: Uint8Array, cellCount: number, out: Uint8Array, outOff
 
 export function encodeKiolec(input: string | Uint8Array, options?: KiolecHeaderOptions): Buffer {
   const bytes = typeof input === 'string' ? stringToValidatedUtf8(input) : input;
+  const expressiveState = options?.expressiveState ?? 0;
+  const tractScaleQ6 = options?.tractScaleQ6 ?? 64;
   const flags = options?.flags ?? 0;
   const rootMidiQ2 = options?.rootMidiQ2 ?? KIOLEC_DEFAULT_ROOT_MIDI_Q2;
   const tempoScaleQ6 = options?.tempoScaleQ6 ?? KIOLEC_DEFAULT_TEMPO_Q6;
   const warmthTiltQ7 = options?.warmthTiltQ7 ?? KIOLEC_DEFAULT_WARMTH_Q7;
 
   if (
-    !Number.isInteger(flags) || flags < 0 || (flags & ~KIOLEC_KNOWN_FLAGS) !== 0
+    !Number.isInteger(expressiveState) || expressiveState < 0 || expressiveState > 0x8f
+    || !Number.isInteger(tractScaleQ6) || tractScaleQ6 < 51 || tractScaleQ6 > 80
+    || !Number.isInteger(flags) || flags < 0 || (flags & ~KIOLEC_KNOWN_FLAGS) !== 0
     || !Number.isInteger(rootMidiQ2) || rootMidiQ2 < 0 || rootMidiQ2 > KIOLEC_MAX_ROOT_MIDI_Q2
     || !Number.isInteger(tempoScaleQ6) || tempoScaleQ6 < KIOLEC_MIN_TEMPO_Q6 || tempoScaleQ6 > KIOLEC_MAX_TEMPO_Q6
     || !Number.isInteger(warmthTiltQ7) || warmthTiltQ7 < 0 || warmthTiltQ7 > KIOLEC_MAX_WARMTH_Q7
   ) {
-    throw new KiolecCodecError('ERR_HEADER', 'Invalid KLC1 header options');
+    throw new KiolecCodecError('ERR_HEADER', 'Invalid KLC2 header options');
   }
 
   const cells = new Uint8Array(KIOLEC_MAX_CELLS);
   let cellCount = 0;
   const push = (cell: number) => {
-    if (cellCount >= KIOLEC_MAX_CELLS) throw new KiolecCodecError('ERR_CAPACITY', 'Text exceeds KLC1 680-cell capacity');
+    if (cellCount >= KIOLEC_MAX_CELLS) throw new KiolecCodecError('ERR_CAPACITY', 'Text exceeds KLC2 680-cell capacity');
     cells[cellCount++] = cell & 0x3f;
   };
 
@@ -364,40 +375,44 @@ export function encodeKiolec(input: string | Uint8Array, options?: KiolecHeaderO
 
   const packedBytes = Math.floor((cellCount * 6 + 7) / 8);
   const packet = Buffer.alloc(KIOLEC_HEADER_BYTES + packedBytes);
-  packet[0] = 0x4b; packet[1] = 0x4c; packet[2] = 0x43; packet[3] = 0x31;
+  packet[0] = 0x4b; packet[1] = 0x4c; packet[2] = 0x43; packet[3] = 0x32;
   packet[4] = (KIOLEC_VERSION << 4) | (flags & KIOLEC_KNOWN_FLAGS);
   packet[5] = rootMidiQ2; packet[6] = tempoScaleQ6; packet[7] = warmthTiltQ7;
   packet[8] = cellCount & 0xff; packet[9] = (cellCount >>> 8) & 0xff;
+  packet[10] = expressiveState; packet[11] = tractScaleQ6;
   packCells(cells, cellCount, packet, KIOLEC_HEADER_BYTES);
   return packet;
 }
 
 function decodeInternal(packet: Uint8Array, writeOutput: boolean): { header: KiolecHeader; text: string } {
-  if (!packet || packet.length < KIOLEC_HEADER_BYTES) throw new KiolecCodecError('ERR_HEADER', 'KLC1 packet too short');
-  if (packet[0] !== 0x4b || packet[1] !== 0x4c || packet[2] !== 0x43 || packet[3] !== 0x31) {
-    throw new KiolecCodecError('ERR_HEADER', 'Invalid KLC1 magic');
+  if (!packet || packet.length < KIOLEC_HEADER_BYTES) throw new KiolecCodecError('ERR_HEADER', 'KLC2 packet too short');
+  if (packet[0] !== 0x4b || packet[1] !== 0x4c || packet[2] !== 0x43 || packet[3] !== 0x32) {
+    throw new KiolecCodecError('ERR_HEADER', 'Invalid KLC2 magic');
   }
   const ver = packet[4]! >>> 4;
   const flags = packet[4]! & 0x0f;
   if (ver !== KIOLEC_VERSION || (flags & ~KIOLEC_KNOWN_FLAGS) !== 0) {
-    throw new KiolecCodecError('ERR_HEADER', 'Unsupported KLC1 version or flags');
+    throw new KiolecCodecError('ERR_HEADER', 'Unsupported KLC2 version or flags');
   }
   const rootMidiQ2 = packet[5]!;
   const tempoScaleQ6 = packet[6]!;
   const warmthTiltQ7 = packet[7]!;
-  if (rootMidiQ2 > KIOLEC_MAX_ROOT_MIDI_Q2 || tempoScaleQ6 < KIOLEC_MIN_TEMPO_Q6
+  const expressiveState = packet[10]!;
+  const tractScaleQ6 = packet[11]!;
+  if (expressiveState > 0x8f || tractScaleQ6 < 51 || tractScaleQ6 > 80
+    || rootMidiQ2 > KIOLEC_MAX_ROOT_MIDI_Q2 || tempoScaleQ6 < KIOLEC_MIN_TEMPO_Q6
     || tempoScaleQ6 > KIOLEC_MAX_TEMPO_Q6 || warmthTiltQ7 > KIOLEC_MAX_WARMTH_Q7) {
-    throw new KiolecCodecError('ERR_HEADER', 'KLC1 header parameter out of range');
+    throw new KiolecCodecError('ERR_HEADER', 'KLC2 header parameter out of range');
   }
   const cellCount = packet[8]! | (packet[9]! << 8);
-  if (cellCount > KIOLEC_MAX_CELLS) throw new KiolecCodecError('ERR_HEADER', 'KLC1 cell_count exceeds 680');
+  if (cellCount > KIOLEC_MAX_CELLS) throw new KiolecCodecError('ERR_HEADER', 'KLC2 cell_count exceeds 680');
   const packedBytes = Math.floor((cellCount * 6 + 7) / 8);
   if (packet.length !== KIOLEC_HEADER_BYTES + packedBytes) {
-    throw new KiolecCodecError('ERR_HEADER', 'KLC1 packet byte length does not match cell_count');
+    throw new KiolecCodecError('ERR_HEADER', 'KLC2 packet byte length does not match cell_count');
   }
   const tailBits = packedBytes * 8 - cellCount * 6;
   if (tailBits > 0 && packedBytes > 0 && (packet[KIOLEC_HEADER_BYTES + packedBytes - 1]! & ((1 << tailBits) - 1)) !== 0) {
-    throw new KiolecCodecError('ERR_CORRUPT', 'Non-zero KLC1 trailing padding bits');
+    throw new KiolecCodecError('ERR_CORRUPT', 'Non-zero KLC2 trailing padding bits');
   }
 
   let shiftNext = false;
@@ -485,7 +500,7 @@ function decodeInternal(packet: Uint8Array, writeOutput: boolean): { header: Kio
 
   if (shiftNext) throw new KiolecCodecError('ERR_CORRUPT', 'Dangling trailing SHIFT_UP');
   return {
-    header: { flags, rootMidiQ2, tempoScaleQ6, warmthTiltQ7, cellCount },
+    header: { flags, rootMidiQ2, tempoScaleQ6, warmthTiltQ7, expressiveState, tractScaleQ6, cellCount },
     text: writeOutput ? Buffer.from(outBytes).toString('utf8') : '',
   };
 }

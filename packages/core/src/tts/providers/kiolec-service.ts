@@ -4,7 +4,7 @@
  * In-process deterministic melodic-formant voice synthesizer (< 0.2 ms per utterance,
  * zero external daemon in `etc/voice-servers.json`).
  * - Local / Browser (`/api/tts`, `/api/tts-stream`): returns standard 16 kHz mono s16le WAV.
- * - Robot (`synthesizeRobotFrames`): yields compact `KLC1` (`format: 'kiolec_v1'`) packets.
+ * - Robot (`synthesizeRobotFrames`): yields compact `KLC2` (`format: 'kiolec_v2'`) packets.
  */
 
 import { audit } from '../../audit.js';
@@ -31,7 +31,7 @@ import { normalizeSpeechText } from '../text-normalizer.js';
 
 /**
  * Split normalized phrase chunks further only if a single phrase's UTF-8 characters
- * would exceed KLC1's 680-cell single-packet ceiling, splitting strictly on word
+ * would exceed KLC2's 680-cell single-packet ceiling, splitting strictly on word
  * or Unicode codepoint boundaries so every packet remains 100% lossless.
  */
 function encodeBoundedKiolecChunks(
@@ -57,7 +57,7 @@ function encodeBoundedKiolecChunks(
     }
     const codepoints = Array.from(trimmed);
     if (codepoints.length <= 1) {
-      throw new Error('Single codepoint exceeds KLC1 packet capacity');
+      throw new Error('Single codepoint exceeds KLC2 packet capacity');
     }
     const mid = Math.floor(codepoints.length / 2);
     let splitAt = -1;
@@ -135,7 +135,7 @@ export class KiolecService implements ITextToSpeechService {
       if (options?.signal?.aborted) {
         throw new DOMException('TTS generation aborted', 'AbortError');
       }
-      pcmChunks.push(synthesizeKiolecPcm(phrase.packet));
+      pcmChunks.push(synthesizeKiolecPcm(phrase.packet, options?.displayFace?.()));
     }
     const wav = pcm16leToWav(Buffer.concat(pcmChunks));
     const durationMs = Math.round((performance.now() - startedAt) * 1000) / 1000;
@@ -191,7 +191,7 @@ export class KiolecService implements ITextToSpeechService {
       }
       const chunkStarted = performance.now();
       const phrase = phrases[index]!;
-      const audio = pcm16leToWav(synthesizeKiolecPcm(phrase.packet));
+      const audio = pcm16leToWav(synthesizeKiolecPcm(phrase.packet, options?.displayFace?.()));
       const synthesisMs = Math.round((performance.now() - chunkStarted) * 1000) / 1000;
       audioBytes += audio.length;
 
@@ -236,7 +236,7 @@ export class KiolecService implements ITextToSpeechService {
       }
       const phrase = phrases[index]!;
       yield {
-        format: 'kiolec_v1',
+        format: 'kiolec_v2',
         index,
         total: phrases.length,
         text: phrase.text,
