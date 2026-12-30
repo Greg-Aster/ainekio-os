@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ROOT } from '../path-builder.js';
 import { validateKiolec, type KiolecSyllable } from './kiolec-codec.js';
 
 interface Binding {
@@ -13,17 +14,35 @@ interface Binding {
 
 let binding: Binding | undefined;
 
-// Resolve from the installed sources, independently of profile storage roots.
+const KIOLEC_ADAPTER_REL = path.join('packages', 'core', 'src', 'tts', 'kiolec-native.c');
+
+function resolveKiolecWorkspaceRoot(): string {
+  if (fs.existsSync(path.join(ROOT, KIOLEC_ADAPTER_REL))) return ROOT;
+  for (const start of [path.dirname(fileURLToPath(import.meta.url)), process.cwd()]) {
+    let dir = path.resolve(start);
+    while (true) {
+      if (fs.existsSync(path.join(dir, KIOLEC_ADAPTER_REL))) return dir;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return ROOT;
+}
+
+// Resolve from the workspace source root so bundled server chunks and isolated METAHUMAN_ROOT data dirs never ENOENT.
 export function kiolecNative(): Binding {
   if (binding) return binding;
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const core = path.resolve(here, '../../../../../Ainekio/Slave/software/core');
-  const adapter = path.join(here, 'kiolec-native.c');
+  const workspaceRoot = resolveKiolecWorkspaceRoot();
+  const core = process.env.AINEKIO_ROOT
+    ? path.resolve(process.env.AINEKIO_ROOT, 'Slave/software/core')
+    : path.resolve(workspaceRoot, '../Ainekio/Slave/software/core');
+  const adapter = path.join(workspaceRoot, KIOLEC_ADAPTER_REL);
   const source = path.join(core, 'src/kiolec.c');
   const include = path.join(core, 'include');
   const hash = createHash('sha256').update([process.platform, process.arch, process.versions.modules].join('-'));
   for (const file of [adapter, source, path.join(include, 'ainekio/kiolec.h')]) hash.update(fs.readFileSync(file));
-  const dir = path.resolve(here, '../../build/kiolec');
+  const dir = path.join(workspaceRoot, 'packages/core/build/kiolec');
   const target = path.join(dir, hash.digest('hex') + '.node');
   if (!fs.existsSync(target)) {
     fs.mkdirSync(dir, { recursive: true });

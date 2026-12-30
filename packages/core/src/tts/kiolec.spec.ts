@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   KIOLEC_FLAG_AFFECT_ACTIVE,
   KIOLEC_FLAG_INNER_MODE,
@@ -280,5 +281,95 @@ test('KLC2 auto follows display aliases while explicit previews remain pinned', 
     assert.deepEqual(synthesizeKiolecPcm(packet('auto'), 'talk_happy'), synthesizeKiolecPcm(packet('happy')));
     assert.deepEqual(synthesizeKiolecPcm(packet('neutral'), 'angry'), synthesizeKiolecPcm(packet('auto')));
     assert.notDeepEqual(synthesizeKiolecPcm(packet('auto'), 'angry'), synthesizeKiolecPcm(packet('happy')));
+  }
+});
+
+test('KiolecService synthesizeRobotFrames and synthesize resolve native C sources when relocated to a deep server/chunks bundle directory', () => {
+  const repoRoot = path.resolve(THIS_DIR, '../../../..');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-kiolec-bundle-'));
+  try {
+    fs.writeFileSync(path.join(tmpRoot, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
+    const chunkDir = path.join(tmpRoot, 'apps/site/build/releases/bf071541-test/server/chunks');
+    fs.mkdirSync(chunkDir, { recursive: true });
+
+    const toUrl = (relFromTts: string) => pathToFileURL(path.join(THIS_DIR, relFromTts)).href;
+    const pathBuilderUrl = pathToFileURL(path.join(repoRoot, 'packages/core/src/path-builder.ts')).href;
+    const auditUrl = pathToFileURL(path.join(repoRoot, 'packages/core/src/audit.ts')).href;
+    const eventBusUrl = pathToFileURL(path.join(repoRoot, 'packages/core/src/infrastructure/event-bus/index.ts')).href;
+
+    const coalescerSrc = fs.readFileSync(path.join(THIS_DIR, 'kiolec-coalescer.ts'), 'utf8')
+      .replace("'../path-builder.js'", JSON.stringify(pathBuilderUrl))
+      .replace("'./kiolec-codec.js'", JSON.stringify(toUrl('kiolec-codec.ts')));
+    fs.writeFileSync(path.join(chunkDir, 'kiolec-coalescer.ts'), coalescerSrc, 'utf8');
+
+    const synthSrc = fs.readFileSync(path.join(THIS_DIR, 'kiolec-synth.ts'), 'utf8')
+      .replace("'./kiolec-codec.js'", JSON.stringify(toUrl('kiolec-codec.ts')))
+      .replace("'./kiolec-coalescer.js'", "'./kiolec-coalescer.ts'");
+    fs.writeFileSync(path.join(chunkDir, 'kiolec-synth.ts'), synthSrc, 'utf8');
+
+    const serviceSrc = fs.readFileSync(path.join(THIS_DIR, 'providers/kiolec-service.ts'), 'utf8')
+      .replace("'../../audit.js'", JSON.stringify(auditUrl))
+      .replace("'../../infrastructure/event-bus/index.js'", JSON.stringify(eventBusUrl))
+      .replace("'../interface.js'", JSON.stringify(toUrl('interface.ts')))
+      .replace("'../kiolec-codec.js'", JSON.stringify(toUrl('kiolec-codec.ts')))
+      .replace("'../kiolec-synth.js'", "'./kiolec-synth.ts'")
+      .replace("'../speech-chunks.js'", JSON.stringify(toUrl('speech-chunks.ts')))
+      .replace("'../text-normalizer.js'", JSON.stringify(toUrl('text-normalizer.ts')));
+    const relocatedServicePath = path.join(chunkDir, 'kiolec-service.ts');
+    fs.writeFileSync(relocatedServicePath, serviceSrc, 'utf8');
+
+    assert.equal(
+      fs.existsSync(path.join(chunkDir, 'kiolec-native.c')),
+      false,
+      'Bundled server/chunks directory does not contain kiolec-native.c',
+    );
+
+    const runnerPath = path.join(chunkDir, 'run-check.ts');
+    fs.writeFileSync(
+      runnerPath,
+      [
+        `import { KiolecService } from ${JSON.stringify(pathToFileURL(relocatedServicePath).href)};`,
+        `import { decodeKiolec, KIOLEC_FLAG_INNER_MODE } from ${JSON.stringify(toUrl('kiolec-codec.ts'))};`,
+        'const svc = new KiolecService();',
+        'const frames = [];',
+        'for await (const f of svc.synthesizeRobotFrames("Thinking quietly in Kiolec.", { mode: "inner", innerMode: true })) frames.push(f);',
+        'if (frames.length !== 1 || frames[0].format !== "kiolec_v2") throw new Error("Expected 1 kiolec_v2 frame");',
+        'const dec = decodeKiolec(frames[0].kiolec);',
+        'if ((dec.header.flags & KIOLEC_FLAG_INNER_MODE) === 0) throw new Error("Missing INNER_MODE flag");',
+        'const wav = await svc.synthesize("Thinking quietly in Kiolec.", { mode: "inner", innerMode: true });',
+        'if (wav.toString("ascii", 0, 4) !== "RIFF" || wav.length <= 44) throw new Error("Invalid WAV output");',
+        'console.log(JSON.stringify({ ok: true, format: frames[0].format, durationMs: frames[0].durationMs, wavBytes: wav.length }));',
+        'process.exit(0);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const tsxCli = path.join(repoRoot, 'node_modules/tsx/dist/cli.mjs');
+    for (const [cwd, metahumanRoot] of [
+      [chunkDir, repoRoot],
+      [repoRoot, tmpRoot],
+    ] as const) {
+      const raw = execFileSync(process.execPath, [tsxCli, runnerPath], {
+        cwd,
+        env: {
+          ...process.env,
+          METAHUMAN_ROOT: metahumanRoot,
+          ...(fs.existsSync(AINEKIO_ROOT) ? { AINEKIO_ROOT } : {}),
+        },
+        encoding: 'utf8',
+      });
+      const parsed = JSON.parse(raw.trim().split('\n').at(-1) ?? '{}') as {
+        ok?: boolean;
+        format?: string;
+        durationMs?: number;
+        wavBytes?: number;
+      };
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.format, 'kiolec_v2');
+      assert.ok((parsed.durationMs ?? 0) > 0);
+      assert.ok((parsed.wavBytes ?? 0) > 44);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
