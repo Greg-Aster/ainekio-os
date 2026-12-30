@@ -55,6 +55,7 @@ export const NON_STEERABLE_AUTONOMY_OPERATIONS = new Set<string>([
 export const INNER_RUMINATION_OPERATIONS = new Set<string>([
   'reflector',
   'train-of-thought',
+  'curiosity',
   'inner-curiosity',
   'daydreamer',
   'dreamer',
@@ -344,12 +345,15 @@ function isRecordObject(value: unknown): value is Record<string, unknown> {
 }
 
 function isAutonomousConversationBufferEntry(entry: { role?: string; meta?: unknown } | undefined): boolean {
-  if (!entry || entry.role !== 'assistant') return false
-  if (!isRecordObject(entry.meta)) return false
+  if (!entry || entry.role !== 'assistant' || !isRecordObject(entry.meta)) return false
   const meta = entry.meta
   if (meta.origin === 'autonomy' || meta.autonomy === true) return true
   if (meta.source === 'autonomy' || meta.source === 'parallel-reflex') return true
-  if (meta.dialogueSource === 'robot-autonomy-controller' || meta.dialogueSource === 'robot-wake-up') return true
+  if (meta.type === 'curiosity' || meta.isCuriosityQuestion === true) return true
+  if (typeof meta.idempotencyKey === 'string' && meta.idempotencyKey.startsWith('curiosity:')) return true
+  if (meta.dialogueSource === 'robot-autonomy-controller' || meta.dialogueSource === 'robot-wake-up'
+    || meta.dialogueSource === 'curiosity' || meta.dialogueSource === 'inner-curiosity') return true
+  if (isRecordObject(meta.embodiedTurn) && meta.embodiedTurn.origin === 'autonomy') return true
   if (isRecordObject(meta.taskLifecycle) && meta.taskLifecycle.source === 'autonomy') return true
   return false
 }
@@ -522,6 +526,14 @@ function collectRecentCompletedInnerRuns(
 }
 
 const SPATIAL_POSE_ACTION_TYPES = new Set(['move', 'requestMotion', 'look'])
+export const WATCHFUL_POST_MOVE_REST_MS = 60_000
+
+function isAutonomousExecutionObserver(store: ExecutionStore, executionId: string): boolean {
+  if (store.entryOrNull(executionId, ['context', 'origin']) === 'autonomy') return true
+  const observer = store.entryOrNull(executionId, ['context', 'robotOperatorContext', 'robotObserver'])
+  return isRecordObject(observer)
+    && (observer.triggerSource === 'autonomy' || observer.requestedBy === 'robot-autonomy-controller')
+}
 
 function hasFreshInScopeParkedGoal(
   store: ExecutionStore, username: string, observation: EnvironmentObservation, afterMs: number, latestExecId: string,
@@ -529,6 +541,8 @@ function hasFreshInScopeParkedGoal(
   const currentScope = { sessionId: observation.sessionId ?? null, robotId: resolveObservationRobotId(observation) }
   return store.projectedTasks(username, { robotId: currentScope.robotId }).parkedGoals.some(goal => {
     if (goal.executionId === latestExecId) return false
+    const isAuto = goal.source === 'autonomy' || isAutonomousExecutionObserver(store, goal.executionId)
+    if (isAuto && !store.events(goal.executionId).some(e => e.kind === 'subconscious_park')) return false
     const updatedMs = parseTimestampMs(goal.updatedAt)
     return updatedMs !== null && updatedMs > afterMs
       && matchesEmbodiedScope(resolveExecutionEmbodiedScope(store, goal.executionId), currentScope)
@@ -536,28 +550,19 @@ function hasFreshInScopeParkedGoal(
 }
 
 function hasZeroChangeAutonomousExecutorSaturation(params: {
-  username: string
-  store: ExecutionStore | undefined
-  activity: RobotAutonomyActivityRecord[]
-  observation: EnvironmentObservation | undefined
-  baselineFloorMs: number
-  quietReentryMs: number
-  nowMs: number
+  username: string; store: ExecutionStore | undefined; activity: RobotAutonomyActivityRecord[]
+  observation: EnvironmentObservation | undefined; baselineFloorMs: number; quietReentryMs: number; nowMs: number
 }): { saturated: boolean; latestAtMs: number | null } {
   const { username, store, activity, observation, baselineFloorMs, quietReentryMs, nowMs } = params
   if (!observation) return { saturated: false, latestAtMs: null }
   if (store) {
     try {
       const rows = store.stmt(
-        `SELECT execution_id, definition, status, updated_at
-         FROM executions
+        `SELECT execution_id, definition, status, updated_at FROM executions
          WHERE username = ? AND status IN ('completed', 'failed') AND updated_at > ? AND updated_at <= ?
          ORDER BY updated_at DESC LIMIT 12`,
       ).all(username, baselineFloorMs, nowMs + 5_000) as Array<{
-        execution_id: string
-        definition: string
-        status: string
-        updated_at: number
+        execution_id: string; definition: string; status: string; updated_at: number
       }>
       const currentScope = { sessionId: observation.sessionId ?? null, robotId: resolveObservationRobotId(observation) }
       for (const row of rows) {
@@ -565,19 +570,24 @@ function hasZeroChangeAutonomousExecutorSaturation(params: {
         try { def = JSON.parse(row.definition) } catch { def = undefined }
         if (!isEmbodiedEnvironmentExecution(store, row.execution_id, def?.graphId, def?.nodeVersions)) continue
         if (!matchesEmbodiedScope(resolveExecutionEmbodiedScope(store, row.execution_id), currentScope)) continue
-        if (row.status !== 'completed' || nowMs - row.updated_at >= quietReentryMs) {
-          return { saturated: false, latestAtMs: null }
-        }
-        const observer = store.entryOrNull(row.execution_id, ['context', 'robotOperatorContext', 'robotObserver'])
-        const isAutonomous = isRecordObject(observer)
-          && (observer.triggerSource === 'autonomy' || observer.requestedBy === 'robot-autonomy-controller')
-        if (!isAutonomous) return { saturated: false, latestAtMs: null }
+        if (row.status !== 'completed' || nowMs - row.updated_at >= quietReentryMs) return { saturated: false, latestAtMs: null }
+        if (!isAutonomousExecutionObserver(store, row.execution_id)) return { saturated: false, latestAtMs: null }
+        if (store.events(row.execution_id).some(e => e.kind === 'subconscious_park')) return { saturated: false, latestAtMs: null }
+        const task = store.task(row.execution_id)
+        const selfParked = Boolean(task && (
+          task.decision.continuationPolicy === 'parked' || task.decision.outcome === 'wait' || task.decision.outcome === 'request_user'
+        ))
+        const isNativeToolLoop = Boolean(def?.nodeVersions && ('embodied_tool_dispatch' in def.nodeVersions || 'embodied_tool_wait' in def.nodeVersions))
         const movedInOutbox = store.dispatches(row.execution_id).some(d => {
           if (d.kind !== 'coordinator_work' || !isRecordObject(d.payload)) return false
           const input = isRecordObject(d.payload.input) ? d.payload.input : null
           return typeof input?.type === 'string' && SPATIAL_POSE_ACTION_TYPES.has(input.type)
         })
-        if (movedInOutbox) return { saturated: false, latestAtMs: null }
+        if (movedInOutbox && !selfParked) {
+          if (!isNativeToolLoop || nowMs - row.updated_at >= Math.min(quietReentryMs, WATCHFUL_POST_MOVE_REST_MS)) {
+            return { saturated: false, latestAtMs: null }
+          }
+        }
         if (hasFreshInScopeParkedGoal(store, username, observation, row.updated_at, row.execution_id)) {
           return { saturated: false, latestAtMs: null }
         }
@@ -612,16 +622,10 @@ export const EXECUTOR_FAILURE_BACKOFF_MAX_MS = 300_000
 
 export function computeExecutorFailureBackoffMs(consecutiveFailures: number): number {
   if (!Number.isFinite(consecutiveFailures) || consecutiveFailures < 1) return 0
-  return Math.min(
-    EXECUTOR_FAILURE_BACKOFF_MAX_MS,
-    EXECUTOR_FAILURE_BACKOFF_BASE_MS * Math.pow(2, consecutiveFailures - 1),
-  )
+  return Math.min(EXECUTOR_FAILURE_BACKOFF_MAX_MS, EXECUTOR_FAILURE_BACKOFF_BASE_MS * Math.pow(2, consecutiveFailures - 1))
 }
 
-function measureLatestHumanInteractionMs(
-  username: string | undefined,
-  nowMs = Date.now(),
-): number | null {
+function measureLatestHumanInteractionMs(username: string | undefined, nowMs = Date.now()): number | null {
   const normalizedUser = typeof username === 'string' ? username.trim() : ''
   if (!normalizedUser || normalizedUser === 'anonymous') return null
   try {
@@ -632,9 +636,7 @@ function measureLatestHumanInteractionMs(
       const ts = parseTimestampMs(entry.timestamp)
       if (ts !== null && ts <= nowMs + 5_000) return ts
     }
-  } catch {
-    // Ignore unreadable buffer in isolated fixtures
-  }
+  } catch { /* Ignore unreadable buffer in isolated fixtures */ }
   return null
 }
 
@@ -642,12 +644,8 @@ function extractActivityTimestampMs(item: RobotAutonomyActivityRecord): number |
   const result = isRecordObject(item.result) ? item.result : undefined
   const executions = Array.isArray(result?.executions) ? result.executions : undefined
   const firstExec = executions && isRecordObject(executions[0]) ? executions[0] : undefined
-  return (
-    parseTimestampMs(firstExec?.updatedAt)
-    ?? parseTimestampMs(result?.updatedAt)
-    ?? parseTimestampMs(item.completedAt)
-    ?? parseTimestampMs(item.createdAt)
-  )
+  return parseTimestampMs(firstExec?.updatedAt) ?? parseTimestampMs(result?.updatedAt)
+    ?? parseTimestampMs(item.completedAt) ?? parseTimestampMs(item.createdAt)
 }
 
 function extractActivityExecutionIds(item: RobotAutonomyActivityRecord): string[] {

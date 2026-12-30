@@ -70,7 +70,10 @@ const realActiveModelDir = path.join(repoRoot, 'out/subconscious-governor/active
 
 const owner = createUser('gov-owner', 'fixture-pass', 'owner')
 
-function writeUserBufferEntry(username: string, entry: { role: 'user' | 'assistant'; content: string; timestamp: number }) {
+function writeUserBufferEntry(
+  username: string,
+  entry: { role: 'user' | 'assistant'; content: string; timestamp: number; meta?: Record<string, unknown> },
+) {
   const bufPath = getBufferPathForUser(username, 'conversation')
   fs.mkdirSync(path.dirname(bufPath), { recursive: true })
   const current = loadBufferForUser(username, 'conversation')
@@ -2908,6 +2911,91 @@ test('Enrichment brief bindings, cross-path activity attribution, homeostatic wo
       gateAfterCatTurn.gatedOperations['inner-curiosity'],
       'saturated_unchanged_evidence',
       'Unrelated human turn must NOT prematurely wipe inner-curiosity saturation baseline',
+    )
+
+    // Self-authored Unified Curiosity questions in conversation buffer and freshly parked/completed
+    // native tool-loop exploration runs (even with move dispatches) must NOT wipe watchful Full Auto rest
+    const movedAutoExec = store.enter(
+      loopUser.username,
+      {
+        graphId: 'Environment Mode',
+        graphHash: 'hash-env-moved',
+        runtimeVersion: '1',
+        checkpointSchemaVersion: 1,
+        nodeVersions: { embodied_tool_dispatch: '1', embodied_tool_wait: '1' },
+      },
+      'auto-env-moved-parked-1',
+      {
+        graph: { scheduler: DEFAULT_GRAPH_SCHEDULER },
+        context: {
+          sessionId: 'ainekio-static-room',
+          environmentObservation: staticObs,
+          robotOperatorContext: {
+            robotObserver: { triggerSource: 'autonomy', requestedBy: 'robot-autonomy-controller' },
+          },
+        },
+      },
+    )
+    store.stmt(`INSERT INTO execution_outbox
+      (effect_id, execution_id, checkpoint_id, kind, payload, identity, action_id, attempt_generation, producer, requested_by, triggered_by)
+      VALUES (?, ?, 'cp-move-1', 'coordinator_work', ?, 'id-move-1', 'move-act-1', NULL, NULL, NULL, NULL)`).run(
+      'eff-move-1',
+      movedAutoExec.executionId,
+      store.encodeDocument(movedAutoExec.executionId, { input: { id: 'move-act-1', type: 'move', direction: 'right' } }),
+    )
+    const parkedDoneMs = catTurnMs + 25_000
+    store.stmt('INSERT OR REPLACE INTO execution_task VALUES (?, ?, ?)').run(
+      movedAutoExec.executionId,
+      'cp-moved-parked',
+      store.encodeDocument(movedAutoExec.executionId, {
+        objectiveId: 'obj:auto-sweep',
+        executionId: movedAutoExec.executionId,
+        objective: 'Quiet night exploration sweep',
+        completionCriteria: 'Parked near bed edge',
+        instruction: 'Explore nearby sectors',
+        source: 'environment',
+        decision: { outcome: 'wait', reason: 'parked after stall', objectiveComplete: false, continuationPolicy: 'parked' },
+        selectedAction: null,
+        actionId: '',
+        actionStatus: 'wait',
+        feedback: null,
+        baselineFrame: null,
+        updatedAt: new Date(parkedDoneMs).toISOString(),
+      }),
+    )
+    store.stmt('UPDATE executions SET status = ?, created_at = ?, updated_at = ? WHERE execution_id = ?').run(
+      'completed',
+      catTurnMs + 5_000,
+      parkedDoneMs,
+      movedAutoExec.executionId,
+    )
+
+    // Self-authored Unified Curiosity question written AFTER parkedDoneMs must NOT count as external human evidence
+    writeUserBufferEntry(loopUser.username, {
+      role: 'assistant',
+      content: '💭 That pale suitcase in the hallway — do you think it knew it was waiting on someone?',
+      timestamp: parkedDoneMs + 5_000,
+      meta: {
+        type: 'curiosity',
+        isCuriosityQuestion: true,
+        questionId: 'cur-q-1',
+        idempotencyKey: 'curiosity:cur-q-1:assistant',
+      },
+    })
+
+    const gateAfterSelfCuriosityAndParkedMove = evaluateAutonomyGovernorGate({
+      username: loopUser.username,
+      candidateTaskIds: ['robot-autonomy-executor', 'curiosity'],
+      observation: { ...staticObs, timestamp: new Date(parkedDoneMs + 6_000).toISOString() },
+      activity: crossActivity,
+      queueItems: [],
+      store,
+      nowMs: parkedDoneMs + 6_000,
+    })
+    assert.equal(
+      gateAfterSelfCuriosityAndParkedMove.gatedOperations['robot-autonomy-executor'],
+      'saturated_unchanged_evidence',
+      'Self-authored curiosity outputs and freshly parked moving exploration runs must preserve watchful Full Auto rest',
     )
   } finally {
     store.close()

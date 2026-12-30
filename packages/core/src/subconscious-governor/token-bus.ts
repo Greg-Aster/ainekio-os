@@ -43,6 +43,7 @@ import { readRobotOperatorBodyConnection } from '../robot-operator.js';
 import { isWithinSleepWindow, loadSleepConfig, type SleepConfig } from '../sleep-config.js';
 import { isSleepRuntimeActive } from '../sleep-runtime.js';
 import { resolvePath, storageClient } from '../storage-client.js';
+import { isImplausibleCompanionAffordanceLabel } from '../types/environment.js';
 import { peekTTSQueue } from '../tts/delivery-queue.js';
 import { getUserByUsername } from '../users.js';
 import {
@@ -932,10 +933,14 @@ function assembleSceneEntityTokens(params: {
   const locoTarget = asObj(locoMeas?.target);
   const spatialRec = asObj(st?.spatialCuriosity);
   const trackedObjects = Array.isArray(spatialRec?.trackedObjects)
-    ? spatialRec!.trackedObjects.map(asObj).filter((x): x is Record<string, unknown> => x !== null)
+    ? spatialRec!.trackedObjects
+        .map(asObj)
+        .filter((x): x is Record<string, unknown> => x !== null && !isImplausibleCompanionAffordanceLabel(x.label) && !isImplausibleCompanionAffordanceLabel(x.target))
     : [];
   const affordances = Array.isArray(spatialRec?.affordances)
-    ? spatialRec!.affordances.map(asObj).filter((x): x is Record<string, unknown> => x !== null)
+    ? spatialRec!.affordances
+        .map(asObj)
+        .filter((x): x is Record<string, unknown> => x !== null && !isImplausibleCompanionAffordanceLabel(x.target) && !isImplausibleCompanionAffordanceLabel(x.label))
     : [];
 
   const labelCounts = new Map<string, number>();
@@ -948,6 +953,7 @@ function assembleSceneEntityTokens(params: {
     const labelLower = label.toLowerCase();
     const ident = asObj(rawObj.identity);
     const isPerson = labelLower === 'person' || ident !== null;
+    if (!isPerson && isImplausibleCompanionAffordanceLabel(labelLower)) continue;
 
     let personName: string | null = null;
     let relationship: 'owner' | 'known' | 'unknown' | null = null;
@@ -1372,6 +1378,7 @@ function assembleBodyAndComputeToken(params: {
     for (const rawAff of spatialRec!.affordances) {
       const aff = asObj(rawAff);
       if (!aff || aff.inspected === true) continue;
+      if (isImplausibleCompanionAffordanceLabel(aff.target) || isImplausibleCompanionAffordanceLabel(aff.label)) continue;
       const nov = clamp01(finiteNum(aff.noveltyScore) ?? 0);
       if (nov > maxAffordanceNovelty) maxAffordanceNovelty = nov;
     }

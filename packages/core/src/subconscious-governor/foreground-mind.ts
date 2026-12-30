@@ -18,6 +18,7 @@ import { registerForegroundMindHooks } from '../queue/runtime-hooks.js';
 import { storageClient } from '../storage-client.js';
 import type { ExecutionStore } from '../durable-execution/store.js';
 import type { EnvironmentObservation } from '../environment-interface/types.js';
+import { isImplausibleCompanionAffordanceLabel, sanitizePlausibleSceneSummary } from '../types/environment.js';
 import type {
   CueRecalledDesire,
   ForegroundEnvironmentContext,
@@ -1243,9 +1244,10 @@ export function resolveObservationEnvironmentIdentity(
     : [];
   const labels: string[] = [];
   for (const obj of rawObjects) {
-    const label = typeof obj?.personName === 'string' && obj.personName.trim()
-      ? obj.personName.trim()
-      : (typeof obj?.label === 'string' && obj.label.trim() ? obj.label.trim() : '');
+    const personName = typeof obj?.personName === 'string' && obj.personName.trim() ? obj.personName.trim() : '';
+    const rawLabel = typeof obj?.label === 'string' && obj.label.trim() ? obj.label.trim() : '';
+    if (!personName && isImplausibleCompanionAffordanceLabel(rawLabel)) continue;
+    const label = personName || rawLabel;
     if (label && !labels.includes(label)) {
       labels.push(label);
       if (labels.length >= 5) break;
@@ -1406,9 +1408,10 @@ export function observeEnvironmentInForegroundMind(
       ...(prev?.previousRobotId ? { previousRobotId: prev.previousRobotId } : {}),
       ...(prev?.previousEnvironmentId ? { previousEnvironmentId: prev.previousEnvironmentId } : {}),
       ...(prev?.transitionedAt ? { transitionedAt: prev.transitionedAt } : {}),
-      ...(identity.sceneSummary
-        ? { sceneSummary: identity.sceneSummary }
-        : (prev?.sceneSummary ? { sceneSummary: prev.sceneSummary } : {})),
+      ...(() => {
+        const nextScene = identity.sceneSummary || sanitizePlausibleSceneSummary(prev?.sceneSummary);
+        return nextScene ? { sceneSummary: nextScene } : {};
+      })(),
     };
   }
 

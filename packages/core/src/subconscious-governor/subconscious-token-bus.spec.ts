@@ -1483,3 +1483,67 @@ test('Slice 3D: assembleStateTokenSet attributes role:thought streamMemories to 
   assert.equal(agentMem.sourceKind, 'thought');
   assert.equal(agentMem.speaker, 'Ainekio');
 });
+
+test('Upstream perception ingestion filters implausible COCO hallucinations (toilet, aeroplane) from sceneEntities, maxAffordanceNovelty, and ForegroundMind sceneSummary', async () => {
+  const filterUser = createUser('token-bus-coco-filter', 'fixture-password-123', 'standard');
+  const nowMs = Date.parse('2026-12-30T03:09:00.000Z');
+  const { observeEnvironmentInForegroundMind } = await import('./foreground-mind.js');
+
+  const pollutedObs: any = {
+    id: 'obs-coco-hallucination',
+    sessionId: 'ainekio-01',
+    environmentId: 'ainekio',
+    timestamp: new Date(nowMs).toISOString(),
+    capabilities: { actions: ['move', 'captureImage'] },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', cameraReady: true, simulated: false },
+      perception: {
+        expiresAt: new Date(nowMs + 30_000).toISOString(),
+        objects: [
+          { label: 'aeroplane', score: 0.91, box: { x: 0.1, y: 0.1, width: 0.4, height: 0.4 }, trackId: 'trk-plane' },
+          { label: 'toilet', score: 0.88, box: { x: 0.4, y: 0.3, width: 0.3, height: 0.3 }, trackId: 'trk-toilet' },
+          { label: 'suitcase', score: 0.84, box: { x: 0.6, y: 0.4, width: 0.2, height: 0.25 }, trackId: 'trk-case' },
+        ],
+      },
+      spatialCuriosity: {
+        currentSector: 6,
+        secondsStationary: 20,
+        sectors: Array.from({ length: 8 }, (_, sector) => ({ sector, observed: true, lastSeenSecAgo: 10, freeFloorMeters: 1.4 })),
+        trackedObjects: [
+          { trackId: 'trk-toilet', label: 'toilet', sector: 6, inspected: false },
+          { trackId: 'trk-case', label: 'suitcase', sector: 6, inspected: false },
+        ],
+        affordances: [
+          { id: 'inspect:trk-toilet', kind: 'inspect_object', target: 'toilet', sector: 6, noveltyScore: 1.0, inspected: false },
+          { id: 'inspect:trk-plane', kind: 'inspect_object', target: 'aeroplane', sector: 6, noveltyScore: 0.99, inspected: false },
+          { id: 'inspect:trk-case', kind: 'inspect_object', target: 'suitcase', sector: 6, noveltyScore: 0.42, inspected: false },
+        ],
+      },
+    },
+  };
+
+  // Seed stale implausible sceneSummary first and verify it is scrubbed on observation
+  const emptyObs: any = {
+    ...pollutedObs,
+    state: { ...pollutedObs.state, perception: { objects: [{ label: 'aeroplane', score: 0.9 }] } },
+  };
+  const firstMind = observeEnvironmentInForegroundMind(filterUser.username, emptyObs, { nowMs: nowMs - 1000 });
+  assert.equal(firstMind.state.environmentContext?.sceneSummary, undefined);
+
+  const nextMind = observeEnvironmentInForegroundMind(filterUser.username, pollutedObs, { nowMs });
+  assert.equal(nextMind.state.environmentContext?.sceneSummary, 'suitcase');
+
+  const tokens = await assembleStateTokenSet({
+    username: filterUser.username,
+    nowMs,
+    mode: 'full',
+    bodyConnected: true,
+    sessionId: 'ainekio-01',
+    observation: pollutedObs,
+    triggerEmbeddingWarm: false,
+  });
+  assert.deepEqual(tokens.sceneEntities.map(e => e.label), ['suitcase']);
+  // scalars[17] is maxAffordanceNovelty: must reflect suitcase (0.42), never toilet (1.0) or aeroplane (0.99)
+  assert.ok(Math.abs((tokens.bodyAndCompute.scalars[17] ?? 0) - 0.42) < 0.01, `got ${tokens.bodyAndCompute.scalars[17]}`);
+});

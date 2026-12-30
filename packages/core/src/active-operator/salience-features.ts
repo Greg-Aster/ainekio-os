@@ -1,4 +1,5 @@
 import type { EnvironmentObservation } from '../environment-interface/types.js'
+import { isImplausibleCompanionAffordanceLabel } from '../types/environment.js'
 import type { CompactTurnSignals } from './salience-novelty.js'
 
 export const SALIENCE_FEATURE_VERSION = 1 as const
@@ -421,6 +422,7 @@ export function extractObservationSalienceEvidence(
   for (const rawAff of rawAffordances) {
     const aff = asObj(rawAff)
     if (!aff || aff.inspected === true) continue
+    if (isImplausibleCompanionAffordanceLabel(aff.target) || isImplausibleCompanionAffordanceLabel(aff.label)) continue
     const affSector = finiteNum(aff.sector)
     if (aff.kind === 'explore_sector' && hasSectorTable && affSector !== null && !unexploredSectors.includes(affSector)) {
       continue
@@ -465,7 +467,7 @@ export function extractObservationSalienceEvidence(
         const obj = asObj(rawObj)
         if (!obj) continue
         const label = typeof obj.label === 'string' ? obj.label.trim() : ''
-        if (label && label.toLowerCase() !== 'person' && !visibleObjectLabels.includes(label)) {
+        if (label && label.toLowerCase() !== 'person' && !isImplausibleCompanionAffordanceLabel(label) && !visibleObjectLabels.includes(label)) {
           visibleObjectLabels.push(label)
         }
         if (label.toLowerCase() === 'person') {
