@@ -6,6 +6,28 @@
 import type { ChatMessage, ReasoningStage } from '../../lib/client/composables/useMessages';
 import type { CardComponent, GoalLabelConfig } from './card-types';
 
+export function isCompanionInnerThought(message: Pick<ChatMessage, 'role' | 'meta'>): boolean {
+  if (message.role !== 'thought') return false;
+  const { meta } = message;
+  if (!meta) return false;
+  if (meta.source === 'agent' || meta.type === 'inner_thought' || meta.type === 'inner_response') {
+    return true;
+  }
+  if (
+    meta.source === 'user'
+    || meta.dialogueSource === 'user-thought'
+    || meta.type === 'user_thought'
+    || meta.unvoiced === true
+  ) {
+    return false;
+  }
+  return Boolean(
+    (typeof meta.source === 'string' && meta.source.trim())
+    || meta.dialogueSource === 'environment-mode'
+    || meta.dialogueSource === 'train-of-thought',
+  );
+}
+
 /**
  * Determines which card component to render for a given message.
  * Priority order matters - more specific matches come first.
@@ -30,7 +52,7 @@ export function getCardComponent(message: ChatMessage): CardComponent {
   }
 
   if (role === 'thought') {
-    return 'UserMessageCard';
+    return isCompanionInnerThought(message) ? 'ReflectionCard' : 'UserMessageCard';
   }
 
   if (role === 'robot') {

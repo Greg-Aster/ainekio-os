@@ -1,6 +1,7 @@
 <script lang="ts">
   import BaseMessageCard from './BaseMessageCard.svelte';
-  import { getGoalLabelConfig } from '../message-discriminator';
+  import { getGoalLabelConfig, isCompanionInnerThought } from '../message-discriminator';
+  import { personaNameStore } from '../../../stores/navigation';
   import type { ChatMessage } from '../../../lib/client/composables/useMessages';
 
   export let message: ChatMessage;
@@ -11,18 +12,28 @@
     message.meta?.dialogueSource === 'agency-system' || (message.role === 'assistant' && message.meta?.isAgencyMessage)
   );
 
+  $: personaLabel = ($personaNameStore || '').trim() || 'Companion';
+
   $: sourceLabel = message.meta?.type === 'operator_proposal'
     ? { label: 'Operator Policy', icon: '🧭' }
-    : isAgencyMessage ? getGoalLabelConfig(message.meta?.type) : getSourceLabel(message.meta?.dialogueSource);
+    : isAgencyMessage
+      ? getGoalLabelConfig(message.meta?.type)
+      : (isCompanionInnerThought(message) || message.meta?.dialogueSource === 'environment-mode')
+        ? { label: `${personaLabel} · inner thought`, icon: '💭' }
+        : getSourceLabel(message.meta?.dialogueSource, personaLabel);
 
-  function getSourceLabel(source?: string): { label: string; icon: string } {
+  function getSourceLabel(source?: string, companionName: string = 'Companion'): { label: string; icon: string } {
     switch (source) {
       case 'dreamer':
         return { label: 'Dream Thought', icon: '🌙' };
       case 'reflector':
         return { label: 'Reflection', icon: '🪞' };
       case 'curiosity':
+      case 'inner-curiosity':
         return { label: 'Curious Thought', icon: '❓' };
+      case 'environment-mode':
+      case 'train-of-thought':
+        return { label: `${companionName} · inner thought`, icon: '💭' };
       case 'big-brother':
         return { label: 'Big Brother', icon: '👁️' };
       case 'desire-executor':

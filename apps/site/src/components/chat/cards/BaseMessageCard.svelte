@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import type { ChatMessage } from '../../../lib/client/composables/useMessages';
-  import { formatTimestamp, sanitizeCssColor } from '../message-discriminator';
+  import { formatTimestamp, isCompanionInnerThought, sanitizeCssColor } from '../message-discriminator';
   import { personaNameStore, userDisplayNameStore } from '../../../stores/navigation';
   import { canWriteMemory } from '../../../stores/security-policy';
 
@@ -18,6 +18,8 @@
   const dispatch = createEventDispatcher();
   $: safeAccentColor = sanitizeCssColor(accentColor);
 
+  $: isUserAuthored = message.role === 'user' || (message.role === 'thought' && !isCompanionInnerThought(message));
+
   // Compute display name based on role
   // IMPORTANT: If roleLabel is explicitly provided (e.g., by ReflectionCard, CuriosityCard),
   // use it instead of the default persona/user name. This allows specialized cards
@@ -26,8 +28,8 @@
     // If a custom roleLabel is provided, always use it
     if (roleLabel) return roleLabel;
     // Otherwise fall back to role-based defaults
-    if (message.role === 'user' || message.role === 'thought') return $userDisplayNameStore;
-    if (message.role === 'assistant') {
+    if (isUserAuthored) return $userDisplayNameStore;
+    if (message.role === 'assistant' || message.role === 'thought') {
       const facet = message.meta?.facet;
       return facet ? `${$personaNameStore} (${facet})` : $personaNameStore;
     }
@@ -66,9 +68,9 @@
   }
 </script>
 
-<div class="card-wrapper" class:align-right={message.role === 'user' || message.role === 'thought'}>
+<div class="card-wrapper" class:align-right={isUserAuthored}>
   <!-- Header outside card -->
-  <div class="card-outer-header" class:align-right={message.role === 'user' || message.role === 'thought'}>
+  <div class="card-outer-header" class:align-right={isUserAuthored}>
     <span class="text-[0.8125rem] font-semibold text-gray-900 dark:text-gray-100 flex items-center gap-1" style={safeAccentColor ? `color: ${safeAccentColor}` : ''}>
       {#if roleIcon}<span class="text-sm">{roleIcon}</span>{/if}
       {displayName}

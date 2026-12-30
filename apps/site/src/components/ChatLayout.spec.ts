@@ -1206,11 +1206,11 @@ test('unknown saved and URL views return to Chat; valid history and HMR keep wor
 
 test('final terminal reply renders as Big Brother while ordinary replies retain the persona name', async () => {
   const { render } = await import('svelte/server');
-  const { formatTimestamp, parseThinkBlocks, sanitizeCssColor } = await import('./chat/message-discriminator');
+  const { formatTimestamp, isCompanionInnerThought, parseThinkBlocks, sanitizeCssColor } = await import('./chat/message-discriminator');
   const base = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
     '../../../stores/navigation': { personaNameStore: writable('Fixture Persona'), userDisplayNameStore: writable('Fixture Owner') },
     '../../../stores/security-policy': { canWriteMemory: writable(true) },
-    '../message-discriminator': { formatTimestamp, sanitizeCssColor },
+    '../message-discriminator': { formatTimestamp, isCompanionInnerThought, sanitizeCssColor },
   });
   const assistant = renderedComponent('./chat/cards/AssistantMessageCard.svelte', {
     './BaseMessageCard.svelte': { default: base },
@@ -2217,14 +2217,18 @@ test('Catalog Settings keeps the loaded persona value until its save is acknowle
 
 test('retired operator proposal records retain source attribution through the existing read-only reflection renderer', async () => {
   const { render } = await import('svelte/server');
-  const { getCardComponent, formatTimestamp, sanitizeCssColor } = await import('./chat/message-discriminator');
+  const { getCardComponent, formatTimestamp, isCompanionInnerThought, sanitizeCssColor } = await import('./chat/message-discriminator');
+  const navStores = { personaNameStore: writable('Fixture Persona'), userDisplayNameStore: writable('Fixture Owner') };
   const base = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
-    '../../../stores/navigation': { personaNameStore: writable('Fixture Persona'), userDisplayNameStore: writable('Fixture Owner') },
+    '../../../stores/navigation': navStores,
     '../../../stores/security-policy': { canWriteMemory: writable(true) },
-    '../message-discriminator': { formatTimestamp, sanitizeCssColor },
+    '../message-discriminator': { formatTimestamp, isCompanionInnerThought, sanitizeCssColor },
   });
-  const reflection = renderedComponent('./chat/cards/ReflectionCard.svelte', { './BaseMessageCard.svelte': { default: base },
-    '../message-discriminator': componentRequire('./chat/message-discriminator.ts') });
+  const reflection = renderedComponent('./chat/cards/ReflectionCard.svelte', {
+    './BaseMessageCard.svelte': { default: base },
+    '../message-discriminator': componentRequire('./chat/message-discriminator.ts'),
+    '../../../stores/navigation': navStores,
+  });
   for (const role of ['reflection', 'system'] as const) {
     const message = { role, content: '**Task:** custom\nOriginal operator proposal history', timestamp: 1,
       meta: { type: 'operator_proposal', dialogueSource: 'operator-policy' } };
@@ -2293,8 +2297,11 @@ test('message list tracks stable selection keys and reasoning labels while showi
     '../../Thinking.svelte': { default: thinking },
     '../message-discriminator': presentation,
   });
-  const reflection = renderedComponent('./chat/cards/ReflectionCard.svelte', { './BaseMessageCard.svelte': { default: base },
-    '../message-discriminator': componentRequire('./chat/message-discriminator.ts') });
+  const reflection = renderedComponent('./chat/cards/ReflectionCard.svelte', {
+    './BaseMessageCard.svelte': { default: base },
+    '../message-discriminator': componentRequire('./chat/message-discriminator.ts'),
+    '../../../stores/navigation': { personaNameStore: writable('Fixture Persona') },
+  });
   const system = renderedComponent('./chat/cards/SystemMessageCard.svelte', { './BaseMessageCard.svelte': { default: base } });
   const reasoning = renderedComponent('./chat/cards/ReasoningCard.svelte', {
     '../../Thinking.svelte': { default: thinking }, '../message-discriminator': presentation,
@@ -2354,7 +2361,9 @@ test('Agency summaries and legacy notices use the existing read-only renderer wh
     '../message-discriminator': presentation,
   });
   const reflection = renderedComponent('./chat/cards/ReflectionCard.svelte', {
-    './BaseMessageCard.svelte': { default: base }, '../message-discriminator': presentation,
+    './BaseMessageCard.svelte': { default: base },
+    '../message-discriminator': presentation,
+    '../../../stores/navigation': { personaNameStore: writable('Fixture Persona') },
   });
   const system = renderedComponent('./chat/cards/SystemMessageCard.svelte', { './BaseMessageCard.svelte': { default: base } });
   for (const type of ['desire_generation', 'desire_checkin_start', 'desire_checkin_status', 'desire_checkin_complete',
@@ -2685,7 +2694,7 @@ test('Server Status Local preset, dropdown isolation and speech output sync foll
 
 test('sanitizeCssColor blocks inline CSS injection in BaseMessageCard and CenterContent while permitting safe colors', async () => {
   const { render } = await import('svelte/server');
-  const { formatTimestamp, sanitizeCssColor } = await import('./chat/message-discriminator');
+  const { formatTimestamp, isCompanionInnerThought, sanitizeCssColor } = await import('./chat/message-discriminator');
 
   // Strict allowlist verification
   for (const valid of ['#abc', '#abcd', '#10b981', '#8b5cf6cc', 'rgb(16, 185, 129)', 'rgba(16, 185, 129, 0.5)', 'rgb(16 185 129 / 50%)', 'hsl(160, 84%, 39%)', 'hsla(160deg 84% 39% / 0.8)', 'rebeccapurple']) {
@@ -2711,7 +2720,7 @@ test('sanitizeCssColor blocks inline CSS injection in BaseMessageCard and Center
   const base = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
     '../../../stores/navigation': { personaNameStore: writable('Fixture Persona'), userDisplayNameStore: writable('Fixture Owner') },
     '../../../stores/security-policy': { canWriteMemory: canWrite },
-    '../message-discriminator': { formatTimestamp, sanitizeCssColor },
+    '../message-discriminator': { formatTimestamp, isCompanionInnerThought, sanitizeCssColor },
   });
   const msg = { role: 'assistant', content: 'Hello', timestamp: 1, relPath: 'profile:memory/1.json' };
   const poisonedHtml = render(base, { props: { message: msg, index: 0, accentColor: '#fff; background-image: url(https://evil.example/pwn)' } }).body;
@@ -3529,4 +3538,100 @@ test('ServerStatus reactive visibility/owner sync does not self-retrigger on sta
   assert.equal(Object.keys(ui.run('statusErrors')).length, 0);
   assert.equal(ui.requests.some(r => r.url === '/api/big-brother-status' || r.url === '/api/event-bus-status'), false);
   assert.equal(ui.requests.length, 3);
+});
+
+test('Slice 3C: companion role:thought renders left-aligned ReflectionCard with persona attribution while human role:thought stays right-aligned UserMessageCard', async () => {
+  const discriminator = await import('./chat/message-discriminator.js');
+  const { render } = componentRequire('svelte/server');
+  const personaName = writable('Ainekio');
+  const userDisplayName = writable('You');
+  const navigationDeps = {
+    personaNameStore: personaName,
+    userDisplayNameStore: userDisplayName,
+  };
+  const securityDeps = {
+    canWriteMemory: writable(false),
+  };
+  const BaseMessageCard = renderedComponent('./chat/cards/BaseMessageCard.svelte', {
+    '../message-discriminator': discriminator,
+    '../../../stores/navigation': navigationDeps,
+    '../../../stores/security-policy': securityDeps,
+  });
+  const ReflectionCard = renderedComponent('./chat/cards/ReflectionCard.svelte', {
+    './BaseMessageCard.svelte': { default: BaseMessageCard },
+    '../message-discriminator': discriminator,
+    '../../../stores/navigation': navigationDeps,
+  });
+  const UserMessageCard = renderedComponent('./chat/cards/UserMessageCard.svelte', {
+    './BaseMessageCard.svelte': { default: BaseMessageCard },
+  });
+
+  // 1. Human composeTarget === 'inner' unvoiced thought -> UserMessageCard, right-aligned, "💭 You · unvoiced thought"
+  const humanThought = {
+    role: 'thought' as const,
+    content: 'Quiet note to Ainekio without speaking aloud.',
+    timestamp: Date.parse('2026-12-29T23:55:00.000Z'),
+    meta: { source: 'user', dialogueSource: 'user-thought', type: 'user_thought' },
+  };
+  assert.equal(discriminator.getCardComponent(humanThought), 'UserMessageCard');
+  const humanHtml = render(UserMessageCard, { props: { message: humanThought, index: 0, isSelected: false } }).body;
+  assert.match(humanHtml, /💭/);
+  assert.match(humanHtml, /You · unvoiced thought/);
+  assert.match(humanHtml, /\balign-right\b/, 'Human unvoiced thought aligns right');
+
+  // 2. Companion speak_aloud(mode: "inner") / autonomy thought -> ReflectionCard, left-aligned, "💭 Ainekio · inner thought"
+  for (const companionThought of [
+    {
+      role: 'thought' as const,
+      content: 'Greg is holding his phone near my camera; I wonder what he is testing.',
+      timestamp: Date.parse('2026-12-29T23:56:00.000Z'),
+      meta: { source: 'agent', dialogueSource: 'environment-mode', type: 'inner_thought' },
+    },
+    {
+      role: 'thought' as const,
+      content: 'Historical pre-source environment-mode thought.',
+      timestamp: Date.parse('2026-12-29T23:56:10.000Z'),
+      meta: { dialogueSource: 'environment-mode', step: 1, origin: 'autonomy' },
+    },
+    {
+      role: 'thought' as const,
+      content: 'Train of thought narrative synthesis.',
+      timestamp: Date.parse('2026-12-29T23:56:20.000Z'),
+      meta: { source: 'agent', dialogueSource: 'train-of-thought' },
+    },
+  ]) {
+    assert.equal(discriminator.getCardComponent(companionThought), 'ReflectionCard');
+    const companionHtml = render(ReflectionCard, { props: { message: companionThought, index: 1, isSelected: false } }).body;
+    assert.match(companionHtml, /💭/);
+    assert.match(companionHtml, /Ainekio · inner thought/);
+    assert.doesNotMatch(companionHtml, /You · unvoiced thought/);
+    assert.doesNotMatch(companionHtml, /\balign-right\b/, 'Companion inner thought aligns left');
+  }
+
+  // 3. Fallback persona label when personaNameStore is empty + inner-curiosity mapping ('❓' / 'Curious Thought')
+  personaName.set('');
+  const fallbackHtml = render(ReflectionCard, {
+    props: {
+      message: {
+        role: 'thought' as const,
+        content: 'Quiet check.',
+        timestamp: Date.parse('2026-12-29T23:57:00.000Z'),
+        meta: { source: 'agent', dialogueSource: 'environment-mode' },
+      },
+      index: 2,
+      isSelected: false,
+    },
+  }).body;
+  assert.match(fallbackHtml, /Companion · inner thought/);
+
+  const curiosityReflection = {
+    role: 'reflection' as const,
+    content: 'Why does light scatter differently across the rug at dusk?',
+    timestamp: Date.parse('2026-12-29T23:58:00.000Z'),
+    meta: { source: 'agent', dialogueSource: 'inner-curiosity' },
+  };
+  assert.equal(discriminator.getCardComponent(curiosityReflection), 'ReflectionCard');
+  const curiosityHtml = render(ReflectionCard, { props: { message: curiosityReflection, index: 3, isSelected: false } }).body;
+  assert.match(curiosityHtml, /❓/);
+  assert.match(curiosityHtml, /Curious Thought/);
 });
