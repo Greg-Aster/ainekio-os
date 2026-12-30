@@ -2050,3 +2050,125 @@ test('8. 5 Hz subconscious_steer deduplication & cooldown prevent flooding while
     }
   });
 });
+
+test('9. Slice 2A: 5 Hz reflex faceExpression enforces 2500 ms minimum dwell and confidence hysteresis against surprised <-> curious oscillation', async () => {
+  await withUserContext({ userId: createdUser.id, username, role: 'owner' }, async () => {
+    resetParallelReflexState();
+    const sessionId = 'robot-face-dwell-hysteresis-session';
+    setEnvironmentBridgeEnabled(true);
+    const observation = {
+      ...buildFixtureObservation(sessionId),
+      capabilities: {
+        ...buildFixtureObservation(sessionId).capabilities,
+        expressionLibrary: [
+          { name: 'neutral', label: 'Neutral' },
+          { name: 'happy', label: 'Happy' },
+          { name: 'curious', label: 'Curious' },
+          { name: 'thinking', label: 'Thinking' },
+          { name: 'surprised', label: 'Surprised' },
+        ],
+      },
+    };
+    recordEnvironmentObservation(observation as any);
+
+    const noopModulation: ObjectiveModulationOutput = {
+      action: 'maintain',
+      confidence: 0.9,
+      targetTokenIndex: null,
+      targetObjectiveId: null,
+      targetExecutionId: null,
+      cueEntityIndex: null,
+      deltaSummary: null,
+    };
+    const t0 = 1_760_002_000_000;
+    const dispatchedFaces: Array<{ tickMs: number; expression: string }> = [];
+
+    // 1. Rapid 200 ms A -> B -> A -> B oscillation (`surprised <-> curious`) across 2.4s (12 ticks)
+    for (let tick = 0; tick < 12; tick += 1) {
+      const tickMs = t0 + tick * 200;
+      const expr = tick % 2 === 0 ? 'surprised' : 'curious';
+      const personFlicker = tick % 3 === 1 ? undefined : 'Greg'; // even 1-frame SFace dropout must not reset dwell!
+      const res = await executeParallelReflexAndModulation({
+        username,
+        sessionId,
+        parallelReflex: {
+          faceExpression: expr,
+          faceConfidence: 0.52,
+          fastSocialSpeech: 'silent',
+          speechConfidence: 0,
+          targetEntityIndex: personFlicker ? 0 : null,
+          targetPersonName: personFlicker ?? null,
+          motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+        },
+        objectiveModulation: noopModulation,
+        stateTokens: buildStateTokens({ sessionId, moving: false, personName: personFlicker }),
+        nowMs: tickMs,
+        enqueueWork: async input => {
+          dispatchedFaces.push({ tickMs, expression: String((input.input as any)?.expression ?? '') });
+          return manager.enqueue(input);
+        },
+      });
+      if (tick === 0) {
+        assert.equal(res.faceDispatched, true, 'Initial surprised expression at t=0 must dispatch');
+        assert.equal(res.mappedExpression, 'surprised');
+      } else if (expr === 'surprised') {
+        assert.equal(res.faceDispatched, false);
+        assert.equal(res.faceSkippedReason, 'deduplicated_within_window');
+      } else {
+        assert.equal(res.faceDispatched, false, `200ms oscillation to curious at +${tick * 200}ms must be suppressed`);
+        assert.equal(res.faceSkippedReason, 'min_dwell_cooldown');
+      }
+    }
+    assert.equal(dispatchedFaces.length, 1, '12 oscillating 5 Hz ticks within 2.5s dwell must emit exactly 1 face command');
+
+    // 2. After 2.5s dwell (+2600 ms), marginal low-confidence boundary jitter (0.52 -> 0.56 < 0.52 + 0.12) is blocked by hysteresis
+    const marginalShift = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      parallelReflex: {
+        faceExpression: 'curious',
+        faceConfidence: 0.56,
+        fastSocialSpeech: 'silent',
+        speechConfidence: 0,
+        targetEntityIndex: 0,
+        targetPersonName: 'Greg',
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: noopModulation,
+      stateTokens: buildStateTokens({ sessionId, moving: false, personName: 'Greg' }),
+      nowMs: t0 + 2_600,
+      enqueueWork: async input => {
+        dispatchedFaces.push({ tickMs: t0 + 2_600, expression: String((input.input as any)?.expression ?? '') });
+        return manager.enqueue(input);
+      },
+    });
+    assert.equal(marginalShift.faceDispatched, false);
+    assert.equal(marginalShift.faceSkippedReason, 'confidence_hysteresis');
+    assert.equal(dispatchedFaces.length, 1);
+
+    // 3. Confident expression shift (0.86 >= 0.65) after 2.5s dwell dispatches cleanly
+    const confidentShift = await executeParallelReflexAndModulation({
+      username,
+      sessionId,
+      parallelReflex: {
+        faceExpression: 'curious',
+        faceConfidence: 0.86,
+        fastSocialSpeech: 'silent',
+        speechConfidence: 0,
+        targetEntityIndex: 0,
+        targetPersonName: 'Greg',
+        motionModulation: { speedScale: 1, glanceBearingDeg: 0, attentiveYield: false },
+      },
+      objectiveModulation: noopModulation,
+      stateTokens: buildStateTokens({ sessionId, moving: false, personName: 'Greg' }),
+      nowMs: t0 + 2_800,
+      enqueueWork: async input => {
+        dispatchedFaces.push({ tickMs: t0 + 2_800, expression: String((input.input as any)?.expression ?? '') });
+        return manager.enqueue(input);
+      },
+    });
+    assert.equal(confidentShift.faceDispatched, true);
+    assert.equal(confidentShift.mappedExpression, 'curious');
+    assert.equal(dispatchedFaces.length, 2);
+  });
+});

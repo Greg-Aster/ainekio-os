@@ -90,6 +90,7 @@ export function trackLocomotionProgress(
   nowMs = Date.now(),
   initial?: EnvironmentLocomotionMeasurement,
   gait?: EnvironmentAction['gait'],
+  actuationStartedAtMs?: number,
 ): { tracker?: LocomotionStallTracker; stalledReason?: string } {
   let remaining: number
   let epsilon: number
@@ -208,7 +209,12 @@ export function trackLocomotionProgress(
     return { tracker: previous }
   }
   const parsedSampleMs = Date.parse(String(source?.observedAt ?? ''))
-  const sampleMs = Number.isFinite(parsedSampleMs) ? parsedSampleMs : nowMs
+  const rawSampleMs = Number.isFinite(parsedSampleMs) ? parsedSampleMs : nowMs
+  const hasActuationFloor = typeof actuationStartedAtMs === 'number' && Number.isFinite(actuationStartedAtMs)
+  const sampleMs = hasActuationFloor ? Math.max(rawSampleMs, actuationStartedAtMs) : rawSampleMs
+  const effectivePreviousStartedAtMs = previous
+    ? (hasActuationFloor ? Math.max(previous.startedAtMs, actuationStartedAtMs) : previous.startedAtMs)
+    : sampleMs
 
   if (yawDeflectionDeg !== null && Math.abs(yawDeflectionDeg) > MAX_STRAIGHT_WALK_YAW_DEFLECTION_DEG) {
     const sign = yawDeflectionDeg >= 0 ? '+' : ''
@@ -219,7 +225,7 @@ export function trackLocomotionProgress(
         bestRemaining: previous ? Math.min(previous.bestRemaining, remaining) : remaining,
         lastSampleKey: sampleKey,
         stalledSamples: (previous?.stalledSamples ?? 0) + 1,
-        startedAtMs: previous?.startedAtMs ?? sampleMs,
+        startedAtMs: effectivePreviousStartedAtMs,
         ...anchorFields,
       },
       stalledReason: `Locomotion halted: uncommanded yaw deflection of ${sign}${yawDeflectionDeg.toFixed(1)}° exceeded ${MAX_STRAIGHT_WALK_YAW_DEFLECTION_DEG}° straight-walk limit (obstructed or externally moved${clearanceNote})`,
@@ -242,10 +248,10 @@ export function trackLocomotionProgress(
     bestRemaining: allowProgressReset ? Math.min(previous.bestRemaining, remaining) : previous.bestRemaining,
     lastSampleKey: sampleKey,
     stalledSamples,
-    startedAtMs: previous.startedAtMs,
+    startedAtMs: effectivePreviousStartedAtMs,
     ...anchorFields,
   }
-  const elapsedMs = Math.max(nowMs, sampleMs) - previous.startedAtMs
+  const elapsedMs = Math.max(nowMs, sampleMs) - effectivePreviousStartedAtMs
   if (stalledSamples >= 4 && elapsedMs >= 3_500) {
     const stalledJoints = (measurement.yaw as Record<string, any> | undefined)?.imu?.joint_feedback?.stalled_joints
     const jointNote = typeof stalledJoints === 'number' && stalledJoints !== 0 ? `; stalledJointsMask=${stalledJoints}` : ''

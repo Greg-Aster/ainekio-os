@@ -675,6 +675,7 @@ export async function handleEnvironmentBridgeObservation(
       graphQueued: Boolean(published.workId),
       acknowledged: true,
       workId: published.workId,
+      ...(published.executionId ? { executionId: published.executionId } : {}),
     });
   } catch (error) {
     if (error instanceof ExecutionConflictError && !isInternalError(error)) {

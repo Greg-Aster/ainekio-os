@@ -42,6 +42,9 @@ import type {
 } from '../subconscious-governor/types.js';
 
 export const DEFAULT_FACE_EXPRESSION_DEDUP_WINDOW_MS = 15_000;
+export const DEFAULT_FACE_EXPRESSION_MIN_DWELL_MS = 2_500;
+export const DEFAULT_FACE_EXPRESSION_HYSTERESIS_MARGIN = 0.12;
+export const DEFAULT_FACE_EXPRESSION_CONFIDENT_SWITCH_FLOOR = 0.65;
 export const DEFAULT_PER_PERSON_GREETING_COOLDOWN_MS = 180_000;
 export const DEFAULT_GENERAL_REFLEX_SPEECH_COOLDOWN_MS = 25_000;
 export const DEFAULT_STEER_DEDUP_WINDOW_MS = 8_000;
@@ -83,6 +86,8 @@ export const REFLEX_CONVERSATION_SYSTEM_PROMPT =
 
 export interface ParallelReflexCooldownConfig {
   faceExpressionDedupWindowMs?: number;
+  faceExpressionMinDwellMs?: number;
+  faceExpressionHysteresisMargin?: number;
   perPersonGreetingCooldownMs?: number;
   generalReflexSpeechCooldownMs?: number;
   steerDedupWindowMs?: number;
@@ -144,6 +149,9 @@ export interface ParallelReflexExecutionResult {
 
 interface SessionFaceRecord {
   expression: string;
+  confidence: number;
+  personName: string | null;
+  recentPersons: ReadonlySet<string>;
   sentAtMs: number;
 }
 
@@ -705,6 +713,8 @@ export async function executeParallelReflexAndModulation(
     ?? (needsFaceModulation && sessionId ? resolveAdvertisedExpressions(sessionId, nowMs) : undefined);
 
   const faceDedupWindowMs = params.cooldowns?.faceExpressionDedupWindowMs ?? DEFAULT_FACE_EXPRESSION_DEDUP_WINDOW_MS;
+  const faceMinDwellMs = params.cooldowns?.faceExpressionMinDwellMs ?? DEFAULT_FACE_EXPRESSION_MIN_DWELL_MS;
+  const faceHysteresisMargin = params.cooldowns?.faceExpressionHysteresisMargin ?? DEFAULT_FACE_EXPRESSION_HYSTERESIS_MARGIN;
   const perPersonGreetingCooldownMs = params.cooldowns?.perPersonGreetingCooldownMs ?? DEFAULT_PER_PERSON_GREETING_COOLDOWN_MS;
   const generalSpeechCooldownMs = params.cooldowns?.generalReflexSpeechCooldownMs ?? DEFAULT_GENERAL_REFLEX_SPEECH_COOLDOWN_MS;
   const steerDedupWindowMs = params.cooldowns?.steerDedupWindowMs ?? DEFAULT_STEER_DEDUP_WINDOW_MS;
@@ -777,10 +787,38 @@ export async function executeParallelReflexAndModulation(
     if (params.stateTokens && !params.stateTokens.bodyAndCompute.connected) {
       return { dispatched: false, mapped, workItemId: null, skippedReason: 'body_disconnected' };
     }
+    const faceConfidence = Number.isFinite(params.parallelReflex.faceConfidence)
+      ? Math.max(0, Math.min(1, params.parallelReflex.faceConfidence))
+      : 0;
     const sessionKey = `${username}:${sessionId}`;
     const prev = lastFaceBySession.get(sessionKey);
-    if (prev && prev.expression === mapped && nowMs - prev.sentAtMs < faceDedupWindowMs) {
-      return { dispatched: false, mapped, workItemId: null, skippedReason: 'deduplicated_within_window' };
+    if (prev) {
+      const elapsedMs = nowMs - prev.sentAtMs;
+      if (prev.expression === mapped && elapsedMs >= 0 && elapsedMs < faceDedupWindowMs) {
+        return { dispatched: false, mapped, workItemId: null, skippedReason: 'deduplicated_within_window' };
+      }
+      if (prev.expression !== mapped) {
+        const newNamedPersonArrival = Boolean(
+          targetPersonName
+          && (prev.personName ?? '') !== targetPersonName
+          && !prev.recentPersons.has(targetPersonName),
+        );
+        if (!newNamedPersonArrival && elapsedMs >= 0 && elapsedMs < faceMinDwellMs) {
+          return { dispatched: false, mapped, workItemId: null, skippedReason: 'min_dwell_cooldown' };
+        }
+        if (
+          !newNamedPersonArrival
+          && elapsedMs >= 0
+          && elapsedMs < faceDedupWindowMs
+          && faceConfidence < DEFAULT_FACE_EXPRESSION_CONFIDENT_SWITCH_FLOOR
+          && faceConfidence < Math.min(
+            DEFAULT_FACE_EXPRESSION_CONFIDENT_SWITCH_FLOOR,
+            prev.confidence + faceHysteresisMargin,
+          )
+        ) {
+          return { dispatched: false, mapped, workItemId: null, skippedReason: 'confidence_hysteresis' };
+        }
+      }
     }
     const prepared = prepareEnvironmentCommand(
       { type: 'faceExpression', expression: mapped, sessionId },
@@ -792,7 +830,19 @@ export async function executeParallelReflexAndModulation(
       },
     );
     const queued = await enqueueWork({ ...prepared, priority: 'high' });
-    lastFaceBySession.set(sessionKey, { expression: mapped, sentAtMs: nowMs });
+    const nextRecentPersons = new Set<string>(
+      prev && nowMs - prev.sentAtMs >= 0 && nowMs - prev.sentAtMs < faceMinDwellMs
+        ? prev.recentPersons
+        : [],
+    );
+    if (targetPersonName) nextRecentPersons.add(targetPersonName);
+    lastFaceBySession.set(sessionKey, {
+      expression: mapped,
+      confidence: faceConfidence,
+      personName: targetPersonName,
+      recentPersons: nextRecentPersons,
+      sentAtMs: nowMs,
+    });
     return { dispatched: true, mapped, workItemId: queued.id };
   };
 

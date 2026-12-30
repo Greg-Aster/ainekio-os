@@ -116,6 +116,8 @@ export interface ActiveTaskState {
   motionId?: string
   action?: Partial<EnvironmentAction>
   accepted?: boolean
+  coarticulationGated?: boolean
+  actuationStartedAtMs?: number
   snapshotId?: string
   identificationEffectId?: string
   visionEffectId?: string

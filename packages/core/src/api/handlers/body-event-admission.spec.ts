@@ -966,3 +966,287 @@ test('stale historical 2026-12-22 outbox replay + JPEG cannot overwrite newer 20
   assert.equal((getLatestEnvironmentObservation(sessionId)?.state?.activeMovementUpdates as any)?.gatewayInstance, '439fcabe')
   assert.equal(getLatestEnvironmentVisual(sessionId)?.id, 'current-2026-12-29-frame', 'Stale 2026-12-22 JPEG must not overwrite current visual')
 })
+
+test('Slice 2A: single-session Environment Mode mutual exclusion supersedes active autonomy on physical body_event, folds non-disruptive wake into active human turn, and suppresses concurrent autonomy admission', async () => {
+  const { openExecutionStore } = await import('../../durable-execution/storage.js')
+  const { publishEnvironmentObservation, setEnvironmentBridgeEnabled } = await import('../../environment-interface/store.js')
+  const { readForegroundMindState } = await import('../../subconscious-governor/foreground-mind.js')
+
+  setEnvironmentBridgeEnabled(true)
+  const manager = getQueueManager()
+  const sessionId = 'ainekio-01'
+  const robotId = 'ainekio-p4-e6ebe5'
+  const def = {
+    graphId: 'Environment Mode',
+    graphHash: 'v-slice2a-mutex',
+    runtimeVersion: 'v1',
+    checkpointSchemaVersion: 1,
+    nodeVersions: { embodied_tool_wait: '1.0.0', environment_event_request: '1.0.0' },
+  }
+
+  // 1. Every durable physical body_event (`wake`, `tipped`, `rapid_movement`, `servo_stall`) arriving mid-autonomy
+  // supersedes the active autonomy execution cleanly instead of running two concurrent Environment Mode executions.
+  for (const kind of ['wake', 'tipped', 'rapid_movement', 'servo_stall'] as const) {
+    for (const t of manager.getAllTasks()) {
+      if (['queued', 'leased', 'waiting'].includes(t.state)) manager.cancel(t.id, 'test cleanup')
+    }
+
+    const store = openExecutionStore('fixture')
+    let autonomyExecId = ''
+    try {
+      const entered = store.enter(
+        'fixture',
+        def,
+        `slice2a-autonomy-${kind}-${Date.now()}`,
+        {
+          graph: { id: 'Environment Mode', name: 'Environment Mode', version: '1', cognitiveMode: 'environment', nodes: [], edges: [] } as any,
+          context: {
+            username: 'fixture',
+            sessionId,
+            cognitiveMode: 'environment',
+            origin: 'autonomy',
+            autonomy: true,
+            environmentObservation: {
+              sessionId,
+              environmentId: 'ainekio',
+              adapter: 'ainekio-gateway',
+              timestamp: new Date().toISOString(),
+              capabilities: { actions: ['move', 'stop'] },
+              state: { body: { robotId, authenticated: true } },
+            },
+            robotOperatorContext: {
+              sessionId,
+              robotObserver: { cycleId: `cyc-${kind}`, step: 1, triggerSource: 'autonomy', requestedBy: 'robot-autonomy-controller' },
+            },
+          },
+        },
+      )
+      autonomyExecId = entered.executionId
+      store.db.transaction(() => store.commitTransition(
+        autonomyExecId,
+        `cp-${kind}`,
+        {
+          transitionId: `tr-obj-${kind}`,
+          status: 'waiting',
+          task: {
+            objectiveId: `obj-auto-${kind}`,
+            executionId: autonomyExecId,
+            objective: `Autonomous exploration before ${kind}`,
+            completionCriteria: 'Explore north studio sector',
+            instruction: `Autonomous exploration before ${kind}`,
+            source: 'autonomy',
+            decision: {
+              outcome: 'act',
+              reason: 'Exploring studio',
+              objectiveComplete: false,
+              continuationPolicy: 'bounded',
+            },
+            selectedAction: null,
+            actionId: '',
+            actionStatus: 'running',
+            feedback: null,
+            baselineFrame: null,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      ))()
+    } finally {
+      store.close()
+    }
+
+    const queuedControllerTask = manager.enqueue({
+      type: 'generic',
+      handler: 'workflow.robot-autonomy-controller',
+      resource: 'local-llm',
+      source: 'autonomy',
+      username: 'fixture',
+      input: { agentId: 'robot-autonomy-controller' },
+    })
+
+    const res = await handleEnvironmentBridgeObservation({
+      body: {
+        id: `obs-slice2a-${kind}`,
+        sessionId,
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        timestamp: new Date().toISOString(),
+        capabilities: { actions: ['move', 'stop', 'requestMotion'] },
+        metadata: { perceptionEvent: 'body_event' },
+        state: {
+          adapterConnected: true,
+          body: { robotId, authenticated: true },
+          bodyEvent: {
+            name: 'body_event',
+            event_id: `ev-slice2a-${kind}`,
+            robot_id: robotId,
+            epoch: 3,
+            data: { kind },
+          },
+        },
+      },
+      headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+    } as any, () => 'fixture')
+
+    assert.equal(res.status, 200)
+    assert.equal((res.data as any).graphQueued, true, `Expected ${kind} body_event to enqueue cleanly`)
+    const bodyEventWorkId = (res.data as any).workId
+    assert.ok(bodyEventWorkId)
+
+    const checkStore = openExecutionStore('fixture')
+    try {
+      assert.equal(
+        checkStore.get(autonomyExecId).status,
+        'cancelled',
+        `Active autonomy execution must be cancelled before ${kind} body_event starts`,
+      )
+    } finally {
+      checkStore.close()
+    }
+    assert.equal(
+      manager.getTask(queuedControllerTask.id)?.state,
+      'cancelled',
+      `Queued robot-autonomy-controller task must be cancelled on ${kind} body_event`,
+    )
+    const fg = readForegroundMindState('fixture')
+    assert.equal(fg.parkedObjectiveSummary?.objective, `Autonomous exploration before ${kind}`)
+
+    // While the body_event turn is queued on ainekio-01, low-priority autonomy admission is suppressed
+    const suppressedAutonomy = publishEnvironmentObservation(
+      {
+        id: `obs-suppressed-auto-${kind}`,
+        sessionId,
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        timestamp: new Date().toISOString(),
+        capabilities: { actions: ['move', 'stop'] },
+        metadata: {
+          robotObserver: { cycleId: `cyc-sup-${kind}`, step: 1, triggerSource: 'autonomy', requestedBy: 'robot-autonomy-controller' },
+        },
+        state: { body: { robotId, authenticated: true } },
+      } as any,
+      { username: 'fixture', graph: 'environment' },
+    )
+    assert.equal(suppressedAutonomy.workId, '', 'Low-priority autonomy observation must not queue alongside active/queued session turn')
+
+    manager.cancel(bodyEventWorkId, 'cleanup after iteration')
+  }
+
+  // 2. Human voice input preempts an active body_event execution cleanly
+  const storeBody = openExecutionStore('fixture')
+  let activeBodyExecId = ''
+  try {
+    const entered = storeBody.enter(
+      'fixture',
+      def,
+      `slice2a-body-exec-${Date.now()}`,
+      {
+        graph: { id: 'Environment Mode', name: 'Environment Mode', version: '1', cognitiveMode: 'environment', nodes: [], edges: [] } as any,
+        context: {
+          username: 'fixture',
+          sessionId,
+          cognitiveMode: 'environment',
+          origin: 'body_event',
+          environmentObservation: {
+            sessionId,
+            environmentId: 'ainekio',
+            adapter: 'ainekio-gateway',
+            timestamp: new Date().toISOString(),
+            capabilities: { actions: ['stop'] },
+            metadata: { perceptionEvent: 'body_event' },
+            state: {
+              body: { robotId, authenticated: true },
+              bodyEvent: { name: 'body_event', event_id: 'ev-active-wake', data: { kind: 'wake' } },
+            },
+          },
+        },
+      },
+    )
+    activeBodyExecId = entered.executionId
+  } finally {
+    storeBody.close()
+  }
+
+  const humanTs = new Date().toISOString()
+  const humanPreemptRes = await handleEnvironmentBridgeObservation({
+    body: {
+      id: 'obs-human-preempts-body',
+      sessionId,
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      timestamp: humanTs,
+      capabilities: { actions: ['stop', 'move'] },
+      metadata: { perceptionEvent: 'audio_utterance', audioUtteranceId: 'utt-slice2a-human' },
+      text: [{ id: 'utt-slice2a-human', source: 'player', text: 'Hey Ainekio, come here!', timestamp: humanTs, channel: 'microphone' }],
+      state: { body: { robotId, authenticated: true } },
+    },
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+  assert.equal(humanPreemptRes.status, 200)
+  assert.equal((humanPreemptRes.data as any).graphQueued, true)
+
+  const storeAfterHuman = openExecutionStore('fixture')
+  let activeHumanExecId = ''
+  try {
+    assert.equal(storeAfterHuman.get(activeBodyExecId).status, 'cancelled', 'Human turn must preempt active body_event execution')
+    // Seed an active human execution to verify non-disruptive wake folds in rather than spawning a 2nd execution
+    const humanEntered = storeAfterHuman.enter(
+      'fixture',
+      def,
+      `slice2a-human-active-${Date.now()}`,
+      {
+        graph: { id: 'Environment Mode', name: 'Environment Mode', version: '1', cognitiveMode: 'environment', nodes: [], edges: [] } as any,
+        context: {
+          username: 'fixture',
+          sessionId,
+          cognitiveMode: 'environment',
+          origin: 'human',
+          userMessage: 'Hey Ainekio, come here!',
+          environmentObservation: {
+            sessionId,
+            environmentId: 'ainekio',
+            adapter: 'ainekio-gateway',
+            timestamp: humanTs,
+            capabilities: { actions: ['stop', 'move'] },
+            state: { body: { robotId, authenticated: true } },
+          },
+        },
+      },
+    )
+    activeHumanExecId = humanEntered.executionId
+  } finally {
+    storeAfterHuman.close()
+  }
+  manager.cancel((humanPreemptRes.data as any).workId, 'human execution now running')
+
+  const wakeDuringHumanRes = await handleEnvironmentBridgeObservation({
+    body: {
+      id: 'obs-wake-during-human',
+      sessionId,
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      timestamp: new Date().toISOString(),
+      capabilities: { actions: ['stop'] },
+      metadata: { perceptionEvent: 'body_event' },
+      state: {
+        adapterConnected: true,
+        body: { robotId, authenticated: true },
+        bodyEvent: { name: 'body_event', event_id: 'ev-wake-fold-human', robot_id: robotId, epoch: 4, data: { kind: 'wake' } },
+      },
+    },
+    headers: { authorization: 'Bearer fixture-token', 'x-metahuman-environment-graph': 'environment' },
+  } as any, () => 'fixture')
+
+  assert.equal(wakeDuringHumanRes.status, 200)
+  assert.equal((wakeDuringHumanRes.data as any).graphQueued, false, 'Wake arriving during active human turn must fold instead of spawning 2nd execution')
+  assert.equal((wakeDuringHumanRes.data as any).executionId, activeHumanExecId)
+
+  const verifyFoldStore = openExecutionStore('fixture')
+  try {
+    const foldedEvent = verifyFoldStore.findEvent(activeHumanExecId, 'body-event:ev-wake-fold-human')
+    assert.ok(foldedEvent, 'Expected folded body_event on active human execution')
+    assert.equal(foldedEvent?.kind, 'body_event')
+    verifyFoldStore.cancel(activeHumanExecId, { eventId: 'cleanup-human', kind: 'user_cancelled', payload: { reason: 'test cleanup' } })
+  } finally {
+    verifyFoldStore.close()
+  }
+})

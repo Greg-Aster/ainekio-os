@@ -333,22 +333,6 @@ export function planEmbodiedToolStepCoarticulation(params: {
       if (kind === 'face_expression' || kind === 'posture' || kind === 'freestyle_gesture') {
         pendingExpressive.push({ index: idx, kind });
       }
-    } else if (!entry.parsed.error && entry.toolName === 'move_body') {
-      const mode = typeof entry.parsed.args.mode === 'string' ? entry.parsed.args.mode : '';
-      if ((mode === 'walk' || mode === 'relative_turn' || mode === 'approach') && (speechBeats.length > 0 || runningLast)) {
-        const moveBeatIndex = allocateBeatIndex();
-        const moveUtteranceId = `${executionId}:step:${params.stepCount}:beat:${moveBeatIndex}`;
-        coarticulationByIndex.set(idx, {
-          utteranceId: moveUtteranceId,
-          executionId,
-          beatIndex: moveBeatIndex,
-          ...(runningLast ? { afterUtteranceId: runningLast } : {}),
-          syncOn: 'immediate',
-          armTimeoutMs: 0,
-          sustainFaceUntilSpeechEnd: false,
-        });
-        runningLast = moveUtteranceId;
-      }
     }
     const beatText = outwardSpeechByIndex.get(idx);
     if (beatText !== undefined) {

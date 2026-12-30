@@ -689,7 +689,7 @@ test('ordered multi-beat coarticulation pairs posture/face with speechBeats, que
   assert.equal(dispatches[0].payload.input.coarticulation.sustainFaceUntilSpeechEnd, false)
 })
 
-test('non-terminal assistant.content promotes in literal token order ahead of trailing motion, pre-registers coarticulation expect/cancel, and propagates cross-step barriers to posture and move_body', async () => {
+test('non-terminal assistant.content promotes in literal token order ahead of trailing motion, pre-registers coarticulation expect/cancel, and propagates cross-step barriers to posture while keeping closed-loop move_body concurrent', async () => {
   const {
     recordEnvironmentObservation,
     setEnvironmentBridgeEnabled,
@@ -855,7 +855,7 @@ test('non-terminal assistant.content promotes in literal token order ahead of tr
     assert.equal(step2Wait.finalReply, lincolnSpeech)
     assert.equal(step2Wait.deliveryContext?.environmentConversationMetadata?.progressUpdate, true)
 
-    // Step 3: Cross-step `move_body` inherits `afterUtteranceId: step2Wait.loopState.lastConversationUtteranceId`!
+    // Step 3: Closed-loop `move_body` is a concurrent locomotion channel and MUST NOT chain behind `afterUtteranceId`!
     const step3MoveDisp = await embodiedToolDispatchNode.execute(
       {
         loopState: step2Wait.loopState,
@@ -877,15 +877,7 @@ test('non-terminal assistant.content promotes in literal token order ahead of tr
     )
     const moveProgramStep = step3MoveDisp.dispatchState.pendingItems[0]?.activeTaskProgram?.steps[0]
     assert.equal(moveProgramStep?.kind, 'action')
-    assert.deepEqual((moveProgramStep as any).action.coarticulation, {
-      utteranceId: 'exec-lincoln-order:step:3:beat:0',
-      executionId: 'exec-lincoln-order',
-      beatIndex: 0,
-      afterUtteranceId: 'exec-lincoln-order:step:2:beat:1',
-      syncOn: 'immediate',
-      armTimeoutMs: 0,
-      sustainFaceUntilSpeechEnd: false,
-    })
+    assert.equal((moveProgramStep as any).action.coarticulation, undefined)
 
     // Step 3b (from step2Wait): Terminal `complete_or_park_objective` with `speak_final: "Both arms up — salute complete!"`
     // delivers ONLY the closing line (never prepended before Lincoln speech, never duplicating Lincoln speech!)

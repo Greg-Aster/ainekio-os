@@ -8,6 +8,7 @@ import type { ResourceLaneId } from '../queue/types.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import { contentHash } from '../durable-execution/store.js';
 import { ExecutionConflictError, type NewExecutionEvent } from '../durable-execution/types.js';
+import { reconcileSessionEnvironmentMutualExclusion } from './session-execution-mutex.js';
 import type {
   EnvironmentAction, EnvironmentActionContext, EnvironmentActionType, EnvironmentBridgeState,
   EnvironmentBridgeSummary, EnvironmentObservation, EnvironmentSessionState, EnvironmentVisualFrame,
@@ -475,10 +476,18 @@ export function publishEnvironmentObservation(
     }
     return { summary: recorded.summary, workId: '' };
   }
-  const observerTriggerSource = isRecord(bridgeObservation.metadata?.robotObserver)
-    ? bridgeObservation.metadata.robotObserver.triggerSource
-    : undefined;
+  const rawObserver = isRecord(bridgeObservation.metadata?.robotObserver) ? bridgeObservation.metadata.robotObserver
+    : isRecord(observation.metadata?.robotObserver) ? observation.metadata.robotObserver
+    : isRecord(actionContext?.robotObserver) ? actionContext.robotObserver : null;
+  const observerTriggerSource = rawObserver?.triggerSource;
   const isHumanVoiceTurn = Boolean(hasUserInput && observerTriggerSource !== 'autonomy');
+  const mutexOutcome = reconcileSessionEnvironmentMutualExclusion(
+    bridgeObservation, options.username, isHumanVoiceTurn, observerTriggerSource,
+  );
+  if (!mutexOutcome.allowEnqueue) {
+    return { summary: recorded.summary, workId: '',
+      ...(mutexOutcome.absorbedExecutionId ? { executionId: mutexOutcome.absorbedExecutionId } : {}) };
+  }
   const work = enqueueCoordinatorTask({
     type: 'environment_observation',
     handler: 'environment.observation',

@@ -1003,3 +1003,287 @@ test('C16: pre-motion locomotion reached settles final step as done=true without
   assert.equal(waited.continue, false)
   assert.equal(waited.state.done, true)
 })
+
+test('Slice 2A: concurrent speak_aloud (8-11s) + move_body(walk/relative_turn) omits afterUtteranceId barrier, suppresses pre-actuation walk_update spam, and measures stall elapsed time strictly after wire actuation', async () => {
+  const { embodiedToolDispatchNode } = await import('../nodes/environment/embodied-tool-dispatch.node.js')
+  const { environmentActiveTaskStepNode, environmentActiveTaskWaitNode } = await import('../nodes/environment/active-task.node.js')
+
+  const sessionId = 'ainekio-concurrent-speech-walk'
+  const baseMs = Date.now() - 12_000
+  const makeObs = (offsetMs: number, yMetres: number, frameCounter: number): EnvironmentObservation => ({
+    adapter: 'ainekio-gateway',
+    environmentId: 'fixture-room',
+    sessionId,
+    timestamp: new Date(baseMs + offsetMs).toISOString(),
+    capabilities: {
+      actions: ['move', 'stop', 'requestMotion', 'faceExpression'],
+      expressionLibrary: [{ name: 'happy', label: 'Happy' }],
+      visual: true,
+      movement: true,
+    },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, cameraReady: true, motionAvailable: true, speakerReady: true, robotId: 'ainekio-p4-e6ebe5' },
+      gateway: { robots: { 'ainekio-p4-e6ebe5': { epoch: 2, connection_state: 'online', body_command_sequence: 10 } } },
+      activeMovementUpdates: {
+        version: 1,
+        available: true,
+        gatewayInstance: 'gw-slice2a',
+        robotId: 'ainekio-p4-e6ebe5',
+        epoch: 2,
+        maxValidityMs: 2000,
+        maxInFlight: 1,
+        controls: ['speed', 'stride', 'rate', 'forward', 'turn'],
+      },
+      locomotionMeasurement: {
+        position: {
+          available: true,
+          source: 'calibrated-ground-plane',
+          robotId: 'ainekio-p4-e6ebe5',
+          referenceId: 'ref-slice2a',
+          xMetres: 0,
+          yMetres,
+          headingDegrees: 90,
+          uncertaintyMetres: 0.03,
+          frameCounter,
+          frameId: `f-${frameCounter}`,
+          observedAt: new Date(baseMs + offsetMs).toISOString(),
+          expiresAt: new Date(baseMs + offsetMs + 25_000).toISOString(),
+        } as any,
+        yaw: {
+          available: true,
+          source: 'body-imu',
+          robotId: 'ainekio-p4-e6ebe5',
+          referenceId: 'yaw-slice2a',
+          degrees: 0,
+          uncertaintyDegrees: null,
+          observedAt: new Date(baseMs + offsetMs).toISOString(),
+          expiresAt: new Date(baseMs + offsetMs + 25_000).toISOString(),
+        },
+      },
+    },
+  })
+
+  core.setEnvironmentBridgeEnabled(true)
+  const initialObs = makeObs(0, 0, 1)
+  core.recordEnvironmentObservation(initialObs)
+  const unsubSession = core.subscribeEnvironmentActions(sessionId, () => {})
+  try {
+
+  // 1. Verify speak_aloud (9-10s utterance) + move_body (walk & relative_turn) never attach afterUtteranceId barriers
+  const savedSpeechDisabled = speechDisabled
+  speechDisabled = false
+  try {
+  for (const moveArgs of [
+    { mode: 'walk', direction: 'forward', distance_m: 0.8 },
+    { mode: 'relative_turn', direction: 'left', degrees: 45 },
+  ]) {
+    const dispatched: any[] = []
+    const mockExec: any = {
+      executionId: `exec-slice2a-${moveArgs.mode}`,
+      occurrenceId: `occ-slice2a-${moveArgs.mode}`,
+      events: () => [],
+      pendingEvents: () => [],
+      waitForEvent: () => { throw new Error('unexpected wait') },
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      dispatch: (intent: any) => {
+        const effectId = `eff-${dispatched.length + 1}`
+        dispatched.push({ ...intent, effectId })
+        return { effectId }
+      },
+    }
+
+    const longSpeech = 'Now let me wander across the studio floor and take a good look at everything around the workbench while we chat together.'
+    const out = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'Walk and talk' }],
+        response: '',
+        toolCalls: [
+          {
+            id: 'tc-face',
+            type: 'function',
+            function: { name: 'control_posture_or_expression', arguments: JSON.stringify({ kind: 'face_expression', expression: 'happy' }) },
+          },
+          {
+            id: 'tc-speak',
+            type: 'function',
+            function: { name: 'speak_aloud', arguments: JSON.stringify({ text: longSpeech, mode: 'conversation' }) },
+          },
+          {
+            id: 'tc-move',
+            type: 'function',
+            function: { name: 'move_body', arguments: JSON.stringify(moveArgs) },
+          },
+        ],
+        observation: initialObs,
+        sessionId,
+        origin: 'human',
+      },
+      { username, graphExecution: mockExec } as any,
+      {},
+    )
+
+    assert.equal(out.hasConversationSpeech, true)
+    assert.equal(out.speechBeats.length, 1)
+    const faceWork = dispatched.find(d => d.kind === 'coordinator_work' && d.payload?.input?.type === 'faceExpression')
+    assert.equal(faceWork?.payload?.input?.coarticulation?.syncOn, 'speech_onset')
+    const moveItem = out.dispatchState.pendingItems.find((p: any) => p.toolName === 'move_body')
+    const moveStep = moveItem?.activeTaskProgram?.steps[0] as any
+    assert.equal(moveStep?.kind, 'action')
+    assert.equal(
+      moveStep.action.coarticulation,
+      undefined,
+      `Closed-loop move_body(${moveArgs.mode}) must execute concurrently with speech without afterUtteranceId blocking`,
+    )
+  }
+  } finally {
+    speechDisabled = savedSpeechDisabled
+  }
+
+  // 2. Verify active-task gated actuation hold: 9.5s coarticulation gate dispatches ZERO walk_update commands
+  // and NEVER triggers premature 3.6s Locomotion progress stalled self-cancellation before wire status:started
+  const gatedDispatches: any[] = []
+  const queuedEvents: any[] = []
+  const program = {
+    steps: [{
+      kind: 'action' as const,
+      action: {
+        type: 'move' as const,
+        gait: 'walk' as const,
+        direction: 'forward' as const,
+        speed: 80,
+        continuous: true,
+        durationMs: 0,
+        coarticulation: {
+          utteranceId: 'utt-gated-walk',
+          executionId: 'exec-gated-walk',
+          beatIndex: 0,
+          syncOn: 'speech_onset' as const,
+          armTimeoutMs: 900,
+          sustainFaceUntilSpeechEnd: false,
+        },
+        locomotionGoal: { kind: 'distance' as const, direction: 'forward' as const, metres: 0.8, tolerance: 0.08 },
+      },
+    }],
+  }
+  const taskDecision = {
+    outcome: 'act' as const,
+    objective: 'Walk forward 0.8m while speaking.',
+    completionCriteria: 'Walk reaches 0.8m.',
+    reason: 'Concurrent walk and speech regression.',
+    objectiveComplete: true,
+    continuationPolicy: 'bounded' as const,
+    requiredCompletionBasis: 'environment_state' as const,
+  }
+  const taskContext: any = {
+    username,
+    userId: username,
+    activeProgram: program,
+    activeTaskDecision: taskDecision,
+    activeTaskSessionId: sessionId,
+    graphExecution: {
+      executionId: 'exec-gated-walk',
+      occurrenceId: 'occ-gated-walk',
+      task: () => null,
+      recordTask: () => {},
+      recordFrames: () => {},
+      pendingEvents: () => [],
+      dispatch: (intent: any) => {
+        const effectId = `eff-gated-${gatedDispatches.length + 1}`
+        gatedDispatches.push({ ...intent, effectId })
+        return { effectId }
+      },
+      waitForEvent: () => {
+        const ev = queuedEvents.shift()
+        assert.ok(ev, 'Expected queued event for active-task wait')
+        return ev
+      },
+    },
+  }
+
+  // Step 0: dispatches depthDemand first, then walk command
+  let stepOut = await environmentActiveTaskStepNode.execute({}, taskContext, {})
+  const depthDispatch = gatedDispatches.find(d => d.payload?.input?.vision?.operation === 'depthDemand')
+  if (depthDispatch) {
+    queuedEvents.push({
+      eventId: 'ev-depth-ready',
+      kind: 'work_result',
+      payload: {
+        effectId: depthDispatch.effectId,
+        result: { state: 'completed', result: { vision: { locomotionMeasurement: initialObs.state!.locomotionMeasurement } } },
+      },
+    })
+    const waitDepth = await environmentActiveTaskWaitNode.execute({ state: stepOut.state }, taskContext, {})
+    stepOut = await environmentActiveTaskStepNode.execute({ state: waitDepth.state }, taskContext, {})
+  }
+
+  const moveDispatch = gatedDispatches.find(d => d.payload?.input?.type === 'move' && !d.payload?.input?.movementUpdate)
+  assert.ok(moveDispatch, 'Expected primary move command dispatch')
+  assert.equal(stepOut.state.coarticulationGated, true)
+
+  // Gateway sends transport-level `accepted` while still parked in `await_actuation_gate` (`coarticulationGated: true`)
+  queuedEvents.push({
+    eventId: 'ev-move-accepted-gated',
+    kind: 'action_accepted',
+    actionId: moveDispatch.actionId,
+    payload: {
+      feedback: {
+        id: 'fb-accepted-gated',
+        actionId: moveDispatch.actionId,
+        type: 'accepted',
+        message: 'accepted',
+        timestamp: new Date(baseMs + 50).toISOString(),
+        data: { command: 'move', coarticulationGated: true, actuating: false },
+      },
+    },
+  })
+  let waitOut = await environmentActiveTaskWaitNode.execute({ state: stepOut.state }, taskContext, {})
+  assert.equal(waitOut.state.accepted, true)
+  assert.equal(waitOut.state.coarticulationGated, true)
+  assert.equal(waitOut.state.actuationStartedAtMs, undefined)
+
+  // Simulate 9.5 seconds of stationary observations (8 frames at y=0) while still gated on speech
+  for (let i = 1; i <= 8; i += 1) {
+    const gatedObs = makeObs(i * 1_200, 0, i + 1)
+    core.recordEnvironmentObservation(gatedObs)
+    stepOut = await environmentActiveTaskStepNode.execute({ state: waitOut.state }, taskContext, {})
+    assert.equal(stepOut.state.locomotion?.incomplete, undefined, `Must not stall at ${i * 1.2}s while coarticulationGated`)
+    assert.equal(stepOut.state.cancellationRequestedAt, undefined)
+    const walkUpdatesWhileGated = gatedDispatches.filter(d => Boolean(d.payload?.input?.movementUpdate))
+    assert.equal(walkUpdatesWhileGated.length, 0, 'Must NOT dispatch walk_update before locomotion wire actuation starts')
+    waitOut = { state: stepOut.state, continue: true } as any
+  }
+
+  // Now wire actuation starts: Gateway emits `status` (`actuating: true`, `sequence: 11`)
+  queuedEvents.push({
+    eventId: 'status:fb-wire-started',
+    kind: 'physical_result',
+    actionId: moveDispatch.actionId,
+    payload: {
+      feedback: {
+        id: 'fb-wire-started',
+        actionId: moveDispatch.actionId,
+        type: 'status',
+        message: 'started',
+        timestamp: new Date(baseMs + 9_700).toISOString(),
+        data: { command: 'move', phase: 'started', coarticulationGated: false, actuating: true, sequence: 11 },
+      },
+    },
+  })
+  waitOut = await environmentActiveTaskWaitNode.execute({ state: stepOut.state }, taskContext, {})
+  assert.equal(waitOut.state.coarticulationGated, undefined)
+  assert.equal(typeof waitOut.state.actuationStartedAtMs, 'number')
+
+  // Immediately after wire actuation starts, walk_update steering dispatches and locomotion advances without premature stall
+  const movingObs = makeObs(10_200, 0.35, 20)
+  core.recordEnvironmentObservation(movingObs)
+  stepOut = await environmentActiveTaskStepNode.execute({ state: waitOut.state }, taskContext, {})
+  assert.equal(stepOut.state.locomotion?.incomplete, undefined)
+  const walkUpdatesAfterStart = gatedDispatches.filter(d => Boolean(d.payload?.input?.movementUpdate))
+  assert.equal(walkUpdatesAfterStart.length, 1, 'Expected walk_update once wire actuation is active')
+  } finally {
+    unsubSession()
+  }
+})

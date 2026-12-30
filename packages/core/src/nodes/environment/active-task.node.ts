@@ -103,7 +103,7 @@ function stepNeedsDepth(step: EnvironmentTaskProgram['steps'][number] | undefine
 function settleAction(state: ActiveTaskState, context: NodeExecutionContext) {
   clearDeadline(state, context)
   if (state.motionId) state.completedActionId = state.motionId
-  for (const field of ['motionId', 'action', 'accepted', 'snapshotId', 'identificationEffectId', 'identificationRequest', 'image', 'identification', 'lastIdentifiedFrame', 'finishRequestedAt', 'cancellationRequestedAt', 'stopReason', 'pendingControls', 'desiredControls', 'acknowledgedControls', 'retrySteering', 'steeringOffset', 'captureRequestedAt', 'captureCompleted', 'visionEffectId', 'targetFrameEffectId', 'targetFrameLookupAttempted', 'locomotion', 'locomotionTargetAcquired'] as const) delete state[field]
+  for (const field of ['motionId', 'action', 'accepted', 'coarticulationGated', 'actuationStartedAtMs', 'snapshotId', 'identificationEffectId', 'identificationRequest', 'image', 'identification', 'lastIdentifiedFrame', 'finishRequestedAt', 'cancellationRequestedAt', 'stopReason', 'pendingControls', 'desiredControls', 'acknowledgedControls', 'retrySteering', 'steeringOffset', 'captureRequestedAt', 'captureCompleted', 'visionEffectId', 'targetFrameEffectId', 'targetFrameLookupAttempted', 'locomotion', 'locomotionTargetAcquired'] as const) delete state[field]
   state.updateRevision = 0
 }
 
@@ -200,7 +200,8 @@ export const environmentActiveTaskNode = defineNode({
           && first.target === current.target && first.completionCriteria === current.completionCriteria
           && JSON.stringify(first.motion?.locomotionGoal) === JSON.stringify(current.motion?.locomotionGoal)
         initial = { ...(sameBehavior ? continuation.state : {}), stepIndex: 0, evidence: [], motionId: continuation.state.motionId,
-          accepted: continuation.state.accepted, action: nextMotion,
+          accepted: continuation.state.accepted, coarticulationGated: continuation.state.coarticulationGated,
+          actuationStartedAtMs: continuation.state.actuationStartedAtMs, action: nextMotion,
           updateRevision: continuation.state.updateRevision, desiredControls: continuation.state.desiredControls,
           acknowledgedControls: continuation.state.acknowledgedControls, pendingControls: continuation.state.pendingControls,
           steeringResult: continuation.state.steeringResult }
@@ -208,6 +209,8 @@ export const environmentActiveTaskNode = defineNode({
       if (!initial && continuation.state.pendingControls) initial = {
         stepIndex: 0, evidence: [], updateRevision: continuation.state.updateRevision,
         motionId: continuation.state.motionId, accepted: continuation.state.accepted,
+        coarticulationGated: continuation.state.coarticulationGated,
+        actuationStartedAtMs: continuation.state.actuationStartedAtMs,
         pendingControls: continuation.state.pendingControls, steeringResult: continuation.state.steeringResult,
         awaitingReplacement: true,
       }
@@ -474,7 +477,7 @@ export const environmentActiveTaskStepNode = defineNode({
       const encoded = JSON.stringify(controls)
       const changed = state.desiredControls !== encoded
       state.desiredControls = encoded
-      if (!state.accepted || state.cancellationRequestedAt || state.pendingControls || state.acknowledgedControls === encoded) return
+      if (!state.accepted || state.coarticulationGated || state.cancellationRequestedAt || state.pendingControls || state.acknowledgedControls === encoded) return
       const support = observation?.state?.activeMovementUpdates as Record<string, unknown> | undefined
       if (support?.version !== 1 || support.available !== true) {
         state.steeringResult = { id: `unsupported:${state.motionId}`, actionId: state.motionId, type: 'rejected',
@@ -518,7 +521,7 @@ export const environmentActiveTaskStepNode = defineNode({
         || (!state.pendingControls && !acknowledgedIsFinish && isZeroSpeedControls(state.desiredControls)
           && state.steeringResult && state.steeringResult.type !== 'completed'),
       )
-      if (state.accepted && updatesAvailable && !finishUpdateFailed && (!state.pendingControls || pendingIsFinish)) {
+      if (state.accepted && !state.coarticulationGated && updatesAvailable && !finishUpdateFailed && (!state.pendingControls || pendingIsFinish)) {
         scheduleFinishDeadline()
         updateMovement({ ...motionToStop, stride: undefined, rate: undefined, speed: 0,
           ...(observation?.capabilities.locomotion?.lateral === true ? { lateral: 0 } : {}) }, null)
@@ -794,6 +797,7 @@ export const environmentActiveTaskStepNode = defineNode({
         && measurement.target?.available === false
         && state.motionId
         && state.accepted
+        && !state.coarticulationGated
         && !state.finishRequestedAt
         && !state.locomotion?.incomplete
         && lastSeenTarget
@@ -832,8 +836,8 @@ export const environmentActiveTaskStepNode = defineNode({
       }
       const measuredSource = goal.kind === 'distance' ? measurement.position : goal.kind === 'relativeTurn' ? measurement.yaw : measurement.target
       if (!result.reason && !recoveringTargetDropout && !recoveringStartupReference && !state.finishRequestedAt && measuredSource?.expiresAt) scheduleDeadline(Date.parse(measuredSource.expiresAt))
-      const stalled = state.motionId && state.accepted && !state.finishRequestedAt && !result.reached && !result.reason && !recoveringTargetDropout && !recoveringStartupReference && !state.locomotion?.incomplete
-        ? trackLocomotionProgress(goal, result.progress, measurement, state.locomotion?.stall, nowMs, initial, requestedMotion?.gait)
+      const stalled = state.motionId && state.accepted && !state.coarticulationGated && !state.finishRequestedAt && !result.reached && !result.reason && !recoveringTargetDropout && !recoveringStartupReference && !state.locomotion?.incomplete
+        ? trackLocomotionProgress(goal, result.progress, measurement, state.locomotion?.stall, nowMs, initial, requestedMotion?.gait, state.actuationStartedAtMs)
         : { tracker: state.locomotion?.stall }
       state.locomotion = { initial, latest: measurement, reached: state.locomotion?.reached || result.reached,
         incomplete: state.locomotion?.incomplete ?? (state.locomotion?.reached ? undefined : (result.reason ?? stalled.stalledReason)),
@@ -874,7 +878,10 @@ export const environmentActiveTaskStepNode = defineNode({
     if (step.kind !== 'behavior') {
       if (!state.motionId) {
         delete state.feedback
+        delete state.actuationStartedAtMs
         if (step.kind === 'action') state.action = goal ? { ...step.action, continuous: true, durationMs: 0, ...locomotionControls } : step.action
+        if (state.action?.coarticulation) state.coarticulationGated = true
+        else delete state.coarticulationGated
         state.motionId = await send(state.action!)
         if (state.action?.type === 'captureImage') {
           state.snapshotId = state.motionId; state.captureRequestedAt = new Date().toISOString()
@@ -897,7 +904,15 @@ export const environmentActiveTaskStepNode = defineNode({
     }
     identify(goal?.kind === 'visual' ? goal.target : step.target, goal?.kind === 'visual' ? goal.completionCriteria : goal?.kind === 'follow' ? goal.endingCondition : step.completionCriteria)
     if (step.motion !== null) {
-      if (!state.motionId) { delete state.feedback; state.action = { ...step.motion, ...locomotionControls }; state.motionId = await send(state.action); state.accepted = false }
+      if (!state.motionId) {
+        delete state.feedback
+        delete state.actuationStartedAtMs
+        state.action = { ...step.motion, ...locomotionControls }
+        if (state.action.coarticulation) state.coarticulationGated = true
+        else delete state.coarticulationGated
+        state.motionId = await send(state.action)
+        state.accepted = false
+      }
       updateMovement({ ...step.motion, ...locomotionControls }, step.steering)
     }
     const frame = state.perception?.frameCounter
@@ -1046,7 +1061,20 @@ export const environmentActiveTaskWaitNode = defineNode({
         return { state, continue: true }
       }
       if (event.kind === 'action_accepted' && event.actionId === state.motionId) {
-        state.accepted = true; return { state, continue: true }
+        const acceptedFeedback = payload?.feedback as import('../../environment-interface/types.js').EnvironmentFeedback | undefined
+        const acceptedData = acceptedFeedback?.data && typeof acceptedFeedback.data === 'object'
+          ? acceptedFeedback.data as Record<string, unknown>
+          : undefined
+        state.accepted = true
+        if (acceptedData?.coarticulationGated === true || acceptedData?.actuating === false) {
+          state.coarticulationGated = true
+        } else {
+          const wasGated = state.coarticulationGated === true
+          delete state.coarticulationGated
+          state.actuationStartedAtMs ??= Date.now()
+          if (wasGated && state.locomotion) delete state.locomotion.stall
+        }
+        return { state, continue: true }
       }
       if (event.kind === 'work_result' && payload.effectId === state.targetFrameEffectId) {
         const targetGoal = (step?.kind === 'action' ? step.action : step?.kind === 'behavior' ? step.motion : null)?.locomotionGoal
@@ -1163,7 +1191,27 @@ export const environmentActiveTaskWaitNode = defineNode({
       if (event.actionId === state.motionId) {
         advanceInterpretationFence(state, feedback)
         state.feedback = feedback
-        if (feedback.type === 'accepted' || feedback.type === 'status') { state.accepted = true; return { state, continue: true } }
+        if (feedback.type === 'accepted' || feedback.type === 'status') {
+          const fbData = feedback.data && typeof feedback.data === 'object'
+            ? feedback.data as Record<string, unknown>
+            : undefined
+          state.accepted = true
+          if (fbData?.coarticulationGated === true || fbData?.actuating === false) {
+            state.coarticulationGated = true
+          } else {
+            const wasGated = state.coarticulationGated === true
+            delete state.coarticulationGated
+            state.actuationStartedAtMs ??= Date.now()
+            if (wasGated) {
+              if (state.locomotion) delete state.locomotion.stall
+              state.retrySteering = true
+              if (state.steeringResult && state.steeringResult.type !== 'completed') {
+                delete state.steeringResult
+              }
+            }
+          }
+          return { state, continue: true }
+        }
         const arrivedStopConfirmed = feedback.type === 'completed'
           || (feedback.type === 'cancelled'
             && state.stopReason === 'arrived'
@@ -1188,7 +1236,7 @@ export const environmentActiveTaskWaitNode = defineNode({
             }
             clearDeadline(state, context)
             state.completedActionId = state.motionId
-            for (const field of ['motionId', 'accepted', 'finishRequestedAt', 'cancellationRequestedAt', 'stopReason', 'pendingControls', 'desiredControls', 'acknowledgedControls', 'retrySteering'] as const) delete state[field]
+            for (const field of ['motionId', 'accepted', 'coarticulationGated', 'actuationStartedAtMs', 'finishRequestedAt', 'cancellationRequestedAt', 'stopReason', 'pendingControls', 'desiredControls', 'acknowledgedControls', 'retrySteering'] as const) delete state[field]
             state.identificationError = state.locomotion?.incomplete ?? 'Gait ended without locomotion endpoint evidence'
             state.done = true; state.objectiveComplete = false; return { state, continue: true }
           }

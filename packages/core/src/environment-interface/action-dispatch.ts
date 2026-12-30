@@ -495,7 +495,14 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
           eventId: `accepted:${feedback.id}`, kind: 'action_accepted', actionId: feedback.actionId,
           workItemId: task.id, payload: { feedback },
         });
-      } else if (feedback.type !== 'status') {
+      } else if (feedback.type === 'status') {
+        const execution = store.get(effect.executionId);
+        if (execution.cancelledAt === null && ['running', 'waiting'].includes(execution.status)
+          && !['completed', 'cancelled'].includes(effect.status) && !store.findEvent(effect.executionId, `status:${feedback.id}`)) {
+          store.deliverEvent(effect.executionId, { eventId: `status:${feedback.id}`, kind: 'physical_result',
+            actionId: feedback.actionId, workItemId: task.id, payload: { feedback, action: task.input } });
+        }
+      } else {
         const previous = store.findEvent(effect.executionId, feedback.id);
         const delivery = isRecord(feedback.data?.delivery) ? feedback.data.delivery : undefined;
         const transport = feedback.data?.producer === 'environment-bridge' && delivery !== undefined;
@@ -514,21 +521,10 @@ export function recordEnvironmentActionResult(feedback: EnvironmentFeedback): Re
             || priorFeedback.data?.producer === 'owner_confirmation'
             || priorFeedback.type === 'outcome_unknown' && priorFeedback.data?.executionEnded === true)
           ? priorResult!.eventId : undefined;
-        alreadySettledBeforeCancel = Boolean(
-          effect.status === 'completed'
-          && !previous
-          && !deliveryOnly
-          && !reconcilesEventId
-          && feedback.type === 'cancelled'
-          && priorFeedback
-          && priorFeedback.type !== 'outcome_unknown'
-          && (
-            priorFeedback.type === 'completed'
-            || priorFeedback.type === 'cancelled'
-            || Boolean(task.cancellationRequestedAt)
-            || store.get(effect.executionId).cancelledAt !== null
-          ),
-        );
+        alreadySettledBeforeCancel = Boolean(effect.status === 'completed' && !previous && !deliveryOnly && !reconcilesEventId
+          && feedback.type === 'cancelled' && priorFeedback && priorFeedback.type !== 'outcome_unknown'
+          && (priorFeedback.type === 'completed' || priorFeedback.type === 'cancelled'
+            || Boolean(task.cancellationRequestedAt) || store.get(effect.executionId).cancelledAt !== null));
         if (!alreadySettledBeforeCancel) {
           store.deliverActionResult(effect.executionId, feedback.actionId, {
             eventId: feedback.id, kind: previous?.kind ?? (deliveryOnly ? 'delivery_result' : 'physical_result'),
