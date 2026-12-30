@@ -43,6 +43,7 @@ import {
 } from '../../environment-interface/tool-loop.js';
 import { projectVlmJpegDataUrl } from '../../environment-interface/vlm-image.js';
 import type { ProviderMessage, ProviderMessageContent } from '../../providers/types.js';
+import { resolveInitialToolLoopEnableThinking } from './embodied-loop-helpers.js';
 
 const INLINE_IMAGE_DATA_URL_RE = /^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+=*$/;
 
@@ -116,7 +117,6 @@ export async function executeToolLoopContextInit(
       supportsImages: false,
       modelRole: 'autonomy',
       enableThinking: false,
-      reasoningEffort: 'low',
       frames: [],
       message: '',
       currentInstruction: '',
@@ -130,13 +130,13 @@ export async function executeToolLoopContextInit(
       },
     };
   }
-  const origin: EmbodiedTurnOrigin = inputs.origin === 'autonomy'
-    ? 'autonomy'
-    : inputs.origin === 'body_event'
-      ? 'body_event'
-      : 'human';
-  const enableThinking = true;
-  const reasoningEffort = 'low';
+  const origin: EmbodiedTurnOrigin = (inputs.isHuman === true || context.composeTarget === 'inner')
+    ? 'human'
+    : inputs.origin === 'autonomy'
+      ? 'autonomy'
+      : inputs.origin === 'body_event'
+        ? 'body_event'
+        : 'human';
   const recalled = inputs.memoryWork
     ? await resolveMemoryWork(inputs.memoryWork, context)
     : undefined;
@@ -326,6 +326,18 @@ export async function executeToolLoopContextInit(
     ? resolveToolLoopHumanChannel(observation)
     : undefined;
 
+  const resolvedBodyEvent = isRecord(inputs.event)
+    ? inputs.event
+    : (origin === 'body_event' && isRecord(observation?.state?.bodyEvent) ? observation.state.bodyEvent : null);
+  const enableThinking = resolveInitialToolLoopEnableThinking({
+    origin,
+    bodyEvent: resolvedBodyEvent,
+    activeObjective,
+    robotOperatorContext: (context as Record<string, unknown>).robotOperatorContext,
+    companionContext,
+  });
+  const reasoningEffort = enableThinking ? 'low' : undefined;
+
   const userContent = buildToolLoopInitialUserMessage({
     origin,
     speaker: resolvedSpeaker,
@@ -334,9 +346,7 @@ export async function executeToolLoopContextInit(
     observation,
     batteryVoltage: typeof inputs.batteryVoltage === 'number' ? inputs.batteryVoltage : null,
     bodyState: typeof inputs.bodyState === 'string' ? inputs.bodyState : undefined,
-    bodyEvent: isRecord(inputs.event)
-      ? inputs.event
-      : (origin === 'body_event' && isRecord(observation?.state?.bodyEvent) ? observation.state.bodyEvent : null),
+    bodyEvent: resolvedBodyEvent,
     autonomyContext,
     activeObjective,
     recentDialogue,
@@ -375,7 +385,7 @@ export async function executeToolLoopContextInit(
     supportsImages,
     modelRole,
     enableThinking,
-    reasoningEffort,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     frames: inlineBodyEventVisual ? [inlineBodyEventVisual.frame] : [],
     message: userContent,
     currentInstruction: rawInstruction,

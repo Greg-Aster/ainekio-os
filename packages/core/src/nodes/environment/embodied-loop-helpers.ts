@@ -375,3 +375,113 @@ export function isSectorMarkedBlockedInObservation(
   }
   return false;
 }
+
+const SPEECH_OR_EXPRESSION_ONLY_TOOLS = new Set([
+  'speak_aloud',
+  'control_posture_or_expression',
+  'complete_or_park_objective',
+]);
+
+function extractBodyEventKind(rawBodyEvent: unknown): string {
+  if (!isRecord(rawBodyEvent)) return '';
+  const data = isRecord(rawBodyEvent.data) ? rawBodyEvent.data : null;
+  const kind = (typeof rawBodyEvent.kind === 'string' && rawBodyEvent.kind.trim())
+    || (typeof data?.kind === 'string' && data.kind.trim())
+    || '';
+  return kind.toLowerCase();
+}
+
+/**
+ * Purposeful Reasoning Step-1 contract:
+ * - All human turns (microphone, typed web chat, or `composeTarget: "inner"`) ALWAYS
+ *   enter Step 1 with `enableThinking: false`, regardless of any open/parked objective
+ *   left over in `ExecutionStore` or `ForegroundMind` from an earlier turn.
+ * - `origin: "autonomy"` turns enter Step 1 with `enableThinking: true`.
+ * - `origin: "body_event"` turns enter Step 1 with `enableThinking: false` when idle
+ *   (including startup `wake` and idle `rapid_movement`), enabling `enableThinking: true`
+ *   only for emergency physical disruptions (`tipped`, `servo_stall`) or recovery from an
+ *   active goal interrupted by a physical body event.
+ */
+export function resolveInitialToolLoopEnableThinking(params: {
+  origin: EmbodiedTurnOrigin;
+  bodyEvent?: unknown;
+  activeObjective?: unknown;
+  robotOperatorContext?: unknown;
+  companionContext?: Record<string, unknown> | null;
+}): boolean {
+  if (params.origin === 'human') return false;
+  if (params.origin === 'autonomy') return true;
+
+  const kind = extractBodyEventKind(params.bodyEvent);
+  if (kind === 'tipped' || kind === 'servo_stall') return true;
+  if (kind === 'wake') return false;
+  if (isRecord(params.activeObjective)) return true;
+
+  const opCtx = isRecord(params.robotOperatorContext) ? params.robotOperatorContext : null;
+  if (isRecord(opCtx?.resumedObjective)) return true;
+
+  const fg = isRecord(params.companionContext?.foreground_mind)
+    ? params.companionContext!.foreground_mind
+    : null;
+  const parked = isRecord(fg?.parkedObjective) ? fg!.parkedObjective : null;
+  const parkedReason = typeof parked?.reason === 'string' ? parked.reason.trim() : '';
+  return Boolean(parkedReason && /^interrupted\b/i.test(parkedReason));
+}
+
+/**
+ * Purposeful Reasoning Step-2+ continuation contract:
+ * - If a new human goal-replacement message superseded the loop mid-flight, the new
+ *   human request enters its initial evaluation with `enableThinking: false`.
+ * - `origin: "autonomy"` multi-step goal deliberation continues with `enableThinking: true`.
+ * - On `origin: "human"` and `origin: "body_event"` turns, Step 2+ stays `enableThinking: false`
+ *   whenever the completed step only called `speak_aloud` and/or `control_posture_or_expression`
+ *   (even if an older objective summary exists in state), enabling `enableThinking: true`
+ *   only when evaluating deliberative tool receipts (`sense_environment`, `move_body`,
+ *   `delegate_*`), subconscious mid-task steering on a non-speech-only step, or an
+ *   emergency mid-step physical disruption (`tipped`, `servo_stall`).
+ */
+export function resolveStepContinuationEnableThinking(params: {
+  origin: EmbodiedTurnOrigin;
+  pendingItems: ReadonlyArray<{ toolName?: string }>;
+  lastToolCalls?: ReadonlyArray<{ function?: { name?: string } }>;
+  liveBodyEventNotices?: ReadonlyArray<{ kind?: string }>;
+  subconsciousSteerCount?: number;
+  hasActiveMultiStepObjective?: boolean;
+  goalReplacedByHuman?: boolean;
+}): boolean {
+  if (params.goalReplacedByHuman === true) return false;
+
+  const hadEmergencyLiveBodyEvent = (params.liveBodyEventNotices ?? []).some(notice => {
+    const kind = typeof notice?.kind === 'string' ? notice.kind.trim().toLowerCase() : '';
+    return kind === 'tipped' || kind === 'servo_stall';
+  });
+  if (hadEmergencyLiveBodyEvent) return true;
+
+  const executedToolNames = new Set<string>();
+  for (const item of params.pendingItems) {
+    if (typeof item?.toolName === 'string' && item.toolName.trim()) {
+      executedToolNames.add(item.toolName.trim());
+    }
+  }
+  for (const call of params.lastToolCalls ?? []) {
+    const name = call?.function?.name;
+    if (typeof name === 'string' && name.trim()) {
+      executedToolNames.add(name.trim());
+    }
+  }
+
+  const invokedDeliberativeTool = [...executedToolNames].some(
+    name => !SPEECH_OR_EXPRESSION_ONLY_TOOLS.has(name),
+  );
+  if (invokedDeliberativeTool) return true;
+
+  const speechOrExpressionOnlyStep = executedToolNames.size > 0
+    && [...executedToolNames].every(name => SPEECH_OR_EXPRESSION_ONLY_TOOLS.has(name));
+  if (speechOrExpressionOnlyStep) {
+    return params.origin === 'autonomy' && params.hasActiveMultiStepObjective === true;
+  }
+
+  return params.origin === 'autonomy'
+    || (params.subconsciousSteerCount ?? 0) > 0
+    || params.hasActiveMultiStepObjective === true;
+}

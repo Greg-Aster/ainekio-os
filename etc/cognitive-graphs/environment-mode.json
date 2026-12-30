@@ -112,7 +112,7 @@
             "messages"
           ]
         },
-        "comment": "Direct KV-cached native 6-tool loop across iterations 1..N. Runs with uniform enableThinking=true and reasoningEffort='low' across human, body_event, and autonomy turns (bounded by llama-server reasoning-budget) so token-0 KV cache stays intact across turn transitions."
+        "comment": "Direct KV-cached native 6-tool loop across iterations 1..N under Purposeful Reasoning (enableThinking=false for Step 1 human turns, idle body_event turns, and Step 2+ speech/expression-only continuations; enableThinking=true with reasoningEffort='low' and untruncated reasoning-budget=-1 for autonomy deliberation, emergency/interrupted-goal body_event recovery, and Step 2+ sense_environment/move_body/delegate_operator/multi-step objective evaluation)."
       }
     },
     {

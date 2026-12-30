@@ -469,7 +469,9 @@ export async function callLlamaCpp(
   })
   const lora = options.lora !== undefined ? wireLora.map(({ id, scale }) => ({ id, scale })) : undefined
   const hasTools = Array.isArray(options.tools) && options.tools.length > 0
-  const enableThinking = options.enableThinking ?? config.enableThinking
+  const enableThinking = typeof options.enableThinking === 'boolean'
+    ? options.enableThinking
+    : config.enableThinking === true
   const reasoningEffort = enableThinking
     && typeof options.reasoningEffort === 'string'
     && options.reasoningEffort.trim()
@@ -499,7 +501,7 @@ export async function callLlamaCpp(
         ...(options.repeatPenalty !== undefined ? { repeat_penalty: options.repeatPenalty } : {}),
         ...(options.seed !== undefined ? { seed: options.seed } : {}),
         chat_template_kwargs: {
-          enable_thinking: enableThinking,
+          enable_thinking: enableThinking === true,
           ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
         },
         // Do not combine response_format JSON schema with native tools; let llama-server's

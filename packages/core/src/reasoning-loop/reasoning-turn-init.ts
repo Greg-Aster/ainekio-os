@@ -273,8 +273,10 @@ export async function initializeReasoningTurn(params: InitTurnParams): Promise<R
     );
     messages = Array.isArray(initOut.loopMessages) ? initOut.loopMessages : [];
     modelRole = origin === 'autonomy' ? 'autonomy' : (capabilities.model.role || initOut.modelRole || 'persona');
-    enableThinking = Boolean(initOut.enableThinking || capabilities.model.enableThinkingDefault);
-    reasoningEffort = typeof initOut.reasoningEffort === 'string' && initOut.reasoningEffort.trim()
+    enableThinking = typeof initOut.enableThinking === 'boolean'
+      ? initOut.enableThinking
+      : capabilities.model.enableThinkingDefault;
+    reasoningEffort = enableThinking && typeof initOut.reasoningEffort === 'string' && initOut.reasoningEffort.trim()
       ? initOut.reasoningEffort.trim()
       : undefined;
     supportsImages = initOut.supportsImages === true;

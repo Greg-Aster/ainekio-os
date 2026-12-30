@@ -189,6 +189,7 @@ import {
   applyObstructedSectorsToSpatialCuriosity,
   normalizeSectorList,
   projectSpatialCuriosityWithLoopState,
+  resolveStepContinuationEnableThinking,
   sectorFromHeadingDeg,
   type EmbodiedDispatchStateWithObstructions,
   type EmbodiedLoopStateWithObstructions,
@@ -2369,16 +2370,30 @@ export const embodiedToolWaitNode = defineNode({
 
     // 6. Terminal vs. Continue decision (NO Gate-3 maxSteps cap!)
     const isInnerCompose = context.composeTarget === 'inner';
-    const nextEnableThinking = Boolean(state.enableThinking);
-    const nextReasoningEffort = typeof state.reasoningEffort === 'string' && state.reasoningEffort.trim()
+    const inProgressPrev = typeof execution?.task === 'function' ? execution.task() : null;
+    const hasActiveMultiStepObjective = Boolean(
+      resumedObjective
+      || (inProgressPrev && !inProgressPrev.decision?.objectiveComplete),
+    );
+    const nextEnableThinking = resolveStepContinuationEnableThinking({
+      origin: state.origin,
+      pendingItems: state.pendingItems,
+      lastToolCalls: state.lastToolCalls,
+      liveBodyEventNotices,
+      subconsciousSteerCount: subconsciousSteerNotices.length,
+      hasActiveMultiStepObjective,
+      goalReplacedByHuman: goalReplacingSteering.length > 0 && !cancelledByUser,
+    });
+    const resolvedEffort = typeof state.reasoningEffort === 'string' && state.reasoningEffort.trim()
       ? state.reasoningEffort.trim()
-      : undefined;
+      : 'low';
+    const nextReasoningEffort = nextEnableThinking ? resolvedEffort : undefined;
+    const portReasoningEffort = nextEnableThinking ? resolvedEffort : '';
     const inReplyTo = state.userMessageEntry?.role === 'user' && isRecord(state.userMessageEntry.meta)
       ? state.userMessageEntry.meta.idempotencyKey
       : undefined;
     const isTerminal = Boolean(terminal);
     if (!isTerminal) {
-      const inProgressPrev = typeof execution?.task === 'function' ? execution.task() : null;
       if (execution && typeof execution.recordTask === 'function' && (resumedObjective || inProgressPrev)) {
         const now = new Date().toISOString();
         const resolvedObjectiveText = inProgressPrev?.desireId
@@ -2519,7 +2534,7 @@ export const embodiedToolWaitNode = defineNode({
         messages: nextMessages,
         loopState: nextLoopState,
         enableThinking: nextEnableThinking,
-        reasoningEffort: nextReasoningEffort,
+        reasoningEffort: portReasoningEffort,
         hasMoreSteps: true,
         done: false,
         hasFinalReply: hasMidLoopReply,
@@ -2745,7 +2760,7 @@ export const embodiedToolWaitNode = defineNode({
       messages: nextMessages,
       loopState: null,
       enableThinking: nextEnableThinking,
-      reasoningEffort: nextReasoningEffort,
+      reasoningEffort: portReasoningEffort,
       hasMoreSteps: false,
       done: true,
       hasFinalReply,

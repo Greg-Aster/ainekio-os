@@ -1,5 +1,18 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+
+const specRepoRoot = path.resolve(import.meta.dirname, '../../../../..');
+const tmpSpecRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-ctx-tool-loop-init-spec-'));
+process.env.METAHUMAN_ROOT = tmpSpecRoot;
+fs.mkdirSync(path.join(tmpSpecRoot, 'etc'), { recursive: true });
+fs.cpSync(path.join(specRepoRoot, 'etc/cognitive-graphs'), path.join(tmpSpecRoot, 'etc/cognitive-graphs'), { recursive: true });
+for (const name of ['agents.json', 'services.json', 'models.json']) {
+  fs.copyFileSync(path.join(specRepoRoot, 'etc', name), path.join(tmpSpecRoot, 'etc', name));
+}
+after(() => { fs.rmSync(tmpSpecRoot, { recursive: true, force: true }); });
 
 const { executeToolLoopContextInit } = await import('./context-tool-loop-init.js');
 
@@ -322,4 +335,385 @@ test('buildToolLoopDialoguePrefixMessages preserves physical body_event wake tur
     { role: 'user', content: '[Body event: servo_stall]' },
     { role: 'assistant', content: 'Stall 1' },
   ]);
+});
+
+test('Purposeful Reasoning Step 1: human and idle body_event turns stay enableThinking=false (even with open objectives), while autonomy and emergency/interrupted-goal body_event turns enable thinking with token-0 system invariance', async () => {
+  const baseObs = {
+    id: 'obs-pr-1',
+    sessionId: 'ainekio-01',
+    environmentId: 'ainekio',
+    timestamp: '2026-12-29T18:50:00.000Z',
+    capabilities: { actions: ['move', 'stop', 'requestMotion', 'faceExpression'] },
+    state: {
+      body: { robotId: 'ainekio-p4-e6ebe5', authenticated: true, simulated: false },
+    },
+  };
+
+  // 1. Interactive human turn -> enableThinking=false even when an open objective exists on graphExecution
+  const humanWithOpenTask = await executeToolLoopContextInit(
+    {
+      origin: 'human',
+      instruction: "My partner April's grandmother just died, so say something nice.",
+      observation: baseObs,
+    },
+    {
+      sessionId: 'ainekio-01',
+      currentTime: '2026-12-29T18:50:01.000Z',
+      graphExecution: {
+        task: () => ({
+          objectiveId: 'open-wake-obj',
+          objective: 'Wake startup check',
+          decision: { outcome: 'continue', reason: 'open', objectiveComplete: false },
+        }),
+      } as any,
+    },
+  );
+  assert.equal(humanWithOpenTask.enableThinking, false);
+  assert.equal(humanWithOpenTask.reasoningEffort, undefined);
+  assert.equal(humanWithOpenTask.context.enableThinking, false);
+  assert.equal(humanWithOpenTask.context.reasoningEffort, undefined);
+
+  // 2. Idle body_event turns (wake, idle rapid_movement without interrupted goal) -> enableThinking=false
+  const wakeTurn = await executeToolLoopContextInit(
+    {
+      origin: 'body_event',
+      instruction: 'Body startup wake event received.',
+      observation: baseObs,
+      event: { name: 'body_event', data: { kind: 'wake', reason: 'boot' } },
+    },
+    {
+      sessionId: 'ainekio-01',
+      currentTime: '2026-12-29T18:50:02.000Z',
+    },
+  );
+  assert.equal(wakeTurn.enableThinking, false);
+  assert.equal(wakeTurn.reasoningEffort, undefined);
+
+  const idleBumpTurn = await executeToolLoopContextInit(
+    {
+      origin: 'body_event',
+      instruction: 'Physical body event received (rapid_movement).',
+      observation: baseObs,
+      event: { name: 'body_event', data: { kind: 'rapid_movement' } },
+    },
+    {
+      sessionId: 'ainekio-01',
+      currentTime: '2026-12-29T18:50:03.000Z',
+    },
+  );
+  assert.equal(idleBumpTurn.enableThinking, false);
+  assert.equal(idleBumpTurn.reasoningEffort, undefined);
+
+  // 3. Emergency body_event (tipped, servo_stall) and interrupted active-goal body_event -> enableThinking=true, reasoningEffort='low'
+  const emergencyTipped = await executeToolLoopContextInit(
+    {
+      origin: 'body_event',
+      instruction: 'Physical body event received (tipped).',
+      observation: baseObs,
+      event: { name: 'body_event', data: { kind: 'tipped' } },
+    },
+    {
+      sessionId: 'ainekio-01',
+      currentTime: '2026-12-29T18:50:04.000Z',
+    },
+  );
+  assert.equal(emergencyTipped.enableThinking, true);
+  assert.equal(emergencyTipped.reasoningEffort, 'low');
+
+  const interruptedGoalBump = await executeToolLoopContextInit(
+    {
+      origin: 'body_event',
+      instruction: 'Physical body event received (rapid_movement).',
+      observation: baseObs,
+      event: { name: 'body_event', data: { kind: 'rapid_movement' } },
+    },
+    {
+      sessionId: 'ainekio-01',
+      currentTime: '2026-12-29T18:50:05.000Z',
+      graphExecution: {
+        task: () => ({
+          objectiveId: 'walk-goal-1',
+          objective: 'Walk toward the doorway',
+          decision: { outcome: 'continue', reason: 'walking', objectiveComplete: false },
+        }),
+      } as any,
+    },
+  );
+  assert.equal(interruptedGoalBump.enableThinking, true);
+  assert.equal(interruptedGoalBump.reasoningEffort, 'low');
+
+  // 4. Autonomy turn -> enableThinking=true, reasoningEffort='low'
+  const autonomyTurn = await executeToolLoopContextInit(
+    {
+      origin: 'autonomy',
+      instruction: 'Explore open room sector.',
+      observation: baseObs,
+    },
+    {
+      sessionId: 'ainekio-01',
+      currentTime: '2026-12-29T18:50:06.000Z',
+    },
+  );
+  assert.equal(autonomyTurn.enableThinking, true);
+  assert.equal(autonomyTurn.reasoningEffort, 'low');
+
+  // 5. Token-0 system prompt stays byte-identical across false <-> true transitions
+  assert.equal(humanWithOpenTask.loopMessages[0].content, autonomyTurn.loopMessages[0].content);
+  assert.equal(wakeTurn.loopMessages[0].content, emergencyTipped.loopMessages[0].content);
+});
+
+test('06:43-06:44 PM live regression: wake -> spoken/typed/inner human condolence turn sends chat_template_kwargs.enable_thinking=false and hadThinking=false across Step 1 and Step 2 even with open/parked objectives and static enableThinking=true', async () => {
+  const fs = await import('node:fs');
+  const http = await import('node:http');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js');
+  const { executionDefinition } = await import('../../durable-execution/graph-contract.js');
+  const { ExecutionStore } = await import('../../durable-execution/store.js');
+  const { executeGraph } = await import('../../graph-executor.js');
+  const { saveBackendConfig, loadBackendConfig } = await import('../../llm-backend.js');
+  const { setAuditEnabled } = await import('../../audit.js');
+  const { createUser } = await import('../../users.js');
+  const { eventBus } = await import('../../infrastructure/event-bus/client.js');
+  eventBus.disconnect();
+  const {
+    recordEnvironmentObservation,
+    setEnvironmentBridgeEnabled,
+    subscribeEnvironmentActions,
+  } = await import('../../environment-interface/store.js');
+  const { nodeExecutors } = await import('../../nodes/index.js');
+
+  const wireRequests: Array<{ chat_template_kwargs: Record<string, unknown>; lastRole: string }> = [];
+  let scriptedChoices: Array<Record<string, unknown>> = [];
+  let choiceCursor = 0;
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/chat/completions') {
+        const parsed = JSON.parse(body);
+        wireRequests.push({
+          chat_template_kwargs: parsed.chat_template_kwargs,
+          lastRole: String(parsed.messages?.at(-1)?.role ?? ''),
+        });
+        const nextMsg = scriptedChoices[choiceCursor++] ?? { content: 'Done.' };
+        res.end(JSON.stringify({
+          model: 'qwen4-35b-a3b',
+          choices: [{ message: nextMsg, finish_reason: Array.isArray((nextMsg as any).tool_calls) ? 'tool_calls' : 'stop' }],
+          usage: { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144 },
+          timings: { cache_n: 100, prompt_n: 20, predicted_n: 24 },
+        }));
+        return;
+      }
+      if (req.url?.startsWith('/v1/models')) {
+        res.end(JSON.stringify({ data: [{ id: 'qwen4-35b-a3b', aliases: ['qwen4-35b-a3b'] }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    })();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as { port: number }).port;
+
+  const prevBackend = loadBackendConfig();
+  const backendCfgPath = path.join(tmpSpecRoot, 'etc', 'llm-backend.json');
+  const prevBackendRaw = fs.existsSync(backendCfgPath) ? fs.readFileSync(backendCfgPath, 'utf8') : null;
+  const auditDir = path.join(tmpSpecRoot, 'logs', 'audit');
+  fs.rmSync(auditDir, { recursive: true, force: true });
+  fs.mkdirSync(auditDir, { recursive: true });
+  const originals = new Map<string, (...args: any[]) => Promise<any>>();
+  let unsub: () => void = () => {};
+
+  try {
+    createUser('wire-reg-fixture', 'fixture-password', 'owner');
+    const userEtcDir = path.join(tmpSpecRoot, 'profiles', 'wire-reg-fixture', 'etc');
+    fs.mkdirSync(userEtcDir, { recursive: true });
+    const baseModels = JSON.parse(fs.readFileSync(path.join(specRepoRoot, 'etc', 'models.json'), 'utf8'));
+    for (const entry of Object.values(baseModels.models ?? {}) as Array<Record<string, unknown>>) {
+      if (entry && typeof entry === 'object' && entry.provider === 'ollama') {
+        entry.provider = 'llama-cpp';
+        entry.model = 'qwen4-35b-a3b';
+      }
+    }
+    fs.writeFileSync(path.join(userEtcDir, 'models.json'), JSON.stringify(baseModels, null, 2), 'utf8');
+    const rawGraph = JSON.parse(fs.readFileSync(path.join(specRepoRoot, 'etc/cognitive-graphs/environment-mode.json'), 'utf8'));
+    // Even if static properties.enableThinking were flipped to true in a saved graph, dynamic false must win on Step 1 & Step 2.
+    const graphWithStaticTrue = structuredClone(rawGraph);
+    const rmNode = graphWithStaticTrue.nodes.find((n: any) => n.id === 'reasoning-model');
+    rmNode.data.properties.enableThinking = true;
+    rmNode.data.properties.reasoningEffort = 'low';
+    const envGraph = validateSvelteFlowGraph(graphWithStaticTrue);
+
+    const obs = {
+      id: 'obs-condolence-1',
+      environmentId: 'ainekio',
+      adapter: 'ainekio-gateway',
+      sessionId: 'ainekio-01',
+      timestamp: '2026-12-30T02:44:05.000Z',
+      capabilities: { actions: ['faceExpression', 'requestMotion', 'stop', 'move', 'captureImage', 'sendText'] },
+      text: [{ id: 'mic-1', source: 'player', text: "My partner April's grandmother just died, so say something nice about it, her.", channel: 'microphone', timestamp: '2026-12-30T02:44:05.000Z' }],
+      state: { adapterConnected: true, body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', cameraReady: true, motionAvailable: true } },
+    };
+    setEnvironmentBridgeEnabled(true);
+    recordEnvironmentObservation(obs as any);
+
+    unsub = subscribeEnvironmentActions('ainekio-01', () => {});
+    const replacements: Record<string, (...args: any[]) => Promise<any>> = {
+      environment_bridge_input: async () => ({ observation: obs, sessionId: 'ainekio-01', isTriggeringObservation: false }),
+      conversation_history: async () => ({ history: [] }),
+      inner_dialogue_buffer: async (inputs: any) => ({ saved: true, persisted: true, entries: inputs.entries ?? [], passthrough: inputs.passthrough }),
+      inner_dialogue_saver: async (inputs: any) => ({ saved: true, savedCount: Array.isArray(inputs.entries) ? inputs.entries.length : 0 }),
+      tts: async () => ({ queued: true, itemId: 'tts-reg-1', delivery: { accepted: true, route: 'robot' } }),
+      workflow_call: async () => ({ executed: true }),
+      robot_status_out: async () => ({ persisted: true }),
+    };
+    for (const [k, fn] of Object.entries(replacements)) {
+      const existing = nodeExecutors.get(k);
+      if (existing) originals.set(k, existing);
+      nodeExecutors.set(k, fn);
+    }
+
+    saveBackendConfig({
+      ...prevBackend,
+      activeBackend: 'llama-cpp',
+      preferredLocalBackend: 'llama-cpp',
+      llamaCpp: { ...prevBackend.llamaCpp, endpoint: `http://127.0.0.1:${port}`, model: 'qwen4-35b-a3b', enableThinking: true, capabilities: ['text', 'image'] },
+    });
+    setAuditEnabled(true);
+
+    const runTwoStepTurn = async (turnContext: Record<string, any>, seedOpenObjective: boolean) => {
+      const beforeIdx = wireRequests.length;
+      choiceCursor = 0;
+      scriptedChoices = [
+        {
+          content: '',
+          reasoning_content: '',
+          tool_calls: [
+            { id: 'call_face_1', type: 'function', function: { name: 'control_posture_or_expression', arguments: '{"kind":"face_expression","expression":"love"}' } },
+            { id: 'call_say_1', type: 'function', function: { name: 'speak_aloud', arguments: '{"text":"Her warmth lives on through April and everyone she loved.","mode":"conversation"}' } },
+          ],
+        },
+        {
+          content: '',
+          reasoning_content: '',
+          tool_calls: [
+            { id: 'call_done_2', type: 'function', function: { name: 'complete_or_park_objective', arguments: '{"status":"completed","summary":"Offered warm condolence."}' } },
+          ],
+        },
+      ];
+      const store = new ExecutionStore(':memory:');
+      const def = executionDefinition(envGraph);
+      const rec = store.create('wire-reg-fixture', def);
+      let lease = store.claim(rec.executionId, def);
+      if (seedOpenObjective) {
+        const seededTask = {
+          objectiveId: 'stale-open-wake-goal',
+          executionId: rec.executionId,
+          objective: 'Earlier unfinished wake/autonomy objective',
+          completionCriteria: 'Still open in state',
+          instruction: 'Earlier wake check',
+          source: 'autonomy',
+          decision: { outcome: 'continue', reason: 'open', objectiveComplete: false },
+          selectedAction: null,
+          actionId: '',
+          actionStatus: 'active',
+          feedback: null,
+          baselineFrame: null,
+          updatedAt: '2026-12-30T02:43:30.000Z',
+        };
+        store.stmt('INSERT OR REPLACE INTO execution_task VALUES (?, ?, ?)').run(
+          rec.executionId,
+          'cp-seed',
+          store.encodeDocument(rec.executionId, seededTask),
+        );
+      }
+      try {
+        let state = await executeGraph(envGraph, {
+          username: 'wire-reg-fixture',
+          cognitiveMode: 'environment',
+          sessionId: 'ainekio-01',
+          currentTime: '2026-12-30T02:44:06.000Z',
+          ...turnContext,
+        }, undefined, undefined, { store, lease });
+        if (state.status === 'waiting') {
+          const outbox = store.pendingDispatches().filter(d => d.executionId === rec.executionId);
+          for (const eff of outbox) {
+            const aid = eff.actionId || (eff.payload as any)?.input?.id;
+            if (aid) {
+              const ev = store.appendEvent(rec.executionId, {
+                eventId: `ev-${aid}`,
+                kind: 'physical_result',
+                actionId: aid,
+                payload: { feedback: { id: `fb-${aid}`, actionId: aid, type: 'completed', message: 'done', timestamp: '2026-12-30T02:44:07.000Z' } },
+              });
+              state = await executeGraph(envGraph, {}, undefined, undefined, { store, lease, resumeEventId: ev.eventId });
+            }
+          }
+        }
+        assert.equal(state.status, 'completed', state.error?.stack);
+        return wireRequests.slice(beforeIdx);
+      } finally {
+        store.close();
+      }
+    };
+
+    // 1. 06:43 PM wake turn (idle body_event) -> Step 1 + Step 2 both send enable_thinking: false
+    const wakeWire = await runTwoStepTurn({
+      origin: 'body_event',
+      userMessage: '',
+      environmentObservation: { ...obs, text: undefined, state: { ...obs.state, bodyEvent: { name: 'body_event', data: { kind: 'wake', reason: 'boot' } } } },
+    }, false);
+    assert.deepEqual(wakeWire.map(r => r.chat_template_kwargs), [{ enable_thinking: false }, { enable_thinking: false }]);
+
+    // 2. 06:44 PM spoken microphone human condolence turn WITH open objective in ExecutionStore & resumedObjective -> Step 1 + Step 2 both send enable_thinking: false
+    const spokenHumanWire = await runTwoStepTurn({
+      userMessage: "My partner April's grandmother just died, so say something nice about it, her.",
+      environmentObservation: obs,
+      robotOperatorContext: { resumedObjective: { objectiveId: 'parked-1', objective: 'Old parked wake objective' } },
+    }, true);
+    assert.deepEqual(spokenHumanWire, [
+      { chat_template_kwargs: { enable_thinking: false }, lastRole: 'user' },
+      { chat_template_kwargs: { enable_thinking: false }, lastRole: 'tool' },
+    ]);
+
+    // 3. Typed chat UI (`origin: "persona-chat"`) and `composeTarget: "inner"` -> Step 1 + Step 2 both send enable_thinking: false
+    const typedChatWire = await runTwoStepTurn({
+      origin: 'persona-chat',
+      userMessage: "My partner April's grandmother just died, so say something nice about it, her.",
+      environmentObservation: { ...obs, text: undefined },
+    }, true);
+    assert.deepEqual(typedChatWire.map(r => r.chat_template_kwargs), [{ enable_thinking: false }, { enable_thinking: false }]);
+
+    const innerComposeWire = await runTwoStepTurn({
+      composeTarget: 'inner',
+      userMessage: "Thinking quietly about April's grandmother.",
+      environmentObservation: { ...obs, text: undefined },
+    }, true);
+    assert.deepEqual(innerComposeWire.map(r => r.chat_template_kwargs), [{ enable_thinking: false }, { enable_thinking: false }]);
+
+    const auditEntries = fs.readdirSync(auditDir)
+      .filter((f: string) => f.endsWith('.ndjson'))
+      .flatMap((f: string) => fs.readFileSync(path.join(auditDir, f), 'utf8').trim().split('\n'))
+      .filter(Boolean)
+      .map((line: string) => JSON.parse(line))
+      .filter((e: any) => e.event === 'llm_call');
+    assert.equal(auditEntries.length, 8);
+    assert.ok(auditEntries.every((e: any) => e.details.hadThinking === false && e.details.thinkingLength === 0));
+  } finally {
+    setAuditEnabled(false);
+    for (const [k, fn] of originals) nodeExecutors.set(k, fn);
+    unsub();
+    setEnvironmentBridgeEnabled(false);
+    server.closeAllConnections?.();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    if (prevBackendRaw !== null) {
+      fs.writeFileSync(backendCfgPath, prevBackendRaw, 'utf8');
+    } else {
+      fs.rmSync(backendCfgPath, { force: true });
+    }
+    eventBus.disconnect();
+  }
 });

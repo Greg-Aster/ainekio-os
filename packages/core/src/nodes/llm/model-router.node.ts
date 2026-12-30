@@ -56,12 +56,18 @@ export const ModelRouterNode: NodeDefinition = defineNode({
       : (typeof properties?.cachePrompt === 'boolean' ? properties.cachePrompt : undefined);
     const enableThinking = typeof inputs.enableThinking === 'boolean'
       ? inputs.enableThinking
-      : properties?.enableThinking === true;
-    const reasoningEffort = typeof inputs.reasoningEffort === 'string' && inputs.reasoningEffort.trim()
-      ? inputs.reasoningEffort.trim()
-      : (typeof properties?.reasoningEffort === 'string' && properties.reasoningEffort.trim()
-        ? properties.reasoningEffort.trim()
-        : undefined);
+      : (inputs.enableThinking === 'true'
+          ? true
+          : inputs.enableThinking === 'false'
+            ? false
+            : properties?.enableThinking === true);
+    const reasoningEffort = enableThinking
+      ? (typeof inputs.reasoningEffort === 'string' && inputs.reasoningEffort.trim()
+        ? inputs.reasoningEffort.trim()
+        : (typeof properties?.reasoningEffort === 'string' && properties.reasoningEffort.trim()
+          ? properties.reasoningEffort.trim()
+          : undefined))
+      : undefined;
 
     const invokeModel = () => callLLM({
       role,
