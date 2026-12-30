@@ -140,14 +140,18 @@ owner-confirmed and non-negotiable:
      accumulate in rolling buffers (`conversation`, `inner`, `robot`) and
      persistent episodic memory (`memory/episodic/`). Prompt injection stays
      active (`includePersonaSummary: true`) while Sleep organizes and curates
-     memories until `minimumTrainableSamples` (with an independent held-out
-     evaluation split) is reached.
+     memories until `minimumTrainableSamples` (`>= 1500` curated samples, with an
+     independent held-out evaluation split and behavioral tool-loop evaluation
+     cases) is reached.
    - **Stage 3 — First Persona LoRA Graduation & Prompt-Injection Handoff (`lora_graduated`):**
-     Once `trainableSamples >= minimumTrainableSamples`, Sleep's
+     Once `trainableSamples >= minimumTrainableSamples` (`>= 1500`), Sleep's
      `train-personalization` stage trains a `Qwen4-35B-A3B` GGUF Persona LoRA
      (`adapter.gguf`, 4-bit QLoRA fit via `train_unsloth.py`, exported to `F16`
-     GGUF; `Qwen3.5-9B` supported on single-GPU fallback hosts) and verifies its
-     independent held-out evaluation gate (`candidateLoss <= baselineLoss`).
+     GGUF; `Qwen3.5-9B` supported on single-GPU fallback hosts) and verifies both
+     its independent held-out loss gate (`candidateLoss <= baselineLoss`) and a
+     mandatory non-empty behavioral tool-loop evaluation suite (`behavioralCases`
+     in [`training-automation.ts`](../../packages/core/src/training-automation.ts);
+     see [Staged Persona LoRA and Sleep evolution](MODELS_AND_LEARNING.md#staged-persona-lora-and-sleep-evolution)).
      Activating it on the `persona` role automatically turns persona prompt
      injection **OFF** (`globalSettings.includePersonaSummary: false`), suppressing
      `persona_prompt`, `activePersona`, and `PersonaLoaderNode` formatted text
@@ -180,8 +184,8 @@ owner-confirmed and non-negotiable:
         removed, bounded by `llama-server` `reasoning-budget = 256` with
         `--no-reasoning-preserve`), capped at `<= 25%` of
         `conversation-buffer-inner.json`, and excluded from cross-turn
-        `recent_inner_dialogue` replay, `SubconsciousCore` `streamMemories`, and
-        `ForegroundMindState.activeInnerThread`.
+        `recent_inner_dialogue` replay, `SubconsciousCore` `streamMemories`,
+        `ForegroundMindState.activeInnerThread`, and Persona LoRA SFT curation.
      2. *Continuity-bearing deliberate inner life:* First-person companion inner
         monologue (`speak_aloud(mode: "inner")`, `composeTarget === "inner"`
         companion replies, tool-free `origin === "autonomy"` thoughts, and
@@ -293,7 +297,7 @@ owner-confirmed and non-negotiable:
      coordinating parallel reflexive/social responses alongside deliberative
      objectives on a **learned watchful companion duty-cycle** (`5 Hz` CPU
      awareness with `0%` GPU idle rest between bounded System-2 episodes — never
-     pegging the GPU with nonstop back-to-back 9B loops). Full Auto separates
+     pegging the GPU with nonstop back-to-back 35B loops). Full Auto separates
      two operational regimes:
      - **Awake Embodied Companion Autonomy (`bodyConnected: true`, outside sleep):**
        Driven at `5 Hz` on CPU by `SubconsciousCore` over continuous `dt`-scaled
@@ -310,8 +314,8 @@ owner-confirmed and non-negotiable:
        lightweight inner life** (`curiosity` outward conversational questions,
        `inner-curiosity` self-directed wondering, `daydreamer` brief waking
        daydreams, `train-of-thought`, `reflector`, and `mood`).
-     - **Sleep & Offline Downtime Consolidation (`sleep-workflow.ts` Stage 6
-       `run-desire-agent` & Stage 7 `dream`, or `bodyConnected: false` /
+     - **Sleep & Offline Downtime Consolidation (`sleep-workflow.ts` Stage 8
+       `run-desire-agent` & Stage 9 `dream`, or `bodyConnected: false` /
        `sleepWindowActive: true` downtime):** Sole automatic home for
        **Long-Horizon Desire Generation, Nurturing, and Planning** (`desire-agent`
        over `nascent`, `evaluating`, `pending`, `planning`, `reviewing` desires
@@ -350,7 +354,7 @@ owner-confirmed and non-negotiable:
         review. Automatic synthesis, nurturing, and planning (`desire-agent` over
         `nascent`, `evaluating`, `pending`, `planning`, `reviewing` desires or
         `0`-desire synthesis) run exclusively during **Sleep & Offline Downtime
-        Consolidation** (`sleep-workflow.ts` Stage 6 `run-desire-agent`, or
+        Consolidation** (`sleep-workflow.ts` Stage 8 `run-desire-agent`, or
         `bodyConnected: false` / `sleepWindowActive: true` downtime) or manual
         invocation — never triggered on awake embodied startup. During awake
         connected-body presence, unapproved desire cue resonance is noted passively

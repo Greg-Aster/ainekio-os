@@ -8,9 +8,9 @@ executor and the web editor.
 | Graph file | Purpose and primary owner |
 | --- | --- |
 | `dual-mode.json` | Unified interactive chat graph serving `dual`, `agent`, and `emulation` modes plus structured card replies (`response-pipeline`), with LLM `slim_triage`, conditional `memory_router`, conditional `big_brother_tool_request`, `model_router` (`persona`), and shared outward delivery (`conversation_buffer`, `memory_capture`, `stream_writer`, `tts`, `environment_send_text`). |
-| `environment-mode.json` | Unified 14-node single-model embodied companion graph for human turns, all physical body events (`wake`, `rapid_movement`, `tipped`, `servo_stall`, and custom body events; `origin: "body_event"`), and embodied autonomous intentions (`origin: "autonomy"`): `Turn Input`, `Robot State`, `Conversation History` (`includeInnerDialogue: true`), `Loop Context Init` (entering directly without `0.8B` pre-triage or `0.8B` 1-shot lanes, wiring `modelRole: persona \| autonomy` for dynamic `Qwen4-35B-A3B` Persona + `tool-loop` LoRA co-loading, `enableThinking: false` on interactive human iteration 1 and `true` on `body_event` / `autonomy`, and inline `observation.visual` projection on `body_event` turns), `Embodied Reasoning Loop`, `Embodied Tool Dispatch`, `Conversation TTS Output` (`tts-out`), `Inner Dialogue Buffer`, `Inner Dialogue Memory Saver`, `Speak Thoughts Aloud (Dev) TTS Output` (`tts-thinking-out`), `Embodied Tool Wait`, `Deliver Final Reply`, `Conversation Image Output` (`image-out`), and single-owner `Robot Status Out`. |
+| `environment-mode.json` | Unified 14-node single-model embodied companion graph for human turns, all physical body events (`wake`, `rapid_movement`, `tipped`, `servo_stall`, and custom body events; `origin: "body_event"`), and embodied autonomous intentions (`origin: "autonomy"`): `Turn Input`, `Robot State`, `Conversation History` (`includeInnerDialogue: true`), `Loop Context Init` (entering directly without `0.8B` pre-triage or `0.8B` 1-shot lanes, wiring `modelRole: persona \| autonomy` for dynamic `Qwen4-35B-A3B` Persona + `tool-loop` LoRA co-loading, uniform `enableThinking: true` with `reasoningEffort: "low"` bounded by `reasoning-budget = 256` across `human`, `body_event`, and `autonomy` turns, and inline `observation.visual` projection on `body_event` turns), `Embodied Reasoning Loop`, `Embodied Tool Dispatch`, `Conversation TTS Output` (`tts-out`), `Inner Dialogue Buffer`, `Inner Dialogue Memory Saver`, `Speak Thoughts Aloud (Dev) TTS Output` (`tts-thinking-out`, ordered ahead of `tts-out` via a `data: { "kind": "control" }` FIFO edge), `Embodied Tool Wait`, `Deliver Final Reply`, `Conversation Image Output` (`image-out`), and single-owner `Robot Status Out`. |
 | `environment-conversation-mode.json` | Shared outward delivery subgraph owning Conversation/Terminal Buffer, long-term Memory Saver, Body Control text stream, Stream Writer, and conditional standalone `TTS Output` (skipped when parent `environment-mode.json` already spoke). |
-| `robot-autonomy-controller-mode.json` | 11-node `5 Hz` `SubconsciousCore` neural governor controller (`usesLLM: false`) shared by `Semi` (`[0, 100]` continuous drive integration triggering at `100%`) and `Full` (5 parallel output heads governing drives, non-blocking social reflexes, objective park/steer/resume, desire cue resonance, and System-2 escalation): loads inputs, observation, task catalog, active/cue-recalled desires, recent conversation, and recent inner dialogue through `salience_governor` → `active_operator_dispatch`, plus `Inner Dialogue Buffer`, `Inner Dialogue Memory Saver`, and visible `Thinking Aloud TTS Output (Dev)`. |
+| `robot-autonomy-controller-mode.json` | 9-node `5 Hz` `SubconsciousCore` neural governor controller (`usesLLM: false`) shared by `Semi` (`[0, 100]` continuous drive integration triggering at `100%`) and `Full` (5 parallel output heads governing drives, non-blocking social reflexes, objective park/steer/resume, desire cue resonance, and System-2 escalation): loads inputs, observation, task catalog, active/cue-recalled desires, recent conversation, and recent inner dialogue through `salience_governor` → `active_operator_dispatch` → `System Buffer: Autonomy Dispatch` (`system_buffer`, zero `Inner Dialogue` or `TTS Output` nodes). |
 | `robot-active-task-mode.json` | Sole physical task executor invoked inside durable Environment Mode executions for exploratory/metric `walk` & `relative_turn`, visible-detection `approach`, Freestyle gestures, ongoing visual behaviors, asynchronous identification, and live gait steering. |
 | `big-brother-tool-mode.json` | Executes delegated Big Brother computer/web tool work through Terminal and returns attributed results through conversation, memory, and visible `TTS Output`. |
 | `curiosity-mode.json` | Unified parameterized curiosity workflow owning outward user questions (`curiosityMode: "outward"`), private inner curiosity Q&A with optional Train of Thought admission (`curiosityMode: "inner"`), and pending-question memory/external research (`curiosityMode: "research"`). |
@@ -38,12 +38,22 @@ executor and the web editor.
 - **Visible `TTS Output` only:** Every workflow that speaks aloud admits audio
   solely through a visible `TTS Output` (`nodeType: "tts"`) node on its canvas
   (enforced mechanically by `scripts/check-architecture.ts` and
-  `packages/core/src/tts-node-ownership.spec.ts`). In `environment-mode.json`,
+  `packages/core/src/tts-node-ownership.spec.ts`). Each `TTS Output` node exposes
+  a non-destructive `muted: boolean` property. In `environment-mode.json`,
   `Conversation TTS Output` (`tts-out`, `defaultMode: "conversation"`) handles
   outward companion dialogue and muttering aloud, while `Speak Thoughts Aloud
-  (Dev) TTS Output` (`tts-thinking-out`, `defaultMode: "inner"`) is wired from
-  `Inner Dialogue Buffer` during development and turned off in production by
-  disconnecting or removing that node in the workflow editor.
+  (Dev) TTS Output` (`tts-thinking-out`, `defaultMode: "inner"`, `muted: true` by
+  default)—along with the `defaultMode: "inner"` `TTS Output` nodes in
+  `curiosity-mode.json`, `train-of-thought.json`, `reflector-mode.json`, and
+  `dreamer-mode.json`—stays wired from `Inner Dialogue Buffer` on the canvas so
+  private inner thoughts stay silent by default and can be toggled on
+  non-destructively via `tts.speakInnerDialogue` in Voice Settings or `muted: false`
+  in the Flow Editor (with a `data: { "kind": "control" }` edge `tts-thinking-out -> tts-out`
+  sequencing same-step Kiolec `KLC2` inner speech ahead of outward Kokoro speech
+  in FIFO order). Operational governor and Agency status graphs
+  (`robot-autonomy-controller-mode.json`, `desire-planner.json`, and
+  `desire-executor.json`) write solely to `system_buffer` with zero `TTS Output`
+  nodes.
 - **Unified context-aware body events:** All physical body events (`wake`,
   `rapid_movement`, `tipped`, `servo_stall`, and custom body events) route into
   `environment-mode.json` (`origin: "body_event"`, `enableThinking: true`) with
