@@ -274,8 +274,6 @@ export interface ProviderOptions {
   useBigBrother?: boolean;
   cliProvider?: 'claude-code' | 'codex' | 'gemini' | 'qwen-code';
   reasoningEffort?: string;
-  /** Close `<think></think>\n` via llama.cpp `--prefill-assistant` while keeping system `reasoning_effort` token 0 intact. */
-  zeroThinkingPrefill?: boolean;
 }
 
 export interface ProviderResponse {

@@ -285,17 +285,41 @@ test('buildToolLoopDialoguePrefixMessages preserves physical body_event wake tur
   );
 
   const dialoguePrefix = result.loopMessages.slice(1, -1);
-  assert.equal(dialoguePrefix.length, 2);
-  assert.equal(dialoguePrefix[0].role, 'user');
-  assert.equal(dialoguePrefix[1].role, 'assistant');
-  assert.match(
-    String(dialoguePrefix[1].content),
-    /Just booted up and stretching my legs/,
-    'Physical body_event wake across reboot boundary must be preserved in dialoguePrefix',
-  );
-  assert.doesNotMatch(
-    String(dialoguePrefix[1].content),
-    /Quiet afternoon in the workshop/,
-    'Unprompted autonomous monologues must remain excluded from dialoguePrefix',
-  );
+  assert.deepEqual(dialoguePrefix, [
+    {
+      role: 'user',
+      content: 'Raise one arm and then give me a speech about Abraham Lincoln, then raise another arm.',
+    },
+    {
+      role: 'assistant',
+      content: 'Raised one arm, spoke about Lincoln, and raised the other arm!',
+    },
+    {
+      role: 'user',
+      content: '[Body event: wake]',
+    },
+    {
+      role: 'assistant',
+      content: "Just booted up and stretching my legs—everything's online and ready.",
+    },
+  ]);
+
+  // Also verify multiple consecutive body_event turns get distinct [Body event: ...] boundaries and cap at 2 pairs instead of mega-concatenating 9 replies onto one assistant turn
+  const { buildToolLoopDialoguePrefixMessages } = await import('../../environment-interface/tool-loop.js');
+  const multiBodyPrefix = buildToolLoopDialoguePrefixMessages([
+    { role: 'user', content: 'Pretend you are casting a spell.' },
+    { role: 'assistant', content: 'Abraca-doggy!', meta: { origin: 'human' } },
+    { role: 'assistant', content: 'Wake 1', meta: { origin: 'body_event', tags: ['body-event', 'wake'], executionId: 'ex-1' } },
+    { role: 'assistant', content: 'Bump 1 step 1', meta: { origin: 'body_event', tags: ['body-event', 'rapid_movement'], executionId: 'ex-2' } },
+    { role: 'assistant', content: 'Bump 1 step 2', meta: { origin: 'body_event', tags: ['body-event', 'rapid_movement'], executionId: 'ex-2' } },
+    { role: 'assistant', content: 'Stall 1', meta: { origin: 'body_event', tags: ['body-event', 'servo_stall'], executionId: 'ex-3' } },
+  ]);
+  assert.deepEqual(multiBodyPrefix, [
+    { role: 'user', content: 'Pretend you are casting a spell.' },
+    { role: 'assistant', content: 'Abraca-doggy!' },
+    { role: 'user', content: '[Body event: rapid_movement]' },
+    { role: 'assistant', content: 'Bump 1 step 1\n\nBump 1 step 2' },
+    { role: 'user', content: '[Body event: servo_stall]' },
+    { role: 'assistant', content: 'Stall 1' },
+  ]);
 });

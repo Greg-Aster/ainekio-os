@@ -676,69 +676,7 @@ export function compactInnerDialogueProjection(
   return `${cutoff.replace(/[,;:\-]+$/, '').trim()}${ellipsis}`;
 }
 
-function isBodyEventDialogueMessage(item: { meta?: Record<string, unknown> | null }): boolean {
-  if (!isRecord(item.meta)) return false;
-  return item.meta.origin === 'body_event' || item.meta.dialogueSource === 'body-event'
-    || (Array.isArray(item.meta.tags) && item.meta.tags.includes('body-event'));
-}
-
-function isAutonomousDialogueMessage(item: { role?: string; source?: string; meta?: Record<string, unknown> | null }): boolean {
-  if (item.role !== 'assistant' || isBodyEventDialogueMessage(item)) return false;
-  if (item.source === 'autonomy') return true;
-  return isRecord(item.meta) && (
-    item.meta.source === 'autonomy' || item.meta.origin === 'autonomy' || item.meta.dialogueSource === 'robot-autonomy-controller'
-  );
-}
-
-/**
- * Projects prior human-assistant dialogue turns as native `user`/`assistant`
- * prefix messages (`messages[1 .. K]`) ahead of the active turn's user envelope,
- * enabling block-anchored cross-turn KV cache reuse in `llama.cpp`.
- *
- * Unprompted `meta.source === 'autonomy'` utterances are never concatenated
- * into synthetic multi-paragraph `assistant` replies to prior human turns.
- */
-export function buildToolLoopDialoguePrefixMessages(
-  recentDialogue?: ReadonlyArray<{
-    role: string;
-    content: string;
-    source?: string;
-    meta?: Record<string, unknown> | null;
-  }>,
-): Array<{ role: 'user' | 'assistant'; content: string }> {
-  if (!Array.isArray(recentDialogue) || recentDialogue.length === 0) {
-    return [];
-  }
-  const normalized: Array<{ role: 'user' | 'assistant'; content: string; autonomous?: boolean }> = [];
-  for (const item of recentDialogue) {
-    if (!item || typeof item.content !== 'string') continue;
-    const text = item.content.trim();
-    if (!text) continue;
-    const role: 'user' | 'assistant' = item.role === 'assistant' ? 'assistant' : 'user';
-    const isAutonomous = isAutonomousDialogueMessage(item);
-    const hasInReplyTo = isRecord(item.meta) && typeof item.meta.inReplyTo === 'string' && Boolean(item.meta.inReplyTo.trim());
-    const prev = normalized.at(-1);
-    if (isAutonomous) {
-      // Never merge consecutive autonomous monologues onto a preceding assistant
-      // reply, and never pair an unprompted autonomous monologue (without inReplyTo)
-      // as a synthetic reply to an unanswered human message.
-      if (prev?.role === 'assistant') continue;
-      if (prev?.role === 'user' && !hasInReplyTo) continue;
-    }
-    if (prev && prev.role === role) {
-      if (role === 'assistant' && prev.autonomous && isAutonomous) continue;
-      if (role === 'assistant' && prev.autonomous) prev.autonomous = false;
-      if (prev.content !== text) prev.content = `${prev.content}\n\n${text}`;
-    } else {
-      normalized.push({ role, content: text, ...(isAutonomous ? { autonomous: true } : {}) });
-    }
-  }
-  const firstUserIdx = normalized.findIndex(m => m.role === 'user');
-  if (firstUserIdx < 0) {
-    return [];
-  }
-  return normalized.slice(firstUserIdx).map(({ role, content }) => ({ role, content }));
-}
+export { buildToolLoopDialoguePrefixMessages } from './tool-loop-dialogue-prefix.js';
 
 function normalizeInnerDedupeKey(raw: string): string {
   return raw

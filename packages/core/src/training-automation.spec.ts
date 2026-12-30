@@ -44,10 +44,18 @@ import { curatedRecordFilename, writeCuratedMemory } from './nodes/curator/curat
 import { parseCuratorResponse } from './nodes/curator/curator-llm.node.js'
 import { assembleCuratorSources } from './nodes/curator/source-assembler.js'
 
-function selection(count = 300, evaluation = 30) {
+function selection(count = 1600, evaluation = 160) {
   return { train: Array.from({ length: count }, (_, index) => ({ id: 'sample-' + index })),
     evaluation: Array.from({ length: evaluation }, (_, index) => ({ id: 'eval-' + index })) }
 }
+
+const FIXTURE_BEHAVIORAL_CASES = [
+  {
+    prompt: 'Play around and explore the room while talking out loud.',
+    baseline: 'Walking forward and checking clearance.',
+    candidate: 'Perking up and checking clearance before stepping out.',
+  },
+]
 
 test('automatic training is disabled by default and shares trainer target support', () => {
   assert.equal(parseAutomaticTrainingConfig(undefined).enabled, false)
@@ -169,7 +177,7 @@ test('readiness enforces new-sample and cooldown thresholds after a completed ru
     [],
     false,
     Date.parse('2026-01-02T00:00:00.000Z'),
-    { assignments: {}, completedSampleIds: data.train.slice(0, 280).map(row => row.id) },
+    { assignments: {}, completedSampleIds: data.train.slice(0, 1580).map(row => row.id) },
   )
   assert.equal(readiness.eligible, false)
   assert.equal(readiness.newSamplesSinceLastRun, 20)
@@ -402,7 +410,13 @@ test('autoActivateInSleep graduates a passing Persona LoRA, updates models.ini a
   }
   writeInitialModelsIni()
 
-  const writeCandidate = (runLabel: string, qualityGate: 'passed' | 'failed') => {
+  const writeCandidate = (
+    runLabel: string,
+    qualityGate: 'passed' | 'failed',
+    options: { trainingSamples?: number; cases?: typeof FIXTURE_BEHAVIORAL_CASES } = {},
+  ) => {
+    const trainingSamples = options.trainingSamples ?? 1600
+    const cases = options.cases ?? FIXTURE_BEHAVIORAL_CASES
     const date = runLabel.slice(0, 10)
     const runDir = path.join(root, 'out', 'adapters', date, runLabel)
     const candidateDir = path.join(runDir, 'adapter')
@@ -414,9 +428,11 @@ test('autoActivateInSleep graduates a passing Persona LoRA, updates models.ini a
       status: 'candidate',
       datasetId: 'a'.repeat(64),
       baseModel: 'unsloth/Qwen3.5-9B',
+      trainingSamples,
       qualityGate,
       baselineLoss: 1.5,
       candidateLoss: qualityGate === 'passed' ? 1.1 : 1.9,
+      ...(cases.length > 0 ? { cases } : {}),
     }, null, 2)
     fs.writeFileSync(path.join(candidateDir, 'training-result.json'), resultPayload)
     fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
@@ -429,6 +445,7 @@ test('autoActivateInSleep graduates a passing Persona LoRA, updates models.ini a
       status: qualityGate === 'passed' ? 'candidate' : 'rejected',
       candidateDirectory: candidateDir,
       datasetId: 'a'.repeat(64),
+      trainingSamples,
       qualityGate,
     }, null, 2))
     return { runDir, candidateDir, adapterGgufPath: fs.realpathSync(adapterGgufPath), resultPayload }
@@ -452,6 +469,28 @@ test('autoActivateInSleep graduates a passing Persona LoRA, updates models.ini a
   assert.equal(systemctlCalls.length, 0)
   assert.equal(JSON.parse(fs.readFileSync(modelsJsonPath, 'utf8')).globalSettings.includePersonaSummary, true)
   assert.equal(fs.readFileSync(modelsIniPath, 'utf8').includes(failedCand.adapterGgufPath), false)
+
+  // 1b) Under-1500 sample count OR empty behavioral cases MUST block automatic Stage-3 graduation
+  const underSampleLabel = '2026-11-05T03-00-00-000Z'
+  writeCandidate(underSampleLabel, 'passed', { trainingSamples: 226, cases: FIXTURE_BEHAVIORAL_CASES })
+  const underSampleResult = await promoteSleepPersonaLoraCandidate(username, underSampleLabel, {
+    modelsIniPath,
+    systemctl: async args => { systemctlCalls.push(args); return { stdout: 'active', exitCode: 0 } },
+    now: () => Date.parse('2026-11-05T03:30:00.000Z'),
+  })
+  assert.equal(underSampleResult.activation, 'review-required')
+  assert.equal(JSON.parse(fs.readFileSync(modelsJsonPath, 'utf8')).globalSettings.includePersonaSummary, true)
+
+  const emptyCasesLabel = '2026-11-05T04-00-00-000Z'
+  writeCandidate(emptyCasesLabel, 'passed', { trainingSamples: 1600, cases: [] })
+  const emptyCasesResult = await promoteSleepPersonaLoraCandidate(username, emptyCasesLabel, {
+    modelsIniPath,
+    systemctl: async args => { systemctlCalls.push(args); return { stdout: 'active', exitCode: 0 } },
+    now: () => Date.parse('2026-11-05T04:30:00.000Z'),
+  })
+  assert.equal(emptyCasesResult.activation, 'review-required')
+  assert.equal(JSON.parse(fs.readFileSync(modelsJsonPath, 'utf8')).globalSettings.includePersonaSummary, true)
+  assert.equal(systemctlCalls.length, 0)
 
   // 2) Passing quality gate via runAutomaticTrainingForSleep activates Persona LoRA cleanly
   const passRunLabel = '2026-11-06T02-00-00-000Z'
@@ -526,7 +565,8 @@ test('autoActivateInSleep graduates a passing Persona LoRA, updates models.ini a
   assert.equal(review.decision, 'accepted')
   assert.equal(review.autoApprovedBy, 'sleep-workflow')
   assert.equal(review.servingIdentity, 'sleep-offline-verified')
-  assert.equal(review.notes, 'Automatically verified by Sleep independent held-out loss quality gate.')
+  assert.equal(review.notes, 'Automatically verified by Sleep independent held-out loss and behavioral tool-loop evaluation quality gate.')
+  assert.deepEqual(review.cases, FIXTURE_BEHAVIORAL_CASES)
   assert.equal(review.artifactReceiptHash, createHash('sha256').update(passCand.resultPayload).digest('hex'))
   assert.deepEqual(review.servingConfiguration, {
     endpoint: 'http://127.0.0.1:8080',
@@ -924,9 +964,11 @@ test('Stage 1 through Stage 4 Persona LoRA evolution updates automatic training 
       status: 'candidate',
       datasetId: 'b'.repeat(64),
       baseModel: 'unsloth/Qwen3.5-9B',
+      trainingSamples: 1600,
       qualityGate: 'passed',
       baselineLoss: 1.4,
       candidateLoss: 1.05,
+      cases: FIXTURE_BEHAVIORAL_CASES,
     }, null, 2))
     fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
       version: 2,
@@ -938,6 +980,7 @@ test('Stage 1 through Stage 4 Persona LoRA evolution updates automatic training 
       status: 'candidate',
       candidateDirectory: candidateDir,
       datasetId: 'b'.repeat(64),
+      trainingSamples: 1600,
       qualityGate: 'passed',
     }, null, 2))
     return { adapterGgufPath: fs.realpathSync(adapterGgufPath) }
@@ -1058,9 +1101,11 @@ test('promoteSleepPersonaLoraCandidate preserves multi-GPU device and split-mode
       status: 'candidate',
       datasetId: 'c'.repeat(64),
       baseModel: 'unsloth/Qwen3.5-9B',
+      trainingSamples: 1600,
       qualityGate: 'passed',
       baselineLoss: 1.5,
       candidateLoss: 1.1,
+      cases: FIXTURE_BEHAVIORAL_CASES,
     }, null, 2))
     fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
       version: 2,
@@ -1072,6 +1117,7 @@ test('promoteSleepPersonaLoraCandidate preserves multi-GPU device and split-mode
       status: 'candidate',
       candidateDirectory: candidateDir,
       datasetId: 'c'.repeat(64),
+      trainingSamples: 1600,
       qualityGate: 'passed',
     }, null, 2))
     return fs.realpathSync(adapterGgufPath)
@@ -2148,9 +2194,11 @@ test('Safeguard 4 (Versioned Lineage Archive & Post-Wake Canary Rollback): recor
     status: 'candidate',
     datasetId: 'd'.repeat(64),
     baseModel: 'unsloth/Qwen4-35B-A3B',
+    trainingSamples: 1600,
     qualityGate: 'passed',
     baselineLoss: 1.4,
     candidateLoss: 1.1,
+    cases: FIXTURE_BEHAVIORAL_CASES,
   }, null, 2))
   fs.writeFileSync(path.join(personaRunDir, 'run.json'), JSON.stringify({
     version: 2,
@@ -2162,6 +2210,7 @@ test('Safeguard 4 (Versioned Lineage Archive & Post-Wake Canary Rollback): recor
     status: 'candidate',
     candidateDirectory: personaCandDir,
     datasetId: 'd'.repeat(64),
+    trainingSamples: 1600,
     qualityGate: 'passed',
   }, null, 2))
 
@@ -2482,9 +2531,11 @@ test('promoteSleepPersonaLoraCandidate and evaluatePostWakeCanaryAndRollback map
     status: 'candidate',
     datasetId: 'c'.repeat(64),
     baseModel: 'unsloth/Qwen4-35B-A3B',
+    trainingSamples: 1600,
     qualityGate: 'passed',
     baselineLoss: 1.5,
     candidateLoss: 1.1,
+    cases: FIXTURE_BEHAVIORAL_CASES,
   }, null, 2))
   fs.writeFileSync(path.join(runDir, 'run.json'), JSON.stringify({
     version: 2,
@@ -2496,6 +2547,7 @@ test('promoteSleepPersonaLoraCandidate and evaluatePostWakeCanaryAndRollback map
     status: 'candidate',
     candidateDirectory: candidateDir,
     datasetId: 'c'.repeat(64),
+    trainingSamples: 1600,
     qualityGate: 'passed',
   }, null, 2))
 

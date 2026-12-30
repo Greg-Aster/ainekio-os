@@ -34,10 +34,12 @@ import {
 import { loadRunpodConfig } from './runpod-config.js'
 import { storageClient } from './storage-client.js'
 import {
+  STAGE3_PERSONA_GRADUATION_MIN_SAMPLES,
   readTrainingDataSettings,
   readProfileTrainingConfig,
   updateProfileTrainingConfig,
 } from './training-config.js'
+import type { TrainingCandidateReview } from './training-schema.js'
 import {
   trainingLaunchConfigForProfile, launchTrainingJob, waitForTrainingJob,
   validateTrainingLaunchConfig,
@@ -138,12 +140,14 @@ export interface AutomaticTrainingStatus {
   }
 }
 
+export { STAGE3_PERSONA_GRADUATION_MIN_SAMPLES }
+
 export const DEFAULT_AUTOMATIC_TRAINING_CONFIG: AutomaticTrainingConfig = {
   version: 1,
   enabled: false,
   method: 'local-lora',
   trainingTarget: 'llama-cpp',
-  minimumTrainableSamples: 250,
+  minimumTrainableSamples: STAGE3_PERSONA_GRADUATION_MIN_SAMPLES,
   minimumNewSamples: 50,
   cooldownHours: 168,
   maxRuntimeMinutes: 180,
@@ -512,10 +516,13 @@ export interface PromoteSleepPersonaLoraDependencies {
   modelsIniPath?: string
   systemctl?: SystemctlRunner
   now?: () => number
+  minimumGraduationSamples?: number
+  behavioralCases?: TrainingCandidateReview['cases']
 }
 
 export type SleepPersonaLoraPromotionResult =
-  | { trained: true; runLabel: string; activation: 'quality-gate-rejected' }
+  | { trained: true; runLabel: string; activation: 'quality-gate-rejected'; reason?: string }
+  | { trained: true; runLabel: string; activation: 'review-required'; reason: string }
   | { trained: true; runLabel: string; activation: 'activated'; personaPromptInjection: false }
 
 async function defaultSystemctlRunner(args: string[]): Promise<{ stdout: string; exitCode: number }> {
@@ -786,6 +793,58 @@ export async function promoteSleepPersonaLoraCandidate(
     return { trained: true, runLabel, activation: 'quality-gate-rejected' }
   }
 
+  const registry = loadModelRegistry(true, username)
+  const isInitialStage3Graduation = isPersonaPromptInjectionEnabled(username)
+    && registry.globalSettings?.includePersonaSummary !== false
+  const recordedTrainingSamples = typeof result.trainingSamples === 'number' && Number.isFinite(result.trainingSamples)
+    ? result.trainingSamples
+    : typeof run.trainingSamples === 'number' && Number.isFinite(run.trainingSamples)
+      ? run.trainingSamples
+      : 0
+  const minGraduationSamples = dependencies.minimumGraduationSamples ?? STAGE3_PERSONA_GRADUATION_MIN_SAMPLES
+  if (isInitialStage3Graduation && recordedTrainingSamples < minGraduationSamples) {
+    return {
+      trained: true,
+      runLabel,
+      activation: 'review-required',
+      reason: `Stage-3 Persona LoRA graduation requires at least ${minGraduationSamples} verified training samples (recorded ${recordedTrainingSamples})`,
+    }
+  }
+
+  const existingReviewRead = storageClient.readSync({
+    username,
+    category: 'output',
+    subcategory: 'adapters',
+    relativePath: `${dateSegment}/${runLabel}/review.json`,
+    encoding: 'utf8',
+  })
+  let existingCases: TrainingCandidateReview['cases'] = []
+  if (existingReviewRead.success && typeof existingReviewRead.data === 'string') {
+    try {
+      const parsedReview = JSON.parse(existingReviewRead.data) as { cases?: unknown }
+      if (Array.isArray(parsedReview?.cases)) {
+        existingCases = parsedReview.cases as TrainingCandidateReview['cases']
+      }
+    } catch {
+      // Fall back to empty cases.
+    }
+  }
+  const resultCases = Array.isArray((result as { cases?: unknown }).cases)
+    ? ((result as { cases: TrainingCandidateReview['cases'] }).cases)
+    : Array.isArray((run as { cases?: unknown }).cases)
+      ? ((run as { cases: TrainingCandidateReview['cases'] }).cases)
+      : []
+  const behavioralCases = dependencies.behavioralCases
+    ?? (existingCases.length > 0 ? existingCases : resultCases)
+  if (!Array.isArray(behavioralCases) || behavioralCases.length === 0) {
+    return {
+      trained: true,
+      runLabel,
+      activation: 'review-required',
+      reason: 'Stage-3 Persona LoRA promotion blocked: behavioral tool-loop evaluation cases cannot be empty',
+    }
+  }
+
   const rawAdapterGgufPath = path.join(candidateDirectory, 'adapter.gguf')
   if (!fs.existsSync(rawAdapterGgufPath) || !fs.statSync(rawAdapterGgufPath).isFile()) {
     throw new Error(`Candidate GGUF adapter not found: ${rawAdapterGgufPath}`)
@@ -793,7 +852,6 @@ export async function promoteSleepPersonaLoraCandidate(
   const adapterGgufPath = fs.realpathSync(rawAdapterGgufPath)
 
   const nowIso = new Date((dependencies.now ?? Date.now)()).toISOString()
-  const registry = loadModelRegistry(true, username)
   const candidateBaseModel = typeof run.baseModel === 'string' && run.baseModel.trim()
     ? run.baseModel.trim()
     : typeof result.baseModel === 'string' && result.baseModel.trim()
@@ -822,9 +880,9 @@ export async function promoteSleepPersonaLoraCandidate(
     artifactReceiptHash,
     createdAt: nowIso,
     reviewedAt: nowIso,
-    cases: [],
+    cases: behavioralCases,
     decision: 'accepted' as const,
-    notes: 'Automatically verified by Sleep independent held-out loss quality gate.',
+    notes: 'Automatically verified by Sleep independent held-out loss and behavioral tool-loop evaluation quality gate.',
   }
   const reviewWrite = storageClient.writeSync({
     username,

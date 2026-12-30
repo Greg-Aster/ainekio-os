@@ -217,6 +217,9 @@ export function projectEnvironmentHistory(value: unknown) {
         || typeof meta.origin === 'string'
         || typeof meta.dialogueSource === 'string'
         || typeof meta.inReplyTo === 'string'
+        || typeof meta.executionId === 'string'
+        || typeof meta.idempotencyKey === 'string'
+        || Array.isArray(meta.tags)
       );
       conversation.push({
         role: entry.role,
@@ -228,6 +231,9 @@ export function projectEnvironmentHistory(value: unknown) {
             ...(typeof meta.origin === 'string' ? { origin: meta.origin } : {}),
             ...(typeof meta.dialogueSource === 'string' ? { dialogueSource: meta.dialogueSource } : {}),
             ...(typeof meta.inReplyTo === 'string' ? { inReplyTo: meta.inReplyTo } : {}),
+            ...(typeof meta.executionId === 'string' ? { executionId: meta.executionId } : {}),
+            ...(typeof meta.idempotencyKey === 'string' ? { idempotencyKey: meta.idempotencyKey } : {}),
+            ...(Array.isArray(meta.tags) ? { tags: meta.tags.filter((t): t is string => typeof t === 'string') } : {}),
           },
         } : {}),
       });

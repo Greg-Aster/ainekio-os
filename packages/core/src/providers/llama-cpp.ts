@@ -417,23 +417,6 @@ export async function embedWithLlamaCpp(
   return embedding
 }
 
-function isBodyEventTurnMessage(msg: ProviderMessage | undefined): boolean {
-  if (!msg || msg.role !== 'user') return false
-  const text = typeof msg.content === 'string' ? msg.content.trim()
-    : Array.isArray(msg.content) ? (msg.content.find(p => p.type === 'text') as { text?: string } | undefined)?.text?.trim() ?? '' : ''
-  if (!text.startsWith('{') || !text.includes('"body_event"')) return false
-  try { return (JSON.parse(text) as { origin?: unknown }).origin === 'body_event' } catch { return false }
-}
-
-function shouldUseZeroThinkingPrefill(
-  messages: readonly ProviderMessage[], options: ProviderOptions, enableThinking: boolean, hasTools: boolean,
-): boolean {
-  if (!enableThinking) return false
-  if (typeof options.zeroThinkingPrefill === 'boolean') return options.zeroThinkingPrefill
-  const last = messages.at(-1)
-  return Boolean(hasTools && last && (last.role === 'tool' || isBodyEventTurnMessage(last)))
-}
-
 export async function callLlamaCpp(
   config: LlamaCppConfig,
   messages: ProviderMessage[],
@@ -492,9 +475,6 @@ export async function callLlamaCpp(
     && options.reasoningEffort.trim()
     ? options.reasoningEffort.trim()
     : undefined
-  const wireMessages = shouldUseZeroThinkingPrefill(messages, options, enableThinking, hasTools)
-    ? [...messages, { role: 'assistant' as const, content: '\n', reasoning_content: '' }]
-    : messages
   let response: any
   try {
     response = await requestJson(config.endpoint, '/v1/chat/completions', {
@@ -504,7 +484,7 @@ export async function callLlamaCpp(
       body: JSON.stringify({
         model: config.model,
         ...(lora !== undefined ? { lora } : {}),
-        messages: wireMessages,
+        messages,
         stream: false,
         cache_prompt: options.cachePrompt ?? true,
         ...(options.idSlot !== undefined ? { id_slot: options.idSlot } : {}),

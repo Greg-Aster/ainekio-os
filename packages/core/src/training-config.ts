@@ -109,6 +109,8 @@ function writeStoredProfileTrainingConfig(username: string, data: Record<string,
   return result.path
 }
 
+export const STAGE3_PERSONA_GRADUATION_MIN_SAMPLES = 1500
+
 export function readTrainingConfigSeed(): Record<string, unknown> {
   const seedPath = path.join(systemPaths.etc, 'training.json')
   if (!fs.existsSync(seedPath)) {

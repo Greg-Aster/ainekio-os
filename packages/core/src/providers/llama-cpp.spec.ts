@@ -277,7 +277,7 @@ test('chat_template_kwargs forwards reasoning_effort only when enableThinking is
   ])
 })
 
-test('KV-cache-preserving zero-thinking prefill appends assistant <think></think> closure on body_event turns and mid-loop tool steps while keeping system reasoning_effort uniform', async () => {
+test('callLlamaCpp forwards messages directly without injecting assistant <think></think> prefill on body_event turns or mid-loop tool steps', async () => {
   const seenRequests: Array<{ messages: any[]; chat_template_kwargs: Record<string, unknown> }> = []
   rawHandler = (req, res) => {
     void (async () => {
@@ -289,7 +289,7 @@ test('KV-cache-preserving zero-thinking prefill appends assistant <think></think
         seenRequests.push({ messages: parsed.messages, chat_template_kwargs: parsed.chat_template_kwargs })
         res.end(JSON.stringify({
           model: 'fixture-model',
-          choices: [{ message: { content: 'Whoa, steady!', reasoning_content: '' }, finish_reason: 'stop' }],
+          choices: [{ message: { content: 'Whoa, steady!', reasoning_content: 'Quick balance check.' }, finish_reason: 'stop' }],
           timings: { cache_n: 1240, prompt_n: 18, predicted_n: 9 },
         }))
         return
@@ -301,21 +301,21 @@ test('KV-cache-preserving zero-thinking prefill appends assistant <think></think
 
   const tools = [{ type: 'function' as const, function: { name: 'speak_aloud', parameters: { type: 'object' } } }]
 
-  // 1. iteration === 0 human turn -> retains <=64-token thinking (no assistant prefill)
+  // 1. iteration === 0 human turn -> keeps <think> enabled (no assistant prefill)
   await callLlamaCpp(
     baseConfig,
     [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{"origin":"human","instruction":"Hi"}' }],
     { enableThinking: true, reasoningEffort: 'low', tools },
   )
 
-  // 2. iteration === 0 body_event turn -> zero-thinking assistant prefill + identical chat_template_kwargs
+  // 2. iteration === 0 body_event turn -> keeps native <think> scratchpad enabled (no assistant prefill)
   await callLlamaCpp(
     baseConfig,
     [{ role: 'system', content: 'Role: embodied_tool_loop_specialist' }, { role: 'user', content: '{"origin":"body_event","body_event":{"kind":"rapid_movement"}}' }],
     { enableThinking: true, reasoningEffort: 'low', tools },
   )
 
-  // 3. iteration > 0 mid-loop tool receipt -> zero-thinking assistant prefill + identical chat_template_kwargs
+  // 3. iteration > 0 mid-loop tool receipt -> keeps native <think> scratchpad enabled (no assistant prefill)
   await callLlamaCpp(
     baseConfig,
     [
@@ -327,24 +327,11 @@ test('KV-cache-preserving zero-thinking prefill appends assistant <think></think
     { enableThinking: true, reasoningEffort: 'low', tools },
   )
 
-  // 4. Explicit zeroThinkingPrefill: false disables prefill even on tool step
-  await callLlamaCpp(
-    baseConfig,
-    [
-      { role: 'system', content: 'Role: embodied_tool_loop_specialist' },
-      { role: 'user', content: '{"origin":"human","instruction":"Turn right"}' },
-      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'speak_aloud', arguments: '{}' } }] },
-      { role: 'tool', tool_call_id: 'c1', content: '{"status":"ok"}' },
-    ],
-    { enableThinking: true, reasoningEffort: 'low', zeroThinkingPrefill: false, tools },
-  )
-
-  assert.equal(seenRequests.length, 4)
+  assert.equal(seenRequests.length, 3)
   for (const req of seenRequests) {
     assert.deepEqual(req.chat_template_kwargs, { enable_thinking: true, reasoning_effort: 'low' })
   }
-  assert.equal(seenRequests[0]!.messages.at(-1)?.role, 'user', 'human iteration 0 must keep <think> enabled')
-  assert.deepEqual(seenRequests[1]!.messages.at(-1), { role: 'assistant', content: '\n', reasoning_content: '' })
-  assert.deepEqual(seenRequests[2]!.messages.at(-1), { role: 'assistant', content: '\n', reasoning_content: '' })
-  assert.equal(seenRequests[3]!.messages.at(-1)?.role, 'tool', 'explicit zeroThinkingPrefill:false must skip prefill')
+  assert.equal(seenRequests[0]!.messages.at(-1)?.role, 'user')
+  assert.equal(seenRequests[1]!.messages.at(-1)?.role, 'user', 'body_event turn must preserve native <think> without assistant prefill')
+  assert.equal(seenRequests[2]!.messages.at(-1)?.role, 'tool', 'mid-loop tool step must preserve native <think> without assistant prefill')
 })
