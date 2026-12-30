@@ -53,6 +53,7 @@ import { normalizeSpeechText } from '../../tts/text-normalizer.js';
 import { getSpeechOutputSettings } from '../../tts/robot-speech.js';
 import {
   planEmbodiedToolStepCoarticulation,
+  stripAssistantStageDirections,
   type CoarticulatedSpeechBeat,
 } from '../../environment-interface/coarticulation.js';
 import {
@@ -160,6 +161,8 @@ interface EmbodiedInnerDialogueEntry {
     dialogueSource: 'environment-mode';
     step: number;
     origin: EmbodiedTurnOrigin;
+    source: 'agent';
+    type?: 'reasoning' | 'inner_thought';
   };
 }
 
@@ -168,7 +171,6 @@ function buildInnerThoughtOutputs(
   innerSpeechParts: string[],
   stepCount: number,
   origin: EmbodiedTurnOrigin,
-  hasConversationSpeech: boolean,
 ): {
   innerEntries: EmbodiedInnerDialogueEntry[];
   hasInnerThoughts: boolean;
@@ -180,7 +182,7 @@ function buildInnerThoughtOutputs(
     innerEntries.push({
       role: 'reasoning',
       content: trimmedThinking,
-      meta: { dialogueSource: 'environment-mode', step: stepCount, origin },
+      meta: { dialogueSource: 'environment-mode', step: stepCount, origin, source: 'agent', type: 'reasoning' },
     });
   }
   for (const text of innerSpeechParts) {
@@ -189,17 +191,11 @@ function buildInnerThoughtOutputs(
     innerEntries.push({
       role: 'thought',
       content: trimmed,
-      meta: { dialogueSource: 'environment-mode', step: stepCount, origin },
+      meta: { dialogueSource: 'environment-mode', step: stepCount, origin, source: 'agent', type: 'inner_thought' },
     });
   }
-  // Never emit competing inner TTS on the same step as outward conversation
-  // speech: UnifiedQueueManager cancels earlier tts.robot-speech tasks when a
-  // second speech task arrives on the same session, which would silence the
-  // companion's outward reply. Inner Dialogue Buffer still records all entries.
   const explicitInnerSpeech = innerSpeechParts.join(' ').trim();
-  const innerSpeechText = hasConversationSpeech
-    ? ''
-    : (explicitInnerSpeech || (trimmedThinking ? formatSpeakableThought(trimmedThinking) : ''));
+  const innerSpeechText = explicitInnerSpeech || (trimmedThinking ? formatSpeakableThought(trimmedThinking) : '');
   return {
     innerEntries,
     hasInnerThoughts: innerEntries.length > 0,
@@ -771,7 +767,7 @@ export const embodiedToolDispatchNode = defineNode({
 
     // Case A: Plain assistant reply with no tool calls -> terminal loop exit!
     if (toolCalls.length === 0) {
-      const normalized = normalizeAutonomousSilence(assistantText, origin);
+      const normalized = normalizeAutonomousSilence(stripAssistantStageDirections(assistantText, false), origin);
       const routeToInner = isInnerCompose || origin === 'autonomy';
       const suppressSoloSpeechEcho = prior?.priorStepWasSoloConversationSpeech === true && spokenConversationParts.length > 0;
       let emitSpeechText = '';
@@ -790,7 +786,7 @@ export const embodiedToolDispatchNode = defineNode({
           emitSpeechText = normalized;
         }
       }
-      const inner = buildInnerThoughtOutputs(assistantThinking, plainInnerSpeechParts, stepCount, origin, Boolean(emitSpeechText));
+      const inner = buildInnerThoughtOutputs(assistantThinking, plainInnerSpeechParts, stepCount, origin);
       const joinedSpoken = spokenConversationParts.join(' ').trim();
       const terminal: EmbodiedTerminalObjective = {
         status: 'completed',
@@ -937,7 +933,7 @@ export const embodiedToolDispatchNode = defineNode({
         const fallbackAssistantReply = !explicitSpeakFinal
           && assistantText.trim()
           && !toolCalls.some(candidate => candidate.function.name === 'speak_aloud')
-          ? assistantText
+          ? stripAssistantStageDirections(assistantText, false)
           : '';
         const rawSpeakFinal = (explicitSpeakFinal || fallbackAssistantReply)
           ? normalizeAutonomousSilence(explicitSpeakFinal || fallbackAssistantReply, origin)
@@ -2135,7 +2131,7 @@ export const embodiedToolDispatchNode = defineNode({
       ...(runningLastUtteranceId ? { lastConversationUtteranceId: runningLastUtteranceId } : {}),
     };
 
-    const inner = buildInnerThoughtOutputs(assistantThinking, innerSpeechParts, stepCount, origin, Boolean(speechText));
+    const inner = buildInnerThoughtOutputs(assistantThinking, innerSpeechParts, stepCount, origin);
     return {
       dispatchState,
       hasSpeech: Boolean(speechText || inner.innerSpeechText),

@@ -204,7 +204,7 @@ export const DEFAULT_TOOL_LOOP_SYSTEM_PROMPT = [
   '- Call speak_aloud for mid-loop spoken words only (mode="conversation", natural speech without *stage directions*) or private inner thoughts (mode="inner") without exiting the loop.',
   '- Call delegate_operator for memory_search, computer/web tasks via big_brother_tool, or background agents (such as reflector, curiosity, dreamer, or sleep).',
   '- Call complete_or_park_objective (with optional speak_final containing spoken words only) when finished, parked, failed, or awaiting user input.',
-  '- For ordinary conversation that needs no physical expression, sensing, movement, or delegation, reply directly in plain spoken text.',
+  '- For ordinary human/body_event conversation that needs no physical expression, sensing, movement, or delegation, reply directly in plain spoken text; on origin="autonomy" turns, plain text without tool calls stays an unvoiced inner thought, so use speak_aloud(mode="conversation") or complete_or_park_objective(speak_final=...) whenever speaking aloud to someone.',
   '- Distinguish intentions and command acceptance from observed physical or visual evidence; never fabricate sensor observations or task completion.',
 ].join('\n');
 

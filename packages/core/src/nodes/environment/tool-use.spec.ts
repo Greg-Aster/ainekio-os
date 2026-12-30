@@ -4836,3 +4836,126 @@ test('Slice 2 floor-incident repairs: relative_turn direction/speed normalizatio
     unsubscribe()
   }
 })
+
+test('Slice 3B: companion inner thoughts stamp source:agent, emit same-step innerSpeechText alongside outward speech, and strip *asterisk* stage directions', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { DEFAULT_TOOL_LOOP_SYSTEM_PROMPT } = await import('../../environment-interface/tool-loop.js')
+  const { stripAssistantStageDirections } = await import('../../environment-interface/coarticulation.js')
+
+  assert.match(
+    DEFAULT_TOOL_LOOP_SYSTEM_PROMPT,
+    /on origin="autonomy" turns, plain text without tool calls stays an unvoiced inner thought, so use speak_aloud\(mode="conversation"\) or complete_or_park_objective\(speak_final=\.\.\.\) whenever speaking aloud to someone\./,
+  )
+
+  // Unit-check stage direction stripping while preserving **bold**
+  assert.equal(
+    stripAssistantStageDirections('*strolls forward a few steps*\nHello **Greg**!', false),
+    'Hello **Greg**!',
+  )
+  assert.equal(
+    stripAssistantStageDirections('*strolls forward a few steps*', false),
+    '',
+  )
+  assert.equal(
+    stripAssistantStageDirections('Hi *tilts head* **there**!', true),
+    'Hi **there**!',
+  )
+
+  // 1. Same-step speak_aloud(mode="inner") + speak_aloud(mode="conversation") + *stage direction* in response
+  const sameStep = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }],
+      response: '*strolls forward a few steps*',
+      thinking: 'Notice Greg waving near the desk.',
+      toolCalls: [
+        {
+          id: 'tc_inner_1',
+          type: 'function',
+          function: {
+            name: 'speak_aloud',
+            arguments: JSON.stringify({ text: 'Greg looks ready to test.', mode: 'inner' }),
+          },
+        },
+        {
+          id: 'tc_out_1',
+          type: 'function',
+          function: {
+            name: 'speak_aloud',
+            arguments: JSON.stringify({ text: 'Hey Greg, ready when you are!', mode: 'conversation' }),
+          },
+        },
+      ],
+      origin: 'human',
+      sessionId: 'robot-slice3b',
+    },
+    {
+      username: 'slice3b-user',
+      sessionId: 'robot-slice3b',
+      graphExecution: {
+        executionId: 'exec-slice3b',
+        occurrenceId: 'occ-slice3b',
+        events: () => [],
+        pendingEvents: () => [],
+        waitForEvent: () => { throw new Error('unexpected') },
+        task: () => null,
+        recordTask: () => {},
+        recordFrames: () => {},
+        frame: () => null,
+        dispatch: () => ({ effectId: 'eff-1' }),
+      },
+    } as any,
+    {},
+  )
+
+  assert.equal(sameStep.hasConversationSpeech, true)
+  assert.equal(sameStep.speechText, 'Hey Greg, ready when you are!', 'Stage direction line *strolls forward* is stripped from outward speech')
+  assert.equal(sameStep.innerSpeechText, 'Greg looks ready to test.', 'Same-step innerSpeechText is preserved instead of blanked by hasConversationSpeech')
+  assert.equal(sameStep.speechBeats.length, 1)
+  assert.equal(sameStep.speechBeats[0]?.text, 'Hey Greg, ready when you are!')
+  const thoughtEntries = (sameStep.innerEntries as any[]).filter(e => e.role === 'thought')
+  const reasoningEntries = (sameStep.innerEntries as any[]).filter(e => e.role === 'reasoning')
+  assert.equal(thoughtEntries.length, 1)
+  assert.equal(thoughtEntries[0]?.meta?.source, 'agent')
+  assert.equal(thoughtEntries[0]?.meta?.type, 'inner_thought')
+  assert.equal(reasoningEntries[0]?.meta?.source, 'agent')
+  assert.equal(reasoningEntries[0]?.meta?.type, 'reasoning')
+
+  // 2. Tool-free origin="autonomy" plain text stays a private companion thought with source='agent'
+  const autoThought = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'auto' }],
+      response: 'The corner by the desk is quiet right now.',
+      thinking: '',
+      toolCalls: [],
+      origin: 'autonomy',
+      sessionId: 'robot-slice3b',
+    },
+    { username: 'slice3b-user', sessionId: 'robot-slice3b' } as any,
+    {},
+  )
+  assert.equal(autoThought.hasConversationSpeech, false)
+  assert.equal(autoThought.speechText, '')
+  assert.equal(autoThought.innerSpeechText, 'The corner by the desk is quiet right now.')
+  assert.equal(autoThought.innerEntries.length, 1)
+  assert.equal(autoThought.innerEntries[0]?.role, 'thought')
+  assert.equal(autoThought.innerEntries[0]?.meta?.source, 'agent')
+  assert.equal(autoThought.innerEntries[0]?.meta?.type, 'inner_thought')
+
+  // 3. composeTarget="inner" reply stamps source='agent' and routes strictly through innerEntries / innerSpeechText
+  const innerReply = await embodiedToolDispatchNode.execute(
+    {
+      initialMessages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'inner ping' }],
+      response: 'Hearing your quiet thought clearly.',
+      thinking: '',
+      toolCalls: [],
+      origin: 'human',
+      sessionId: 'robot-slice3b',
+    },
+    { username: 'slice3b-user', sessionId: 'robot-slice3b', composeTarget: 'inner' } as any,
+    {},
+  )
+  assert.equal(innerReply.hasConversationSpeech, false)
+  assert.equal(innerReply.innerSpeechText, 'Hearing your quiet thought clearly.')
+  assert.equal(innerReply.innerEntries[0]?.role, 'thought')
+  assert.equal(innerReply.innerEntries[0]?.meta?.source, 'agent')
+})

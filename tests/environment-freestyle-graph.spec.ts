@@ -126,7 +126,20 @@ test('Environment Mode runs the unified 14-node direct native tool loop with vis
     assert.equal(hasEdge('inner-dialogue-out', 'passthrough', 'tts-thinking-out', 'innerDialogue'), true);
     const thinkingEdge = graph.edges.find(edge => edge.source === 'inner-dialogue-out' && edge.target === 'tts-thinking-out');
     assert.deepEqual(thinkingEdge?.data?.when, { output: 'passthrough', notEquals: '' });
+    const orderingEdge = graph.edges.find(edge => (
+      edge.source === 'tts-thinking-out'
+      && edge.sourceHandle === 'queued'
+      && edge.target === 'tts-out'
+      && edge.targetHandle === 'text'
+    ));
+    assert.equal(orderingEdge?.data?.kind, 'control', 'tts-thinking-out -> tts-out topological control edge orders Kiolec before Kokoro');
   }
+  const trainOfThought = JSON.parse(
+    fs.readFileSync(new URL('../etc/cognitive-graphs/train-of-thought.json', import.meta.url), 'utf8'),
+  ) as { nodes: Array<{ id: string; data: { nodeType: string; properties?: Record<string, unknown> } }> };
+  const trainPersist = trainOfThought.nodes.find(node => node.id === 'persist');
+  assert.equal(trainPersist?.data.nodeType, 'inner_dialogue_buffer');
+  assert.equal(trainPersist?.data.properties?.role, 'thought', 'train-of-thought persists narrative synthesis as continuity-bearing thought');
   assert.equal(hasEdge('tool-dispatch', 'speechText', 'tts-out', 'conversation'), true);
   assert.equal(hasEdge('tool-dispatch', 'dispatchState', 'tool-wait', 'dispatchState'), true);
   assert.equal(hasEdge('tool-wait', 'messages', 'reasoning-model', 'messages'), true);

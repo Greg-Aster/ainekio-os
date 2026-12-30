@@ -170,6 +170,7 @@ test('unified environment-mode runs direct native tool loop for physical gesture
     reasoningIndex = 0
     const spoken: string[] = []
     const spokenThoughts: string[] = []
+    const dispatchOrder: string[] = []
     const store = new ExecutionStore(':memory:')
     const definition = executionDefinition(envGraph)
     const execution = store.create('routing-fixture', definition)
@@ -179,8 +180,14 @@ test('unified environment-mode runs direct native tool loop for physical gesture
       conversation_history: async () => ({ history: [] }),
       inner_dialogue_buffer: async (inputs: any) => ({ saved: true, persisted: true, entries: inputs.entries ?? [], passthrough: inputs.passthrough }),
       tts: async (inputs: any) => {
-        if (inputs.conversation) spoken.push(String(inputs.conversation))
-        if (inputs.innerDialogue) spokenThoughts.push(String(inputs.innerDialogue))
+        if (inputs.conversation) {
+          spoken.push(String(inputs.conversation))
+          dispatchOrder.push(`conversation:${inputs.conversation}`)
+        }
+        if (inputs.innerDialogue) {
+          spokenThoughts.push(String(inputs.innerDialogue))
+          dispatchOrder.push(`inner:${inputs.innerDialogue}`)
+        }
         return { queued: true, itemId: 'tts-1' }
       },
       workflow_call: async () => ({ executed: true }),
@@ -207,7 +214,7 @@ test('unified environment-mode runs direct native tool loop for physical gesture
           state = await executeGraph(envGraph, {}, undefined, undefined, { store, lease, resumeEventId: ev.eventId })
         }
       }
-      return { state, spoken, spokenThoughts }
+      return { state, spoken, spokenThoughts, dispatchOrder }
     } finally {
       for (const [key, fn] of originals) nodeExecutors.set(key, fn)
       store.close()
@@ -262,7 +269,12 @@ test('unified environment-mode runs direct native tool loop for physical gesture
     assert.equal(calls[0].options.enableThinking, true, 'Interactive human iteration 1 runs with uniform enableThinking=true')
     assert.equal(calls[0].options.reasoningEffort, 'low')
     assert.deepEqual(directChat.spoken, ['Sure thing, waving now!'])
-    assert.deepEqual(directChat.spokenThoughts, [], 'Outward conversation reply is never cancelled by competing dev inner TTS on the same step')
+    assert.deepEqual(directChat.spokenThoughts, ['Replying warmly.'])
+    assert.deepEqual(
+      directChat.dispatchOrder,
+      ['inner:Replying warmly.', 'conversation:Sure thing, waving now!'],
+      'tts-thinking-out dispatches ahead of tts-out via topological control edge for same-step Kiolec -> Kokoro FIFO ordering',
+    )
   } finally {
     unsubscribe()
   }
@@ -323,6 +335,7 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
 
   const spokenTimeline: Array<{ step: number; text: string }> = []
   const thinkingTimeline: Array<{ step: number; text: string }> = []
+  const combinedTimeline: Array<{ step: number; mode: 'inner' | 'conversation'; text: string }> = []
   const recordedInnerEntries: any[] = []
   let deliveryCalls = 0
   let statusCalls = 0
@@ -340,11 +353,15 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
     },
     tts: async (inputs: any) => {
       if (inputs.conversation) {
-        spokenTimeline.push({ step: reasoningIndex, text: String(inputs.conversation) })
+        const text = String(inputs.conversation)
+        spokenTimeline.push({ step: reasoningIndex, text })
+        combinedTimeline.push({ step: reasoningIndex, mode: 'conversation', text })
         return { queued: true, itemId: `tts-${spokenTimeline.length}`, delivery: { accepted: true, route: 'robot' } }
       }
       if (inputs.innerDialogue) {
-        thinkingTimeline.push({ step: reasoningIndex, text: String(inputs.innerDialogue) })
+        const text = String(inputs.innerDialogue)
+        thinkingTimeline.push({ step: reasoningIndex, text })
+        combinedTimeline.push({ step: reasoningIndex, mode: 'inner', text })
         return { queued: true, itemId: `tts-inner-${thinkingTimeline.length}`, delivery: { accepted: true, route: 'robot' } }
       }
       return { queued: false, itemId: '' }
@@ -375,8 +392,19 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
     assert.equal(spokenTimeline[0].text, 'Looking around for your keys now.')
     assert.deepEqual(
       thinkingTimeline.map(item => item.text),
-      ['Check what is currently visible before moving.', 'Capture a photo to inspect the desk.'],
-      'Dev thinking-aloud TTS fires on silent tool steps (Steps 1 & 3) before tool-wait suspends, without competing with Step 2 outward speech',
+      [
+        'Check what is currently visible before moving.',
+        'Check again and tell the user I am searching.',
+        'Capture a photo to inspect the desk.',
+      ],
+      'Inner Kiolec TTS fires on every step with thoughts, ordered ahead of Step 2 outward Kokoro speech',
+    )
+    assert.deepEqual(
+      combinedTimeline.filter(item => item.step === 2),
+      [
+        { step: 2, mode: 'inner', text: 'Check again and tell the user I am searching.' },
+        { step: 2, mode: 'conversation', text: 'Looking around for your keys now.' },
+      ],
     )
 
     // Verify duplicate call metadata on Step 2's tc_2a without triggering any Gate 3 breaker
@@ -459,7 +487,14 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
 
     assert.equal(spokenTimeline.length, 2)
     assert.equal(spokenTimeline[1].text, 'Found your keys right on the desk!')
-    assert.equal(thinkingTimeline.length, 2, 'Step 4 speaks final reply without competing inner TTS')
+    assert.equal(thinkingTimeline.length, 4, 'All 4 steps emit inner thought ahead of any same-step outward speech')
+    assert.deepEqual(
+      combinedTimeline.filter(item => item.step === 4),
+      [
+        { step: 4, mode: 'inner', text: 'Found the keys on the desk.' },
+        { step: 4, mode: 'conversation', text: 'Found your keys right on the desk!' },
+      ],
+    )
     assert.equal(recordedInnerEntries.length, 4, 'Inner Dialogue Buffer records full reasoning on all 4 steps including spoken steps')
     assert.equal(recordedInnerEntries[0].role, 'reasoning')
     assert.equal(deliveryCalls, 2, 'Mid-loop speak_aloud and terminal speak_final each deliver once in real time')

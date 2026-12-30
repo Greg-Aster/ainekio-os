@@ -10,6 +10,7 @@ import { loadBufferForUser } from '../../conversation-buffer.js'
 import { initializeEncryption, lockProfile } from '../../encryption.js'
 import { eventBus } from '../../infrastructure/event-bus/client.js'
 import { getProfilePaths, registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js'
+import { readForegroundMindState } from '../../subconscious-governor/foreground-mind.js'
 import { getProfileStorageConfig } from '../../users.js'
 import { SemanticSearchNode } from '../context/semantic-search.node.js'
 import { InnerDialogueSaverNode } from '../cognitive/inner-dialogue-saver.node.js'
@@ -534,4 +535,60 @@ test('ConversationBufferNode strips raw Big Brother result blobs from meta, rout
     environmentId: 'attic-studio',
     isSimulated: false,
   })
+})
+
+test('Slice 3B: InnerDialogueBufferNode and InnerDialogueSaverNode preserve agent vs user source on role:thought and protect ForegroundMind from user compose thoughts', async t => {
+  const { alice } = setupTwoProfiles(t)
+
+  // 1. Companion inner thought updates ForegroundMind.activeInnerThread with source='agent'
+  const agentThought = 'I wonder what is behind the bookshelf near the window.'
+  const agentAdmission = await InnerDialogueBufferNode.execute(
+    {
+      entries: [{
+        role: 'thought',
+        content: agentThought,
+        meta: {
+          dialogueSource: 'environment-mode',
+          source: 'agent',
+          type: 'inner_thought',
+          idempotencyKey: 'agent-thought-1',
+        },
+      }],
+    },
+    { username: alice, recordPersonaMemory: true, memoryTimestamp: '2026-12-29T23:55:00.000Z' },
+    {},
+  )
+  assert.equal(agentAdmission.entries[0]?.meta?.source, 'agent')
+  assert.equal(agentAdmission.entries[0]?.meta?.type, 'inner_thought')
+  await InnerDialogueSaverNode.execute({ entries: agentAdmission.entries }, { username: alice, recordPersonaMemory: true }, {})
+  assert.equal(readForegroundMindState(alice).activeInnerThread, agentThought)
+
+  // 2. Train-of-thought single-text admission defaults role:'thought' source to 'agent'
+  const totThought = 'The quiet room leaves space to connect earlier observations about light and shadow.'
+  const totAdmission = await InnerDialogueBufferNode.execute(
+    { text: totThought },
+    { username: alice, idempotencyKey: 'tot-exec-1', memoryTimestamp: '2026-12-29T23:55:30.000Z' },
+    { role: 'thought', dialogueSource: 'train-of-thought', tags: ['train-of-thought', 'inner'] },
+  )
+  assert.equal(totAdmission.entry?.meta?.source, 'agent')
+  await InnerDialogueSaverNode.execute({ entries: totAdmission.entries }, { username: alice, recordPersonaMemory: true }, {})
+  assert.equal(readForegroundMindState(alice).activeInnerThread, totThought)
+
+  // 3. Human composeTarget='inner' user_thought defaults source to 'user' and never overwrites activeInnerThread
+  const userThought = 'Greg typed a private inner message here.'
+  const userAdmission = await InnerDialogueBufferNode.execute(
+    {
+      text: userThought,
+      metadata: { type: 'user_thought', idempotencyKey: 'user-thought-1' },
+    },
+    { username: alice, recordPersonaMemory: true, memoryTimestamp: '2026-12-29T23:56:00.000Z' },
+    { role: 'thought', dialogueSource: 'user-thought', tags: ['user-thought', 'inner'] },
+  )
+  assert.equal(userAdmission.entry?.meta?.source, 'user')
+  await InnerDialogueSaverNode.execute({ entries: userAdmission.entries }, { username: alice, recordPersonaMemory: true }, {})
+  assert.equal(
+    readForegroundMindState(alice).activeInnerThread,
+    totThought,
+    'User composeTarget="inner" thought must not overwrite companion ForegroundMindState.activeInnerThread',
+  )
 })

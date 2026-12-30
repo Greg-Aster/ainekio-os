@@ -814,6 +814,19 @@
       }
     },
     {
+      "id": "e-thinking-tts-before-conversation-tts",
+      "source": "tts-thinking-out",
+      "sourceHandle": "queued",
+      "target": "tts-out",
+      "targetHandle": "text",
+      "type": "default",
+      "data": {
+        "type": "boolean",
+        "kind": "control",
+        "comment": "Order inner Kiolec thought ahead of outward Kokoro speech on same-step FIFO delivery"
+      }
+    },
+    {
       "id": "e-dispatch-state-wait",
       "source": "tool-dispatch",
       "sourceHandle": "dispatchState",

@@ -100,7 +100,7 @@
           "tags": ["train-of-thought", "associative", "inner"],
           "dialogueSource": "train-of-thought",
           "displayColor": "#8b5cf6",
-          "role": "reasoning"
+          "role": "thought"
         }
       }
     },

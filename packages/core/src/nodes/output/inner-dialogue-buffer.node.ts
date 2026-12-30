@@ -137,11 +137,23 @@ const admitSingle: NodeExecutor = async (inputs, context, properties) => {
   const bodyProvenance = sanitizedExplicitMeta.body === undefined && sanitizedMetadataInput.body === undefined
     ? resolveEmbodiedBodyMetadata(context.environmentObservation, typeof context.sessionId === 'string' ? context.sessionId : null)
     : null;
+  const rawExplicitSource = typeof sanitizedMetadataInput.source === 'string' && sanitizedMetadataInput.source.trim()
+    ? sanitizedMetadataInput.source.trim()
+    : typeof sanitizedExplicitMeta.source === 'string' && sanitizedExplicitMeta.source.trim()
+      ? sanitizedExplicitMeta.source.trim()
+      : '';
+  const effectiveType = typeof sanitizedMetadataInput.type === 'string' && sanitizedMetadataInput.type.trim()
+    ? sanitizedMetadataInput.type.trim()
+    : typeof sanitizedExplicitMeta.type === 'string' && sanitizedExplicitMeta.type.trim()
+      ? sanitizedExplicitMeta.type.trim()
+      : role;
+  const isUserThought = effectiveType === 'user_thought'
+    || (dialogueSource === 'user-thought' && effectiveType !== 'inner_response');
   const meta = {
-    type: role,
-    source: role === 'thought' ? 'user' : 'agent',
+    type: effectiveType,
     ...sanitizedExplicitMeta,
     ...sanitizedMetadataInput,
+    source: rawExplicitSource || (isUserThought ? 'user' : 'agent'),
     ...(bodyProvenance ? { body: bodyProvenance } : {}),
     tags,
     ...(dialogueSource ? { dialogueSource } : {}),

@@ -114,6 +114,9 @@ const execute: NodeExecutor = async (inputs, context, properties = {}) => {
       : entry.role === 'daydream'
         ? 'daydream'
         : 'inner_dialogue';
+    const isUserThought = entry.meta?.source === 'user'
+      || entry.meta?.type === 'user_thought'
+      || (entry.meta?.dialogueSource === 'user-thought' && entry.meta?.type !== 'inner_response');
     return captureEventWithDetails(entry.content, {
       username,
       type,
@@ -126,7 +129,7 @@ const execute: NodeExecutor = async (inputs, context, properties = {}) => {
         ...(context.originatingCognitiveMode ? { cognitiveMode: context.originatingCognitiveMode } : {}),
         ...entry.meta,
         role: entry.role,
-        source: entry.meta?.source || (entry.role === 'thought' ? 'user' : 'agent'),
+        source: entry.meta?.source || (isUserThought ? 'user' : 'agent'),
         sessionId: entry.meta?.sessionId || context.sessionId,
         nodeType: 'inner_dialogue_saver',
         skipDedup: true,
@@ -136,6 +139,13 @@ const execute: NodeExecutor = async (inputs, context, properties = {}) => {
 
   for (const entry of selectedEntries) {
     if (entry.role !== 'reflection' && entry.role !== 'thought') continue;
+    if (
+      entry.meta?.source === 'user'
+      || entry.meta?.type === 'user_thought'
+      || (entry.meta?.dialogueSource === 'user-thought' && entry.meta?.type !== 'inner_response')
+    ) {
+      continue;
+    }
     if (isOperationalStatusInnerEntry(entry.meta)) continue;
     try {
       recordInnerThoughtInForegroundMind(username, {

@@ -88,6 +88,30 @@ function normalizeAutonomousSilence(text: string, origin: EmbodiedTurnOrigin): s
   return trimmed;
 }
 
+const PURE_ASTERISK_STAGE_DIRECTION_LINE_RE = /^\s*(?:(?<!\*)\*[^*\n]+\*(?!\*)[.,!?;:\s]*)+$/gm;
+const INLINE_SINGLE_ASTERISK_STAGE_DIRECTION_RE = /(?<!\*)\*[^*\n]+\*(?!\*)/g;
+
+/**
+ * Strips pure single-asterisk `*stage direction*` lines from `assistant.content`
+ * (preserving `**bold**` markdown), and when the step also carries an explicit
+ * `speak_aloud(mode="conversation")` call, strips inline `*stage direction*`
+ * spans so stage directions never leak into Kokoro TTS alongside `speak_aloud`.
+ */
+export function stripAssistantStageDirections(
+  raw: string,
+  hasExplicitConversationSpeakAloud = false,
+): string {
+  if (!raw) return '';
+  let cleaned = raw.replace(PURE_ASTERISK_STAGE_DIRECTION_LINE_RE, '');
+  if (hasExplicitConversationSpeakAloud) {
+    cleaned = cleaned.replace(INLINE_SINGLE_ASTERISK_STAGE_DIRECTION_RE, ' ');
+  }
+  return cleaned
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function normalizeActionCoarticulation(
   raw: ActionCoarticulationEnvelope | undefined,
 ): ActionCoarticulationEnvelope | undefined {
@@ -165,7 +189,17 @@ export function resolveLeadingNonTerminalAssistantSpeech(params: {
     entry => entry.toolName === 'complete_or_park_objective',
   );
   if (hasTerminalCall) return '';
-  const candidate = normalizeAutonomousSilence(params.assistantText, params.origin);
+  const hasExplicitConversationSpeakAloud = params.parsedToolCalls.some(entry => {
+    if (entry.parsed.error || entry.toolName !== 'speak_aloud') return false;
+    const mode = entry.parsed.args.mode === 'inner' ? 'inner' : 'conversation';
+    const text = typeof entry.parsed.args.text === 'string' ? entry.parsed.args.text.trim() : '';
+    return mode === 'conversation' && Boolean(text);
+  });
+  const strippedAssistantText = stripAssistantStageDirections(
+    params.assistantText,
+    hasExplicitConversationSpeakAloud,
+  );
+  const candidate = normalizeAutonomousSilence(strippedAssistantText, params.origin);
   if (!candidate) return '';
   const normCandidate = normalizeSpokenKey(candidate);
   if (!normCandidate) return '';
