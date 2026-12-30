@@ -8,7 +8,7 @@ executor and the web editor.
 | Graph file | Purpose and primary owner |
 | --- | --- |
 | `dual-mode.json` | Unified interactive chat graph serving `dual`, `agent`, and `emulation` modes plus structured card replies (`response-pipeline`), with LLM `slim_triage`, conditional `memory_router`, conditional `big_brother_tool_request`, `model_router` (`persona`), and shared outward delivery (`conversation_buffer`, `memory_capture`, `stream_writer`, `tts`, `environment_send_text`). |
-| `environment-mode.json` | Unified 14-node single-model embodied companion graph for human turns, all physical body events (`wake`, `rapid_movement`, `tipped`, `servo_stall`, and custom body events; `origin: "body_event"`), and embodied autonomous intentions (`origin: "autonomy"`): `Turn Input`, `Robot State`, `Conversation History` (`includeInnerDialogue: true`), `Loop Context Init` (entering directly without `0.8B` pre-triage or `0.8B` 1-shot lanes, wiring `modelRole: persona \| autonomy` for dynamic `Qwen4-35B-A3B` Persona + `tool-loop` LoRA co-loading, uniform `enableThinking: true` with `reasoningEffort: "low"` bounded by `reasoning-budget = 256` across `human`, `body_event`, and `autonomy` turns, and inline `observation.visual` projection on `body_event` turns), `Embodied Reasoning Loop`, `Embodied Tool Dispatch`, `Conversation TTS Output` (`tts-out`), `Inner Dialogue Buffer`, `Inner Dialogue Memory Saver`, `Speak Thoughts Aloud (Dev) TTS Output` (`tts-thinking-out`, ordered ahead of `tts-out` via a `data: { "kind": "control" }` FIFO edge), `Embodied Tool Wait`, `Deliver Final Reply`, `Conversation Image Output` (`image-out`), and single-owner `Robot Status Out`. |
+| `environment-mode.json` | Unified 14-node single-model embodied companion graph for human turns, all physical body events (`wake`, `rapid_movement`, `tipped`, `servo_stall`, and custom body events; `origin: "body_event"`), and embodied autonomous intentions (`origin: "autonomy"`): `Turn Input`, `Robot State`, `Conversation History` (`includeInnerDialogue: true`), `Loop Context Init` (entering directly without `0.8B` pre-triage or `0.8B` 1-shot lanes, wiring `modelRole: persona \| autonomy` for dynamic `Qwen4-35B-A3B` Persona + `tool-loop` LoRA co-loading, purposeful `enableThinking` — `false` for Step 1 interactive `origin: "human"` turns and idle `body_event` turns without an interrupted goal; `true` with untruncated `reasoning-budget = -1` for `origin: "autonomy"` and interrupted active-goal/emergency `body_event` recovery — and inline `observation.visual` projection on `body_event` turns), `Embodied Reasoning Loop`, `Embodied Tool Dispatch`, `Conversation TTS Output` (`tts-out`), `Inner Dialogue Buffer`, `Inner Dialogue Memory Saver`, `Speak Thoughts Aloud (Dev) TTS Output` (`tts-thinking-out`, ordered ahead of `tts-out` via a `data: { "kind": "control" }` FIFO edge), `Embodied Tool Wait` (keeping `enableThinking: false` after speech/expression-only steps and enabling `enableThinking: true` on Step 2+ `sense_environment` / `move_body` / `delegate_operator` / multi-step objective evaluation while preserving `<|im_start|>system` token-0 KV cache), `Deliver Final Reply`, `Conversation Image Output` (`image-out`), and single-owner `Robot Status Out`. |
 | `environment-conversation-mode.json` | Shared outward delivery subgraph owning Conversation/Terminal Buffer, long-term Memory Saver, Body Control text stream, Stream Writer, and conditional standalone `TTS Output` (skipped when parent `environment-mode.json` already spoke). |
 | `robot-autonomy-controller-mode.json` | 9-node `5 Hz` `SubconsciousCore` neural governor controller (`usesLLM: false`) shared by `Semi` (`[0, 100]` continuous drive integration triggering at `100%`) and `Full` (5 parallel output heads governing drives, non-blocking social reflexes, objective park/steer/resume, desire cue resonance, and System-2 escalation): loads inputs, observation, task catalog, active/cue-recalled desires, recent conversation, and recent inner dialogue through `salience_governor` → `active_operator_dispatch` → `System Buffer: Autonomy Dispatch` (`system_buffer`, zero `Inner Dialogue` or `TTS Output` nodes). |
 | `robot-active-task-mode.json` | Sole physical task executor invoked inside durable Environment Mode executions for exploratory/metric `walk` & `relative_turn`, visible-detection `approach`, Freestyle gestures, ongoing visual behaviors, asynchronous identification, and live gait steering. |
@@ -54,9 +54,29 @@ executor and the web editor.
   (`robot-autonomy-controller-mode.json`, `desire-planner.json`, and
   `desire-executor.json`) write solely to `system_buffer` with zero `TTS Output`
   nodes.
+- **Purposeful Reasoning & immediate conversational responsiveness:** Interactive
+  `origin: "human"` turns enter Step 1 with `enableThinking: false`, idle
+  `body_event` turns without an interrupted goal run `enableThinking: false`, and
+  Step 2+ continuations after speech/expression-only steps stay
+  `enableThinking: false` so talking and gesturing are immediate. Native `<think>`
+  (`enableThinking: true` with untruncated `reasoning-budget = -1`) is enabled
+  **only** when reasoning has a concrete embodied or contemplative purpose —
+  `origin: "autonomy"` deliberation, contemplative background graphs
+  (`curiosity-mode.json`, `reflector-mode.json`, `train-of-thought.json`,
+  `dreamer-mode.json`), interrupted active-goal/emergency `body_event` recovery,
+  and Step 2+ continuations evaluating `sense_environment` visual/depth/sector
+  data, `move_body` path/obstacle/stall telemetry, `delegate_capability` /
+  `delegate_operator` results, or active multi-step objectives — while keeping
+  `<|im_start|>system` token-0 invariant so `enable_thinking: false <-> true`
+  transitions preserve the prompt KV cache. Turning `enableThinking: true` on
+  globally for conversation/reactive turns or adding `--reasoning-budget`
+  token-truncation caps is strictly prohibited (multi-second conversational pauses
+  constitute a broken companion and are locked by `pnpm test:qualification`).
 - **Unified context-aware body events:** All physical body events (`wake`,
   `rapid_movement`, `tipped`, `servo_stall`, and custom body events) route into
-  `environment-mode.json` (`origin: "body_event"`, `enableThinking: true`) with
+  `environment-mode.json` (`origin: "body_event"` — `enableThinking: false` when
+  idle without an interrupted goal, `enableThinking: true` on interrupted
+  active-goal/emergency recovery or Step 2+ sensor/motion evaluation) with
   full `Conversation History`, `Inner Dialogue`, `ForegroundMind` continuity
   (parking objectives interrupted by physical disruptions), inline fresh
   `observation.visual` camera evidence when image-capable, and standard

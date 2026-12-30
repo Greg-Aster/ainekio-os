@@ -437,7 +437,7 @@ arguments. Native demand loading and idle sleep own weight residency. Inventory
 and health reads do not load weights; model-qualified property or adapter reads
 can load the selected worker. The service runs with `--models-max 0` so router
 mode does not impose an artificial model-count eviction cap alongside actual
-hardware memory limits. The desktop `:8080` preset centers all Ainekio OS LLM roles on one resident `qwen4-35b-a3b` MoE worker (`ctx-size = 131072`, `parallel = 1`, `kv-unified = true`, `cache-type-k = q8_0`, `cache-type-v = q4_0`, `reasoning-budget = 256`, `no-reasoning-preserve = true`, `mmproj`, with `:0`-initialized request-local GGUF LoRAs via `lora-scaled` for the graduated `35B` Persona LoRA, `tool-loop-distilled-35b`, and `coding-agent-35b`; single-GPU hosts retain an optional `[qwen3.5:9b]` fallback preset), while isolating Body Control's Freestyle motion generator onto an offline-merged `Q4_K_M` `Qwen3.5-0.8B` motion DSL deployment (`freestyle-dsl-v1-qwen3.5-0.8b.Q4_K_M.gguf`, `device = none` / `gpu-layers = 0` on CPU-pinned presets or isolated secondary device — see [Models and learning](MODELS_AND_LEARNING.md#intended-model-specialization-and-learned-persona)).
+hardware memory limits. The desktop `:8080` preset centers all Ainekio OS LLM roles on one resident `qwen4-35b-a3b` MoE worker (`ctx-size = 131072`, `parallel = 1`, `kv-unified = true`, `cache-type-k = q8_0`, `cache-type-v = q4_0`, `reasoning-budget = -1` untruncated, `no-reasoning-preserve = true`, `mmproj`, with `:0`-initialized request-local GGUF LoRAs via `lora-scaled` for the graduated `35B` Persona LoRA, `tool-loop-distilled-35b`, and `coding-agent-35b`; single-GPU hosts retain an optional `[qwen3.5:9b]` fallback preset), while isolating Body Control's Freestyle motion generator onto an offline-merged `Q4_K_M` `Qwen3.5-0.8B` motion DSL deployment (`freestyle-dsl-v1-qwen3.5-0.8b.Q4_K_M.gguf`, `device = none` / `gpu-layers = 0` on CPU-pinned presets or isolated secondary device — see [Models and learning](MODELS_AND_LEARNING.md#intended-model-specialization-and-learned-persona)).
 
 **Multi-LoRA co-loading on `[qwen4-35b-a3b]` and staged persona handoff:**
 The `Qwen4-35B-A3B` Persona LoRA (`adapter.gguf` — identity, voice, values, and
@@ -538,12 +538,21 @@ changes.
    human `composeTarget === "inner"` inputs with `meta.source: "user"`, plus
    `reflection`, `daydream`, and `dream`) with
    `includeInnerDialogue: true` for continuity of thought, and `Loop Context Init`
-   enters directly without a `0.8B` pre-triage or separate `0.8B` 1-shot LLM call
-   (uniform `enableThinking: true`, `reasoningEffort: "low"` across `human`,
-   `body_event`, and `autonomy` turns, overriding the `reasoning-model` node's
-   static template default with zero-thinking assistant prefill removed and
-   native `<think>` tokens bounded by `llama-server` `reasoning-budget = 256` with
-   `no-reasoning-preserve = true`).
+   enters directly without a `0.8B` pre-triage or separate `0.8B` 1-shot LLM call,
+   computing **Purposeful Reasoning** per step (`enableThinking: false` on Step 1
+   interactive `origin: "human"` turns, idle `body_event` turns without an
+   interrupted goal, and Step 2+ continuations after speech/expression-only steps
+   for immediate conversational responsiveness; `enableThinking: true` with
+   untruncated `llama-server` `reasoning-budget = -1` and `no-reasoning-preserve = true`
+   only on `origin: "autonomy"` goal deliberation, interrupted active-goal/emergency
+   `body_event` recovery, and Step 2+ continuations in `embodied_tool_wait`
+   evaluating `sense_environment` visual/depth/sector data, `move_body`
+   path/obstacle/stall telemetry, `delegate_capability` / `delegate_operator`
+   results, or active multi-step objectives—while keeping `<|im_start|>system`
+   token-0 invariant so `enable_thinking: false <-> true` transitions preserve
+   the prompt KV cache; global `enableThinking: true` on conversation/reactive
+   turns and `--reasoning-budget` token-truncation caps are prohibited and locked
+   by `pnpm test:qualification`).
    `Loop Context Init` emits `[system, ...priorUserAssistantTurns, activeTurnUserEnvelope]`
    via [`tool-loop-dialogue-prefix.ts`](../../packages/core/src/environment-interface/tool-loop-dialogue-prefix.ts)
    (inserting explicit `[Body event: <kind>]` `user` turn boundaries, coalescing

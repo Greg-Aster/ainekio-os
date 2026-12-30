@@ -117,7 +117,7 @@ owner-confirmed and non-negotiable:
      | **2. Calculation** | Deterministic spatial geometry & optical tracking without opinion | `3–5 Hz` 3D floor-plane `MoGe-2` projection, LK/RANSAC ground tracking, 1D along-track distance completion, `< 0.30 m` protrusion & `3.5 s` stall stop in standing `hold` | Zero hardcoded obstacle-avoidance turns, zero overshoot sign-reversals, zero mandatory 8-sector checklists |
      | **3. Unconscious Mind** | Continuous interoceptive feeling, parallel social reflexes & attention ignition | `5 Hz` (`200 ms`) `15.05M`-param CPU `SubconsciousCore` (`0%` idle GPU) + 6-field `HomeostaticAffectState` (`valence`, `arousal`, `socialWarmth`, `curiosityDrive`, `restlessness`, `cognitiveLoad`) | Zero cron timers, fixed task rotations, scalar cooldown hacks, or awake startup `Desire Generator` scans |
      | **4. Habit & Character** | Expressive motion translation & consolidated weight-space identity | CPU-isolated `Freestyle` motion generator (offline-merged `Q4_K_M` `0.8B` GGUF now; targeting a smaller merged causal model + compact motion DSL for zero-VRAM SBCs) and 4-stage evolving `Qwen4-35B-A3B` Persona LoRA on native `Qwen4-35B-A3B` | Zero memorized stock self-intros (*"Hello, I am Ainekio"*), ungrounded `"GPS"` text, unverified sightings, or `release_servos: true` collapses |
-     | **5. Conscious Choice (`The Why`)** | Unified Global Workspace, multimodal comprehension & intentional agency | Single 14-node `environment-mode.json` (`Qwen4-35B-A3B` `896×672` VLM + Stage-3 Persona LoRA, direct block-anchored KV-cached entry without `0.8B` pre-triage or `promptDistilled` SFT header stripping, `Conversation History` `limit: 24, blockStride: 8` native prefix turns, `Inner Dialogue` `<= 25%` `<think>` cap, `ForegroundMind` `18h`/`4h` dream/daydream residue & active/parked goals) across human, `body_event`, and `autonomy` turns | Zero split-brain amnesiac side graphs; zero hidden TTS calls outside visible `TTS Output` nodes (`tts-thinking-out` `muted: true` by default) |
+     | **5. Conscious Choice (`The Why`)** | Unified Global Workspace, multimodal comprehension & purposeful agency | Single 14-node `environment-mode.json` (`Qwen4-35B-A3B` `896×672` VLM + Stage-3 Persona LoRA, direct block-anchored KV-cached entry without `0.8B` pre-triage or `promptDistilled` SFT header stripping, `Conversation History` `limit: 24, blockStride: 8` native prefix turns, **Purposeful Reasoning** (`enableThinking: false` for Step 1 interactive `origin: "human"` conversation, idle `body_event` turns without an interrupted goal, and Step 2+ speech/expression-only continuations; `enableThinking: true` with untruncated `reasoning-budget = -1` only for `origin: "autonomy"` deliberation, contemplative background workflows, interrupted active-goal/emergency `body_event` recovery, and Step 2+ `sense_environment` / `move_body` / `delegate_operator` / multi-step objective evaluation, keeping `<|im_start|>system` token-0 invariant across `false <-> true` KV-cache transitions), `Inner Dialogue` `<= 25%` `<think>` cap, `ForegroundMind` `18h`/`4h` dream/daydream residue & active/parked goals) | Zero split-brain amnesiac side graphs; zero global `enableThinking: true` on conversation/reactive turns or `--reasoning-budget` truncation caps; zero hidden TTS calls outside visible `TTS Output` nodes (`tts-thinking-out` `muted: true` by default) |
      | **6. Premeditation** | Self-authorship, dreams, weight consolidation & multi-week desires | 10-stage `Sleep Workflow` (`organizer` → `psychoanalyzer` → `curator` → `environment-training-curator` → `train-personalization` → `train-tool-loop` → `train-coding-lora` → `desire-generator` → `dreamer` → `rebuild-index`) | Never store dreams or self-retries as external physical fact; never hijack awake embodied presence with batch desire synthesis |
 2. **Staged Dynamic Persona LoRA & Continual Sleep Evolution:** A robot turned
    on for the first time has zero lived experience or training data to generate
@@ -179,13 +179,20 @@ owner-confirmed and non-negotiable:
 3. **Inner Dialogue (`inner`) two-tier mind, speaker attribution, and `origin: "autonomy"` carriers vs. System (`system`) operational telemetry:**
    - **Two-tier inner cognition in `conversation-buffer-inner.json`:**
      1. *Transient per-step `<think>` scratchpad (`role: "reasoning"`, `🤔 Reasoning` card):*
-        Emitted uniformly across `human`, `body_event`, and `autonomy` turns
-        (`enableThinking: true`, `reasoningEffort: "low"`, zero-thinking prefill
-        removed, bounded by `llama-server` `reasoning-budget = 256` with
-        `--no-reasoning-preserve`), capped at `<= 25%` of
-        `conversation-buffer-inner.json`, and excluded from cross-turn
-        `recent_inner_dialogue` replay, `SubconsciousCore` `streamMemories`,
-        `ForegroundMindState.activeInnerThread`, and Persona LoRA SFT curation.
+        Emitted **only on purposeful deliberation steps** (`enableThinking: true`
+        with untruncated `llama-server` `reasoning-budget = -1` and
+        `--no-reasoning-preserve` on `origin: "autonomy"` goal deliberation,
+        contemplative background workflows, interrupted active-goal/emergency
+        `body_event` recovery, and Step 2+ continuations evaluating
+        `sense_environment`, `move_body`, `delegate_capability` /
+        `delegate_operator`, or active multi-step objectives—while Step 1
+        interactive `origin: "human"` turns, idle `body_event` turns without an
+        interrupted goal, and Step 2+ speech/expression-only continuations run
+        `enableThinking: false` for immediate conversational responsiveness),
+        capped at `<= 25%` of `conversation-buffer-inner.json`, and excluded from
+        cross-turn `recent_inner_dialogue` replay, `SubconsciousCore`
+        `streamMemories`, `ForegroundMindState.activeInnerThread`, and Persona
+        LoRA SFT curation.
      2. *Continuity-bearing deliberate inner life:* First-person companion inner
         monologue (`speak_aloud(mode: "inner")`, `composeTarget === "inner"`
         companion replies, tool-free `origin === "autonomy"` thoughts, and
@@ -507,6 +514,29 @@ function has been demonstrated on the current installation.
 - Conversation can be valuable without creating a physical task or a durable
   goal; casual remarks are answered directly rather than hijacked by unverified
   passive detections ([companion exploration and discovery](COMPANION_BEHAVIOR.md#companion-exploration-and-discovery)).
+- **Purposeful Reasoning and immediate conversational responsiveness:**
+  1. *Immediate conversation and direct action (`enableThinking: false`):* All
+     interactive `origin: "human"` turns enter Step 1 with `enableThinking: false`,
+     idle `body_event` turns without an interrupted goal run `enableThinking: false`,
+     and Step 2+ continuations after speech/expression-only steps stay
+     `enableThinking: false` so talking and gesturing are immediate.
+  2. *Purposeful deliberation only (`enableThinking: true`, untruncated `reasoning-budget = -1`):*
+     Native `<think>` is enabled only when reasoning has a concrete embodied or
+     reflective purpose — `origin: "autonomy"` (`Full Auto` / `Semi-Auto` goal
+     deliberation), contemplative background workflows (`curiosity-mode`,
+     `reflector-mode`, `train-of-thought`, `dreamer-mode`), interrupted
+     active-goal or emergency `body_event` recovery, and Step 2+ continuations
+     evaluating `sense_environment` visual/depth/sector data, `move_body`
+     path/obstacle/stall telemetry, `delegate_capability` / `delegate_operator`
+     results, or active multi-step objectives — while keeping `<|im_start|>system`
+     token-0 invariant so `enable_thinking: false <-> true` transitions preserve
+     the prompt KV cache.
+  3. *Anti-regression lock for coding agents:* Turning `enableThinking: true` on
+     globally for conversation or reactive turns (freezing the companion for
+     multiple seconds per conversational turn) or adding `--reasoning-budget`
+     token-truncation caps is strictly prohibited; multi-second pauses during
+     conversation constitute a broken companion and are locked by
+     `pnpm test:qualification` (see [Qualification](QUALIFICATION.md)).
 - Persona, recent buffers, persistent memories and learned parameters have distinct
   roles. Relevant selected context retains speaker, source, time and uncertainty;
   imagined material does not become an observed event.
