@@ -437,7 +437,7 @@ arguments. Native demand loading and idle sleep own weight residency. Inventory
 and health reads do not load weights; model-qualified property or adapter reads
 can load the selected worker. The service runs with `--models-max 0` so router
 mode does not impose an artificial model-count eviction cap alongside actual
-hardware memory limits. The desktop `:8080` preset centers all GPU LLM roles on one resident `qwen4-35b-a3b` MoE worker across `CUDA0,CUDA1` (`ctx-size = 32768`, `cache-type-k = q8_0`, `cache-type-v = q4_0`, `mmproj`, with `:0`-initialized request-local GGUF LoRAs via `lora-scaled` for `tool-loop-distilled-35b`, the graduated `35B` Persona LoRA, and `coding-agent-35b`), keeping `0 MiB` of `0.8B` weights on GPU while isolating Body Control's Freestyle motion generator onto a CPU-only offline-merged `Q4_K_M` `Qwen3.5-0.8B` preset (`device = none`, `gpu-layers = 0`, `threads = 7` — see [Models and learning](MODELS_AND_LEARNING.md#intended-model-specialization-and-learned-persona)).
+hardware memory limits. The desktop `:8080` preset centers all GPU LLM roles on one resident `qwen4-35b-a3b` MoE worker across `CUDA0,CUDA1` (`ctx-size = 32768`, `cache-type-k = q8_0`, `cache-type-v = q4_0`, `reasoning-budget = 256`, `no-reasoning-preserve = true`, `mmproj`, with `:0`-initialized request-local GGUF LoRAs via `lora-scaled` for `tool-loop-distilled-35b`, the graduated `35B` Persona LoRA, and `coding-agent-35b`), keeping `0 MiB` of `0.8B` weights on GPU while isolating Body Control's Freestyle motion generator onto a CPU-only offline-merged `Q4_K_M` `Qwen3.5-0.8B` preset (`device = none`, `gpu-layers = 0`, `threads = 7` — see [Models and learning](MODELS_AND_LEARNING.md#intended-model-specialization-and-learned-persona)).
 
 **Multi-LoRA co-loading on `[qwen4-35b-a3b]` and staged persona handoff:**
 The `Qwen4-35B-A3B` Persona LoRA (`adapter.gguf` — identity, voice, values, and
@@ -516,12 +516,20 @@ changes.
 2. `Conversation History` loads block-anchored recent dialogue (`limit: 24, blockStride: 8`,
    using monotonic `meta.bufferSeq` in `conversation-buffer.ts` so the start anchor
    stays fixed across `8` consecutive appends for cross-turn `llama.cpp` KV prefix
-   reuse, while `conversation-buffer-inner.json` bounds raw `role: "reasoning"`
-   `<think>` traces to `<= 25%` so reflections, dreams, and thoughts survive) with
+   reuse, while `conversation-buffer-inner.json` separates transient per-step
+   `role: "reasoning"` `<think>` scratchpads — bounded to `<= 25%` of the buffer
+   and excluded from cross-turn prompt replay, `SubconsciousCore` `streamMemories`,
+   and `ForegroundMindState.activeInnerThread` — from continuity-bearing inner
+   life: companion `role: "thought"` entries with `meta.source: "agent"` from
+   `speak_aloud(mode: "inner")`, `composeTarget === "inner"` replies, tool-free
+   `origin === "autonomy"` thoughts, and `train-of-thought.json`, distinct from
+   human `composeTarget === "inner"` inputs with `meta.source: "user"`, plus
+   `reflection`, `daydream`, and `dream`) with
    `includeInnerDialogue: true` for continuity of thought, and `Loop Context Init`
    enters directly without a `0.8B` pre-triage or separate `0.8B` 1-shot LLM call
-   (`enableThinking: false` on interactive human iteration 1 for low-latency
-   response; `enableThinking: true` on `body_event` and `autonomy` turns).
+   (uniform `enableThinking: true`, `reasoningEffort: "low"` across `human`,
+   `body_event`, and `autonomy` turns, with zero-thinking prefill removed and
+   native `<think>` tokens bounded by `llama-server` `reasoning-budget = 256`).
    `Loop Context Init` emits `[system, ...priorUserAssistantTurns, activeTurnUserEnvelope]`
    so prior dialogue turns form a native KV-cacheable prefix while volatile robot
    state (including factual `robot.stance` from [`posture-intent.ts`](../../packages/core/src/environment-interface/posture-intent.ts)
@@ -540,15 +548,25 @@ changes.
    native tool loop (`model_router` → `embodied_tool_dispatch` → `embodied_tool_wait`
    back-edge) exposing 6 compact tools (`sense_environment`, `move_body`,
    `control_posture_or_expression`, `speak_aloud`, `delegate_operator`,
-   `complete_or_park_objective`). `embodied_tool_dispatch` routes outward speech
-   (`speechText`) to `Conversation TTS Output` (`tts-out`, `defaultMode: "conversation"`)
-   and internal reasoning (`thinking`) to `Inner Dialogue Buffer` (persisted to
-   long-term Persona Memory via `Inner Dialogue Memory Saver` and wired to
-   `Speak Thoughts Aloud (Dev) TTS Output`, `tts-thinking-out`,
+   `complete_or_park_objective`). `embodied_tool_dispatch` strips pure `*asterisk*`
+   stage-direction lines from `assistant.content`, routes outward speech
+   (`speechText` — using explicit `speak_aloud(mode: "conversation")` or
+   `complete_or_park_objective(speak_final=...)` on `origin: "autonomy"` turns so
+   tool-free autonomous plain text stays a private companion thought) to
+   `Conversation TTS Output` (`tts-out`, `defaultMode: "conversation"`), and routes
+   transient `<think>` (`role: "reasoning"`) plus companion inner monologue
+   (`role: "thought", meta.source: "agent"`) and `innerSpeechText` (preferring
+   explicit `speak_aloud(mode: "inner")` over `formatSpeakableThought(<think>)`
+   even on steps that also carry outward speech) to `Inner Dialogue Buffer`
+   (persisted to long-term Persona Memory via `Inner Dialogue Memory Saver`, which
+   updates `ForegroundMindState.activeInnerThread` only for `meta.source !== "user"`,
+   and wired to `Speak Thoughts Aloud (Dev) TTS Output`, `tts-thinking-out`,
    `defaultMode: "inner"`, `muted: true` by default via
-   [`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts)
-   so its passthrough edge stays intact while spoken inner thoughts stay off by
-   default on open microphones and toggle non-destructively in the Flow Editor).
+   [`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts),
+   with a visible `tts-thinking-out -> tts-out` `kind: "control"` edge ordering
+   Kiolec `KLC2` inner speech ahead of same-step Kokoro outward speech within the
+   shared `durable.executionId` FIFO speech lease whenever `tts.speakInnerDialogue: true`
+   or `muted: false`).
 3. While ordinary conversation and standalone one-shot photos/inspections keep
    `MoGe-2` unloaded, spatial room search and multi-step exploration
    (`sense_environment` with `curiosity_sectors: true`, `depth: true`, `points`,
@@ -686,9 +704,11 @@ earlier movement's outcome. See
   ([`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts),
   exposing a non-destructive `muted: boolean` property — `tts-out` for outward
   companion speech and `tts-thinking-out` with `muted: true` by default in
-  `environment-mode.json` so its `Inner Dialogue Buffer` passthrough edge stays
+  `environment-mode.json` — ordered ahead of `tts-out` via a visible
+  `kind: "control"` edge for same-step Kiolec `KLC2` → Kokoro FIFO delivery when
+  unmuted — so its `Inner Dialogue Buffer` passthrough edge stays
   intact while spoken inner thoughts stay off by default on open microphones and
-  toggle non-destructively in the Flow Editor, plus visible `TTS Output` nodes in
+  toggle non-destructively via `tts.speakInnerDialogue` or the Flow Editor, plus visible `TTS Output` nodes in
   speaking workflows) →
   Switch Stage 1 (MetaHuman profile `etc/voice.json` / `VoiceSettings.svelte`:
   `Off`, `Browser`, or `Body Control`, resolving per-mode providers via

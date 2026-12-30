@@ -1419,3 +1419,67 @@ test('foreground-mind: normalizeLoadedState scrubs persisted operational Agency/
     true,
   );
 });
+
+test('Slice 3D: assembleStateTokenSet attributes role:thought streamMemories to user when meta.source is user and to personaName when agent', async () => {
+  const thoughtUser = createUser('thought-speaker-user', 'fixture-password-123', 'standard');
+  const personaPath = path.join(tempRoot, 'profiles', thoughtUser.username, 'persona', 'core.json');
+  fs.mkdirSync(path.dirname(personaPath), { recursive: true });
+  fs.writeFileSync(
+    personaPath,
+    JSON.stringify({ identity: { name: 'Ainekio' }, personality: {}, values: { core: [] }, goals: {} }, null, 2),
+    'utf8',
+  );
+  const nowMs = Date.parse('2026-12-29T23:59:00.000Z');
+  const innerBufferPath = getBufferPathForUser(thoughtUser.username, 'inner');
+  fs.mkdirSync(path.dirname(innerBufferPath), { recursive: true });
+  fs.writeFileSync(
+    innerBufferPath,
+    JSON.stringify(
+      {
+        messages: [
+          {
+            role: 'thought',
+            content: 'Greg typed an unvoiced composeTarget=inner message.',
+            timestamp: nowMs - 10_000,
+            meta: {
+              idempotencyKey: 'user-thought-stream-1',
+              source: 'user',
+              type: 'user_thought',
+              dialogueSource: 'user-thought',
+            },
+          },
+          {
+            role: 'thought',
+            content: 'Ainekio deliberating quietly in first person.',
+            timestamp: nowMs - 5_000,
+            meta: {
+              idempotencyKey: 'agent-thought-stream-1',
+              source: 'agent',
+              type: 'inner_thought',
+              dialogueSource: 'environment-mode',
+            },
+          },
+        ],
+        lastUpdated: new Date(nowMs).toISOString(),
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
+
+  const tokens = await assembleStateTokenSet({
+    username: thoughtUser.username,
+    nowMs,
+    mode: 'full',
+    bodyConnected: false,
+  });
+  const userMem = tokens.streamMemories.find(m => m.id === 'user-thought-stream-1');
+  const agentMem = tokens.streamMemories.find(m => m.id === 'agent-thought-stream-1');
+  assert.ok(userMem, 'Expected user role:thought in streamMemories');
+  assert.ok(agentMem, 'Expected companion role:thought in streamMemories');
+  assert.equal(userMem.sourceKind, 'thought');
+  assert.equal(userMem.speaker, 'user');
+  assert.equal(agentMem.sourceKind, 'thought');
+  assert.equal(agentMem.speaker, 'Ainekio');
+});

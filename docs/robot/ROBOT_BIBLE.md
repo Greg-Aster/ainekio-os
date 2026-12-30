@@ -172,26 +172,72 @@ owner-confirmed and non-negotiable:
      and `candidateLoss <= baselineLoss` pass) → `train-tool-loop` →
      `train-coding-lora` → `run-desire-agent` → `dream` →
      `rebuild-index`.
-3. **Inner Dialogue (`inner`) window into the mind vs. System (`system`) operational telemetry:**
-   `Inner Dialogue Buffer` (`inner_dialogue_buffer`) and `Inner Dialogue Memory Saver`
-   (`inner_dialogue_saver`) record and persist only genuine first-person companion
-   thoughts (`thinking`, reflections, self-directed curiosity, dreams, and
-   daydreams) so the owner can inspect the companion's mind and recent inner
-   thoughts flow back into `etc/cognitive-graphs/environment-mode.json`
-   (`includeInnerDialogue: true`) for continuity of thought. Operational governor
-   dispatches and Agency review/execution status (`robot-autonomy-controller-mode.json`,
-   `desire-planner.json`, and `desire-executor.json`) route exclusively to
-   `System Buffer` (`system_buffer` → **System (`💻`)** tab, `state/conversation-buffer-system.json`)
-   and never enter `conversation-buffer-inner.json`, episodic memory, or TTS.
-4. **Visible node-graph `TTS Output` and two-stage switch routing:**
+3. **Inner Dialogue (`inner`) two-tier mind, speaker attribution, and `origin: "autonomy"` carriers vs. System (`system`) operational telemetry:**
+   - **Two-tier inner cognition in `conversation-buffer-inner.json`:**
+     1. *Transient per-step `<think>` scratchpad (`role: "reasoning"`, `🤔 Reasoning` card):*
+        Emitted uniformly across `human`, `body_event`, and `autonomy` turns
+        (`enableThinking: true`, `reasoningEffort: "low"`, zero-thinking prefill
+        removed, bounded by `llama-server` `reasoning-budget = 256` with
+        `--no-reasoning-preserve`), capped at `<= 25%` of
+        `conversation-buffer-inner.json`, and excluded from cross-turn
+        `recent_inner_dialogue` replay, `SubconsciousCore` `streamMemories`, and
+        `ForegroundMindState.activeInnerThread`.
+     2. *Continuity-bearing deliberate inner life:* First-person companion inner
+        monologue (`speak_aloud(mode: "inner")`, `composeTarget === "inner"`
+        companion replies, tool-free `origin === "autonomy"` thoughts, and
+        [`etc/cognitive-graphs/train-of-thought.json`](../../etc/cognitive-graphs/train-of-thought.json)
+        narrative syntheses persisted as `role: "thought", meta.source: "agent"`),
+        alongside `reflection` (`reflector-mode.json`, `curiosity-mode.json`
+        `inner-curiosity`), `daydream`, and `dream` (`dreamer-mode.json`). These
+        advance `ForegroundMindState`, replay into
+        [`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)
+        (`includeInnerDialogue: true`), and populate `SubconsciousCore`
+        `streamMemories`.
+   - **Speaker attribution on `role: "thought"` (`meta.source: "agent"` vs. `"user"`):**
+     Companion-authored `role: "thought"` entries carry `meta.source: "agent"`
+     (`type: "inner_thought"` / `"inner_response"`, `dialogueSource: "environment-mode"`
+     / `"train-of-thought"`), render left-aligned on `ReflectionCard` as
+     `💭 <Persona> · inner thought`, attribute `speaker` to `<Persona>` in
+     `SubconsciousCore`, and update `ForegroundMindState.activeInnerThread`.
+     Human-typed `composeTarget === "inner"` entries carry `meta.source: "user"`
+     (`type: "user_thought"`, `dialogueSource: "user-thought"`), render
+     right-aligned on `UserMessageCard` as `💭 You · unvoiced thought`, attribute
+     `speaker` to `'user'` in `SubconsciousCore`, and never overwrite
+     `ForegroundMindState.activeInnerThread`.
+   - **`origin: "autonomy"` outward vs. private carriers:** On `origin: "autonomy"`
+     turns, outward companion speech addressed to people uses explicit
+     `speak_aloud(mode: "conversation")` or
+     `complete_or_park_objective(speak_final=...)` (delivering to `tts-out` and
+     `Conversation Buffer`), whereas `<think>`, `speak_aloud(mode: "inner")`, and
+     tool-free plain text remain private companion inner thoughts (`Inner Dialogue Buffer`
+     + `tts-thinking-out`).
+   - **Operational telemetry separation:** Operational governor dispatches and
+     Agency review/execution status (`robot-autonomy-controller-mode.json`,
+     `desire-planner.json`, and `desire-executor.json`) route exclusively to
+     `System Buffer` (`system_buffer` → **System (`💻`)** tab,
+     `state/conversation-buffer-system.json`) and never enter
+     `conversation-buffer-inner.json`, episodic memory, or TTS.
+4. **Visible node-graph `TTS Output`, Kiolec (`KLC2`) inner-voice FIFO sequencing, and two-stage switch routing:**
    - All workflow speech is admitted **solely** through visible `TTS Output`
      (`nodeType: "tts"`) nodes on cognitive graph canvases — never hidden
      TypeScript TTS calls outside [`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts).
    - [`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)
      separates **outward companion speech** (`tts-out`, `defaultMode: "conversation"`
-     — natural talking, greeting, and muttering aloud, kept active in production)
-     from **spoken internal thoughts** (`tts-thinking-out`, `defaultMode: "inner"`,
-     wired from `Inner Dialogue Buffer`). `TTS Output` (`nodeType: "tts"`,
+     — natural talking, greeting, and muttering aloud, kept active in production;
+     pure `*asterisk*` stage-direction lines in `assistant.content` are stripped so
+     stage directions are never read aloud) from **spoken internal thoughts**
+     (`tts-thinking-out`, `defaultMode: "inner"`, wired from `Inner Dialogue Buffer`).
+     When `tts.speakInnerDialogue: true` (or per-node `muted: false`),
+     `embodied_tool_dispatch` emits `innerSpeechText` preferring explicit
+     `speak_aloud(mode: "inner")` over `formatSpeakableThought(<think>)` fallback
+     even on steps that also emit outward conversation speech, and the visible
+     `data: { "kind": "control" }` topological edge `tts-thinking-out -> tts-out`
+     dispatches `tts-thinking-out` (`kiolec_v2` / `KLC2`, `innerMode: true`)
+     **ahead of** `tts-out` (Kokoro outward speech) within the shared
+     `durable.executionId` FIFO speech lease (keeping coarticulation
+     `utteranceId` / `armTimeoutMs` bound strictly to outward `conversation`
+     beats while fresh outward turns still preempt independent background inner
+     workflows). `TTS Output` (`nodeType: "tts"`,
      [`packages/core/src/nodes/output/tts.node.ts`](../../packages/core/src/nodes/output/tts.node.ts))
      exposes a non-destructive `muted: boolean` property set to `muted: true` by
      default on `tts-thinking-out` and on every genuine first-person `defaultMode: "inner"`

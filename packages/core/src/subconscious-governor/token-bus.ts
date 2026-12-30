@@ -1758,10 +1758,11 @@ function assembleStreamMemoryTokens(params: {
     }
     if (!isWithinWindow(tsMs, maxAgeMs)) continue;
 
+    const isUserThought = role === 'thought' && (msg.meta?.source === 'user' || metaType === 'user_thought');
     recordCandidate({
       id: typeof msg.meta?.idempotencyKey === 'string' ? msg.meta.idempotencyKey : `inner-${sourceKind}-${idx}-${tsMs}`,
       sourceKind,
-      speaker: params.personaName,
+      speaker: isUserThought ? 'user' : params.personaName,
       text: msg.content,
       timestampMs: tsMs,
       hasDesireSeed: typeof msg.meta?.desireSeed === 'string' && Boolean(msg.meta.desireSeed.trim()),
