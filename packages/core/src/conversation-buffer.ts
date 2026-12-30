@@ -432,19 +432,34 @@ function pruneCanonicalBufferMessages(
 ): ConversationMessage[] {
   let retained = messages;
   if (mode === 'inner') {
-    const maxReasoning = Math.min(16, Math.max(4, Math.floor(maxMessages * 0.25)));
+    const hardCap = Math.min(16, Math.floor(maxMessages * 0.25));
     let reasoningTotal = 0;
     for (const msg of retained) {
       if (msg.role === 'reasoning') reasoningTotal += 1;
     }
-    if (reasoningTotal > maxReasoning) {
-      let dropRemaining = reasoningTotal - maxReasoning;
+    if (reasoningTotal > hardCap) {
+      let dropRemaining = reasoningTotal - hardCap;
       retained = retained.filter(msg => {
         if (msg.role !== 'reasoning' || dropRemaining <= 0) return true;
         dropRemaining -= 1;
         return false;
       });
+      reasoningTotal = hardCap;
     }
+    if (retained.length > maxMessages) {
+      retained = retained.slice(-maxMessages);
+      reasoningTotal = 0;
+      for (const msg of retained) {
+        if (msg.role === 'reasoning') reasoningTotal += 1;
+      }
+    }
+    while (retained.length >= 12 && reasoningTotal > Math.floor(retained.length * 0.25)) {
+      const oldestReasoningIdx = retained.findIndex(msg => msg.role === 'reasoning');
+      if (oldestReasoningIdx < 0) break;
+      retained = [...retained.slice(0, oldestReasoningIdx), ...retained.slice(oldestReasoningIdx + 1)];
+      reasoningTotal -= 1;
+    }
+    return retained;
   }
   if (retained.length > maxMessages) {
     retained = retained.slice(-maxMessages);

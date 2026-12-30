@@ -717,3 +717,87 @@ test('06:43-06:44 PM live regression: wake -> spoken/typed/inner human condolenc
     eventBus.disconnect();
   }
 });
+
+test('Cycle 3 19:09 PST / 03:09Z clock attribution: tool_loop user envelope exposes local_time and time_zone alongside UTC timestamp while keeping messages[0] timestamp-free and filtering implausible COCO affordances', async () => {
+  const prevTz = process.env.TZ;
+  try {
+    process.env.TZ = 'America/Los_Angeles';
+    const utcEvening = '2026-12-30T03:09:00.000Z';
+    const out = await executeToolLoopContextInit(
+      {
+        origin: 'autonomy',
+        isHuman: false,
+        instruction: 'Check the room quietly.',
+        observation: {
+          sessionId: 'ainekio-01',
+          environmentId: 'ainekio',
+          timestamp: utcEvening,
+          capabilities: { actions: ['move', 'captureImage'] },
+          state: {
+            adapterConnected: true,
+            body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', cameraReady: true, simulated: false },
+            spatialCuriosity: {
+              currentSector: 6,
+              headingDeg: 270,
+              secondsStationary: 75,
+              sectors: Array.from({ length: 8 }, (_, sector) => ({ sector, observed: sector === 6 })),
+              affordances: [
+                { id: 'inspect:trk-toilet', kind: 'inspect_object', target: 'toilet', sector: 6, noveltyScore: 1.0, inspected: false },
+                { id: 'inspect:trk-case', kind: 'inspect_object', target: 'suitcase', sector: 6, noveltyScore: 0.72, inspected: false },
+              ],
+              uninspectedObjects: [
+                { trackId: 'trk-plane', label: 'aeroplane', sector: 6, inspected: false },
+                { trackId: 'trk-case', label: 'suitcase', sector: 6, inspected: false },
+              ],
+            },
+          },
+        },
+      },
+      { currentTime: utcEvening, sessionId: 'ainekio-01' } as any,
+      {},
+    );
+    assert.ok(Array.isArray(out.loopMessages));
+    assert.equal(String(out.loopMessages[0].content).includes('2026'), false, 'messages[0] system prompt stays timestamp-free');
+    const env = JSON.parse(String(out.loopMessages.at(-1)!.content));
+    assert.equal(Object.keys(env).at(-1), 'timestamp', 'Mutable timestamp remains the final key of the user envelope');
+    assert.equal(env.timestamp, utcEvening);
+    assert.equal(env.time_zone, 'America/Los_Angeles');
+    assert.match(String(env.local_time), /Dec 29 2026 19:09:00 GMT-0800/);
+    assert.equal(env.robot?.curiosity?.top_affordance?.target, 'suitcase');
+    assert.equal(JSON.stringify(env.robot?.curiosity ?? {}).includes('toilet'), false);
+    assert.equal(JSON.stringify(env.robot?.curiosity ?? {}).includes('aeroplane'), false);
+  } finally {
+    if (prevTz === undefined) delete process.env.TZ;
+    else process.env.TZ = prevTz;
+  }
+});
+
+test('Inner Dialogue Buffer strictly caps role:reasoning at <= 25.0% of retained messages (never 16/62 = 25.8%)', async () => {
+  const { createUser } = await import('../../users.js');
+  const { loadBufferForUser } = await import('../../conversation-buffer.js');
+  const { InnerDialogueBufferNode } = await import('../output/inner-dialogue-buffer.node.js');
+  createUser('inner-cap-25pct', 'fixture-password', 'standard');
+
+  const entries = [
+    ...Array.from({ length: 46 }, (_, idx) => ({
+      role: 'thought' as const,
+      content: `Companion thought ${idx}`,
+      meta: { idempotencyKey: `thought-${idx}`, source: 'agent' },
+    })),
+    ...Array.from({ length: 20 }, (_, idx) => ({
+      role: 'reasoning' as const,
+      content: `Scratchpad reasoning ${idx}`,
+      meta: { idempotencyKey: `reasoning-${idx}`, source: 'agent' },
+    })),
+  ];
+  await InnerDialogueBufferNode.execute({ entries }, { username: 'inner-cap-25pct' } as any, {});
+  const buffer = loadBufferForUser('inner-cap-25pct', 'inner');
+  const reasoningCount = buffer.messages.filter(m => m.role === 'reasoning').length;
+  const ratio = reasoningCount / buffer.messages.length;
+  assert.ok(
+    ratio <= 0.25,
+    `Expected reasoning ratio <= 0.25, got ${reasoningCount}/${buffer.messages.length} (${(ratio * 100).toFixed(2)}%)`,
+  );
+  assert.equal(reasoningCount, 15);
+  assert.equal(buffer.messages.length, 61);
+});

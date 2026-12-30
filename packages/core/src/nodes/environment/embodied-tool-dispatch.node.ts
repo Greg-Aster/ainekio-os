@@ -195,7 +195,7 @@ function buildInnerThoughtOutputs(
     });
   }
   const explicitInnerSpeech = innerSpeechParts.join(' ').trim();
-  const innerSpeechText = explicitInnerSpeech || (trimmedThinking ? formatSpeakableThought(trimmedThinking) : '');
+  const innerSpeechText = explicitInnerSpeech;
   return {
     innerEntries,
     hasInnerThoughts: innerEntries.length > 0,

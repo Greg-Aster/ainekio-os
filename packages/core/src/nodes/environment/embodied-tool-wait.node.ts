@@ -58,47 +58,14 @@ import {
 } from '../../subconscious-governor/foreground-mind.js';
 import type { ProviderContentPart, ProviderMessage } from '../../providers/types.js';
 import type { ExecutionEvent, ExecutionObjective } from '../../durable-execution/types.js';
+import {
+  IMPLAUSIBLE_COMPANION_AFFORDANCE_LABELS,
+  isImplausibleCompanionAffordanceLabel,
+} from '../../types/environment.js';
+
+export { IMPLAUSIBLE_COMPANION_AFFORDANCE_LABELS, isImplausibleCompanionAffordanceLabel };
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-/**
- * Out-of-context street, vehicle, wildlife, and bathroom-fixture COCO labels
- * from passive RT-DETRv2 that frequently hallucinate on indoor geometry or
- * dark skyboxes. Excluded from passive Environment Mode tool deltas while the
- * full camera JPEG remains attached for the VLM to see real room contents.
- */
-export const IMPLAUSIBLE_COMPANION_AFFORDANCE_LABELS = new Set<string>([
-  'aeroplane',
-  'airplane',
-  'train',
-  'boat',
-  'bus',
-  'truck',
-  'car',
-  'motorcycle',
-  'motorbike',
-  'traffic light',
-  'fire hydrant',
-  'stop sign',
-  'parking meter',
-  'surfboard',
-  'snowboard',
-  'skis',
-  'skateboard',
-  'baseball bat',
-  'baseball glove',
-  'tennis racket',
-  'frisbee',
-  'kite',
-  'giraffe',
-  'elephant',
-  'zebra',
-  'bear',
-  'cow',
-  'horse',
-  'sheep',
-  'toilet',
-]);
 
 const PASSIVE_NON_PERSON_MIN_SCORE = 0.55;
 const PASSIVE_NON_PERSON_MIN_BOX_AREA = 0.001;
@@ -113,7 +80,7 @@ export function filterPlausiblePassiveDetections<
     const label = typeof obj?.label === 'string' ? obj.label.trim().toLowerCase() : '';
     if (!label) return false;
     if (label === 'person') return true;
-    if (IMPLAUSIBLE_COMPANION_AFFORDANCE_LABELS.has(label)) return false;
+    if (isImplausibleCompanionAffordanceLabel(label)) return false;
     if (typeof obj.score === 'number' && Number.isFinite(obj.score) && obj.score < PASSIVE_NON_PERSON_MIN_SCORE) {
       return false;
     }

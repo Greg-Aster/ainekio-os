@@ -38,6 +38,7 @@ import {
   OVERNIGHT_DREAM_RESIDUE_MS,
   isOperationalStatusInnerEntry,
 } from '../subconscious-governor/foreground-mind.js';
+import { isImplausibleCompanionAffordanceLabel } from '../types/environment.js';
 
 export const TOOL_LOOP_SYSTEM_HEADER = 'Role: embodied_tool_loop_specialist';
 
@@ -403,7 +404,8 @@ export function compactSpatialCuriosity(spatialCuriosity: unknown): Record<strin
   // turn angles in `unvisited_turns`). Keep `top_affordance` strictly for uninspected
   // object affordances, prioritizing objects in the robot's current facing sector first.
   const objectAffordances = rawAffordances
-    .filter(aff => aff.kind !== 'explore_sector' && aff.inspected !== true)
+    .filter(aff => aff.kind !== 'explore_sector' && aff.inspected !== true
+      && !isImplausibleCompanionAffordanceLabel(aff.target) && !isImplausibleCompanionAffordanceLabel(aff.label))
     .map(aff => compactObjectAffordance(aff, yawDeg))
     .sort((a, b) => {
       const aInCurrent = currentSector !== undefined && a.sector === currentSector ? 0 : 1;
@@ -417,7 +419,8 @@ export function compactSpatialCuriosity(spatialCuriosity: unknown): Record<strin
   const topTrackId = typeof topAffordance?.track_id === 'string' ? topAffordance.track_id : undefined;
   const tracked = (Array.isArray(projected.uninspectedObjects) ? projected.uninspectedObjects : [])
     .filter(isRecord)
-    .filter(item => item.inspected !== true)
+    .filter(item => item.inspected !== true
+      && !isImplausibleCompanionAffordanceLabel(item.label) && !isImplausibleCompanionAffordanceLabel(item.target))
     .map(item => compactUninspectedTrackedObject(item, yawDeg))
     .filter(item => !(topTrackId && item.track_id === topTrackId));
   const blockedSet = new Set(blocked);
@@ -482,12 +485,16 @@ function compactLivePerception(
   perception?: EnvironmentPerception | null,
 ): Record<string, unknown> | undefined {
   if (!perception) return undefined;
+  const objects = perception.objects
+    .filter(obj => obj.label.trim().toLowerCase() === 'person' || Boolean(obj.identity) || !isImplausibleCompanionAffordanceLabel(obj.label))
+    .slice(0, 32)
+    .map(compactPerceptionObject);
   return {
     frame_id: perceptionFrameId(perception),
     observed_at: perception.observedAt,
     ...(perception.queryId ? { query_id: perception.queryId } : {}),
     ...(perception.summary ? { summary: perception.summary } : {}),
-    objects: perception.objects.slice(0, 32).map(compactPerceptionObject),
+    objects,
   };
 }
 
@@ -785,6 +792,8 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
     && !Array.isArray(input.companionContext)
     && Object.keys(input.companionContext).length > 0,
   );
+  const turnDate = Number.isFinite(parsedTurnMs) ? new Date(parsedTurnMs) : new Date();
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const envelope: Record<string, unknown> = {
     origin: input.origin,
     ...(input.speaker ? { speaker: input.speaker } : {}),
@@ -801,6 +810,8 @@ export function buildToolLoopInitialUserMessage(input: ToolLoopInitialEnvelopeIn
       ? { persona_prompt: input.personaPrompt.trim() }
       : {}),
     ...(hasCompanion ? { companion: input.companionContext } : {}),
+    ...(timeZone ? { time_zone: timeZone } : {}),
+    local_time: turnDate.toString(),
     timestamp: input.timestamp,
   };
   return JSON.stringify(envelope);

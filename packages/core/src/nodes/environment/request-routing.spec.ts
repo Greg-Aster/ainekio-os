@@ -257,10 +257,11 @@ test('unified environment-mode runs direct native tool loop for physical gesture
     assert.deepEqual(calls.map(c => c.options.reasoningEffort), [undefined, undefined])
     assert.deepEqual(direct.spoken, [])
 
-    // Direct plain-text reply runs in a single persona call with immediate enableThinking=false
+    // Direct plain-text reply runs in a single persona call with immediate enableThinking=false;
+    // raw <think> scratchpads stay silent on tts-thinking-out while deliberate speak_aloud(mode: "inner") voices ahead of outward speech.
     const directChat = await runTurn([{
       content: 'Sure thing, waving now!',
-      thinking: 'Replying warmly.',
+      thinking: 'Scratchpad reasoning stays in Inner Buffer without KLC2 playback.',
       toolCalls: [],
       finishReason: 'stop',
     }])
@@ -269,11 +270,34 @@ test('unified environment-mode runs direct native tool loop for physical gesture
     assert.equal(calls[0].options.enableThinking, false, 'Interactive human iteration 1 runs with immediate enableThinking=false')
     assert.equal(calls[0].options.reasoningEffort, undefined)
     assert.deepEqual(directChat.spoken, ['Sure thing, waving now!'])
-    assert.deepEqual(directChat.spokenThoughts, ['Replying warmly.'])
+    assert.deepEqual(directChat.spokenThoughts, [])
+    assert.deepEqual(directChat.dispatchOrder, ['conversation:Sure thing, waving now!'])
+
+    const deliberateInnerAndOutward = await runTurn([
+      {
+        content: '',
+        thinking: 'Tool planning scratchpad.',
+        toolCalls: [
+          { id: 'tc_in_1', type: 'function', function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Replying warmly.', mode: 'inner' }) } },
+          { id: 'tc_out_1', type: 'function', function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Sure thing, waving now!', mode: 'conversation' }) } },
+        ],
+        finishReason: 'tool_calls',
+      },
+      {
+        content: '',
+        thinking: '',
+        toolCalls: [
+          { id: 'tc_done_1', type: 'function', function: { name: 'complete_or_park_objective', arguments: JSON.stringify({ status: 'completed', summary: 'Replied warmly.' }) } },
+        ],
+        finishReason: 'tool_calls',
+      },
+    ])
+    assert.equal(deliberateInnerAndOutward.state.status, 'completed', deliberateInnerAndOutward.state.error?.stack)
+    assert.deepEqual(deliberateInnerAndOutward.spokenThoughts, ['Replying warmly.'])
     assert.deepEqual(
-      directChat.dispatchOrder,
+      deliberateInnerAndOutward.dispatchOrder,
       ['inner:Replying warmly.', 'conversation:Sure thing, waving now!'],
-      'tts-thinking-out dispatches ahead of tts-out via topological control edge for same-step Kiolec -> Kokoro FIFO ordering',
+      'tts-thinking-out dispatches deliberate role:thought ahead of tts-out via topological control edge for same-step Kiolec -> Kokoro FIFO ordering',
     )
   } finally {
     unsubscribe()
@@ -295,12 +319,13 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
       toolCalls: [{ id: 'tc_1', type: 'function', function: { name: 'sense_environment', arguments: JSON.stringify({ curiosity_sectors: true }) } }],
       finishReason: 'tool_calls',
     },
-    // Step 2: identical duplicate sense_environment + mid-loop speak_aloud (fires TTS immediately on this superstep!)
+    // Step 2: identical duplicate sense_environment + deliberate inner thought + mid-loop speak_aloud
     {
       content: '',
       thinking: 'Check again and tell the user I am searching.',
       toolCalls: [
         { id: 'tc_2a', type: 'function', function: { name: 'sense_environment', arguments: JSON.stringify({ curiosity_sectors: true }) } },
+        { id: 'tc_2_inner', type: 'function', function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Maybe the keys are near the desk.', mode: 'inner' }) } },
         { id: 'tc_2b', type: 'function', function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Looking around for your keys now.' }) } },
       ],
       finishReason: 'tool_calls',
@@ -392,17 +417,13 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
     assert.equal(spokenTimeline[0].text, 'Looking around for your keys now.')
     assert.deepEqual(
       thinkingTimeline.map(item => item.text),
-      [
-        'Check what is currently visible before moving.',
-        'Check again and tell the user I am searching.',
-        'Capture a photo to inspect the desk.',
-      ],
-      'Inner Kiolec TTS fires on every step with thoughts, ordered ahead of Step 2 outward Kokoro speech',
+      ['Maybe the keys are near the desk.'],
+      'Inner Kiolec TTS fires strictly on deliberate role:thought outputs (never raw <think> scratchpads), ordered ahead of Step 2 outward Kokoro speech',
     )
     assert.deepEqual(
       combinedTimeline.filter(item => item.step === 2),
       [
-        { step: 2, mode: 'inner', text: 'Check again and tell the user I am searching.' },
+        { step: 2, mode: 'inner', text: 'Maybe the keys are near the desk.' },
         { step: 2, mode: 'conversation', text: 'Looking around for your keys now.' },
       ],
     )
@@ -492,15 +513,14 @@ test('multi-step Find my keys loop fires mid-loop TTS immediately, preserves KV 
 
     assert.equal(spokenTimeline.length, 2)
     assert.equal(spokenTimeline[1].text, 'Found your keys right on the desk!')
-    assert.equal(thinkingTimeline.length, 4, 'All 4 steps emit inner thought ahead of any same-step outward speech')
+    assert.equal(thinkingTimeline.length, 1, 'Raw <think> on Steps 1, 3, and 4 is never vocalized via KLC2')
     assert.deepEqual(
       combinedTimeline.filter(item => item.step === 4),
       [
-        { step: 4, mode: 'inner', text: 'Found the keys on the desk.' },
         { step: 4, mode: 'conversation', text: 'Found your keys right on the desk!' },
       ],
     )
-    assert.equal(recordedInnerEntries.length, 4, 'Inner Dialogue Buffer records full reasoning on all 4 steps including spoken steps')
+    assert.equal(recordedInnerEntries.length, 5, 'Inner Dialogue Buffer records all 4 reasoning entries plus Step 2 deliberate thought')
     assert.equal(recordedInnerEntries[0].role, 'reasoning')
     assert.equal(deliveryCalls, 2, 'Mid-loop speak_aloud and terminal speak_final each deliver once in real time')
     assert.equal(statusCalls, 1)
