@@ -56,6 +56,7 @@ import {
   resolveEmbodiedBodyMetadata,
   resolveObservationRobotId,
 } from '../../subconscious-governor/foreground-mind.js';
+import { suspendStationaryEnvironmentDepthDemand } from '../../environment-interface/store.js';
 import type { ProviderContentPart, ProviderMessage } from '../../providers/types.js';
 import type { ExecutionEvent, ExecutionObjective } from '../../durable-execution/types.js';
 import {
@@ -2425,30 +2426,21 @@ export const embodiedToolWaitNode = defineNode({
             environmentConversationSpeak: false,
           }
         : null;
-      const nextDeliveredCount = hasMidLoopReply
-        ? (state.spokenConversationParts ?? []).length
-        : (state.deliveredConversationCount ?? 0);
+      const nextDeliveredCount = hasMidLoopReply ? (state.spokenConversationParts ?? []).length : (state.deliveredConversationCount ?? 0);
       const midLoopRetained = hasMidLoopReply && stepDeliveryKey && priorReferentFrameId && typeof execution?.frame === 'function'
         ? execution.frame(priorReferentFrameId)
         : null;
       const midLoopVisualObservation = midLoopRetained && validEnvironmentJpegDataUrl(midLoopRetained.dataUrl)
         ? buildVisualObservationPayload(
-            stepDeliveryKey!,
-            stepSpeechText,
-            priorReferentFrameId!,
-            midLoopRetained,
+            stepDeliveryKey!, stepSpeechText, priorReferentFrameId!, midLoopRetained,
             isSafeObjectKey(priorReferentFrameId) && Object.hasOwn(observedFramesById, priorReferentFrameId)
               ? observedFramesById[priorReferentFrameId]
               : undefined,
             'candidate',
           )
         : null;
-      const nextPendingReferent = midLoopVisualObservation
-        ? stepProducedReferentFrameId
-        : (stepProducedReferentFrameId ?? priorReferentFrameId);
-      const nextLastDeliveredKey = hasMidLoopReply && stepDeliveryKey
-        ? stepDeliveryKey
-        : state.lastDeliveredKey;
+      const nextPendingReferent = midLoopVisualObservation ? stepProducedReferentFrameId : (stepProducedReferentFrameId ?? priorReferentFrameId);
+      const nextLastDeliveredKey = hasMidLoopReply && stepDeliveryKey ? stepDeliveryKey : state.lastDeliveredKey;
       const soloConversationSpeechStep = state.pendingItems.length > 0
         && state.pendingItems.every(
           it => it.kind === 'speak_aloud' && it.args.mode !== 'inner' && it.immediateResult?.queued === true,
@@ -2484,6 +2476,9 @@ export const embodiedToolWaitNode = defineNode({
         priorStepWasSoloConversationSpeech: soloConversationSpeechStep,
         ...(state.lastConversationUtteranceId ? { lastConversationUtteranceId: state.lastConversationUtteranceId } : {}),
       };
+      if (execution && state.sessionId) {
+        suspendStationaryEnvironmentDepthDemand(state.sessionId, execution.executionId);
+      }
       if (execution) {
         emitConversationLoopActivity(context.username, {
           executionId: execution.executionId,
@@ -2548,18 +2543,14 @@ export const embodiedToolWaitNode = defineNode({
         };
       }
     }
-    const effectiveTerminal: EmbodiedTerminalObjective = terminal ?? {
-      status: 'completed',
-      summary: 'Completed.',
-    };
+    const effectiveTerminal: EmbodiedTerminalObjective = terminal ?? { status: 'completed', summary: 'Completed.' };
     const explicitFinal = isInnerCompose ? '' : (effectiveTerminal.speak_final ?? '').trim();
     const allSpokenParts = isInnerCompose ? [] : (state.spokenConversationParts ?? []);
     const accumulatedSpoken = allSpokenParts.join(' ').trim();
     const finalReply = accumulatedSpoken || explicitFinal;
     const alreadyDelivered = state.deliveredConversationCount ?? 0;
     const undeliveredParts = allSpokenParts.slice(alreadyDelivered);
-    const undeliveredReply = undeliveredParts.join(' ').trim()
-      || (alreadyDelivered === 0 ? explicitFinal : '');
+    const undeliveredReply = undeliveredParts.join(' ').trim() || (alreadyDelivered === 0 ? explicitFinal : '');
     const hasFinalReply = !isInnerCompose && undeliveredReply.length > 0;
     const terminalDeliveryKey = hasFinalReply
       ? (state.stepDeliveryKey || (execution ? `${execution.executionId}:step:${state.stepCount}:assistant` : undefined))
@@ -2659,6 +2650,9 @@ export const embodiedToolWaitNode = defineNode({
       stepCount: state.stepCount,
       observedFramesById,
     });
+    if (execution && state.sessionId) {
+      suspendStationaryEnvironmentDepthDemand(state.sessionId, execution.executionId);
+    }
     const deliveryMetadata = {
       ...state.responseMetadata,
       ...(inReplyTo ? { inReplyTo } : {}),
@@ -2671,17 +2665,9 @@ export const embodiedToolWaitNode = defineNode({
     };
 
     const deliveryContext = hasFinalReply
-      ? {
-          environmentConversationResponse: undeliveredReply,
-          environmentConversationMetadata: deliveryMetadata,
-          environmentConversationSpeak: false,
-        }
+      ? { environmentConversationResponse: undeliveredReply, environmentConversationMetadata: deliveryMetadata, environmentConversationSpeak: false }
       : null;
-
-    const terminalFrameId = effectiveTerminal.evidence_frame_id
-      || stepProducedReferentFrameId
-      || priorReferentFrameId
-      || null;
+    const terminalFrameId = effectiveTerminal.evidence_frame_id || stepProducedReferentFrameId || priorReferentFrameId || null;
     const terminalTargetKey = hasFinalReply
       ? terminalDeliveryKey
       : (effectiveTerminal.evidence_frame_id && state.lastDeliveredKey ? state.lastDeliveredKey : undefined);

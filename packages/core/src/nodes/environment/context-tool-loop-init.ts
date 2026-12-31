@@ -310,6 +310,7 @@ export async function executeToolLoopContextInit(
     personaInput: inputs.persona,
     robotOperatorContext: (context as Record<string, unknown>).robotOperatorContext,
     observation,
+    conversationHistory: filteredConversationHistory,
     sessionId: typeof context.sessionId === 'string' ? context.sessionId : null,
     referenceTime: turnTimestamp,
   });

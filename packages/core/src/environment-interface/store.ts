@@ -41,6 +41,7 @@ export {
   queueEnvironmentBridgeText,
   drainEnvironmentBridgeText,
   getActiveEnvironmentDepthConsumer,
+  suspendStationaryEnvironmentDepthDemand,
   reconcileEnvironmentDepthDemands,
   dispatchEnvironmentVisualReads,
   recordEnvironmentVisualReadResult,

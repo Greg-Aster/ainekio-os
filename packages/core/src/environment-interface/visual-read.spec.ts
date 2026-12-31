@@ -17,6 +17,7 @@ const manager = getQueueManager();
 const { dispatchEnvironmentVisualReads, recordEnvironmentVisualReadResult, releaseEnvironmentStreamWork,
   subscribeEnvironmentActions, writeEnvironmentBridgeState, readEnvironmentBridgeState,
   recordEnvironmentObservation, reconcileEnvironmentDepthDemands, getActiveEnvironmentDepthConsumer,
+  suspendStationaryEnvironmentDepthDemand,
   prepareEnvironmentCommand, enqueueConnectedEnvironmentStops, dispatchEnvironmentActions, recordEnvironmentActionResult } = await import('./store.js');
 const { environmentImageInputNode } = await import('../nodes/environment/image-input.node.js');
 const { defineNode, nodeRegistry, nodeExecutors, nodeSchemas, extractSchema } = await import('../nodes/index.js');
@@ -1233,6 +1234,62 @@ test('sense_environment(inspect_frame=true) rejects camera_ready=false immediate
     assert.equal(typeof staleParsed.age_ms, 'number');
     assert.ok(staleParsed.age_ms >= 590_000);
   } finally {
+    disconnect();
+  }
+});
+
+test('suspendStationaryEnvironmentDepthDemand releases active MoGe-2 depthDemand across stationary waiting intervals and allows clean re-acquisition', () => {
+  const throttleSessionId = 'read-body-stationary-throttle';
+  writeEnvironmentBridgeState({ enabled: true, updatedAt: new Date().toISOString(), sessions: {}, feedback: [] });
+  const disconnect = subscribeEnvironmentActions(throttleSessionId, () => {});
+  const store = openExecutionStore(username);
+  const record = store.create(username, {
+    graphId: 'depth-stationary-throttle',
+    graphHash: 'depth-v2',
+    runtimeVersion: 'fixture',
+    checkpointSchemaVersion: 1,
+    nodeVersions: {},
+  });
+  store.db.prepare("UPDATE executions SET status='waiting' WHERE execution_id=?").run(record.executionId);
+  try {
+    recordEnvironmentObservation({
+      environmentId: 'fixture',
+      adapter: 'ainekio-gateway',
+      sessionId: throttleSessionId,
+      timestamp: new Date().toISOString(),
+      capabilities: { actions: [] },
+      state: {},
+    });
+    manager.enqueue({
+      type: 'generic',
+      handler: 'environment.visual-read',
+      resource: 'environment-depth-acquire:stationary-throttle-consumer',
+      source: 'environment',
+      username,
+      input: {
+        sessionId: throttleSessionId,
+        depthExecutionId: record.executionId,
+        vision: { operation: 'depthDemand', consumerId: 'stationary-throttle-consumer', enabled: true },
+      },
+    });
+    const [acquire] = dispatchEnvironmentVisualReads(throttleSessionId, 'conn-throttle');
+    assert.equal(acquire.operation, 'depthDemand');
+    assert.equal(acquire.enabled, true);
+    recordEnvironmentVisualReadResult({ ...acquire, vision: { enabled: true } });
+    assert.equal(getActiveEnvironmentDepthConsumer(throttleSessionId, record.executionId), 'stationary-throttle-consumer');
+
+    const suspended = suspendStationaryEnvironmentDepthDemand(throttleSessionId, record.executionId);
+    assert.equal(suspended, 1);
+    assert.equal(getActiveEnvironmentDepthConsumer(throttleSessionId, record.executionId), undefined);
+
+    const [release] = dispatchEnvironmentVisualReads(throttleSessionId, 'conn-throttle');
+    assert.ok(release, 'Expected depthDemand(enabled: false) release read');
+    assert.equal(release.consumerId, 'stationary-throttle-consumer');
+    assert.equal(release.enabled, false);
+    recordEnvironmentVisualReadResult({ ...release, vision: { enabled: false } });
+    assert.equal(suspendStationaryEnvironmentDepthDemand(throttleSessionId, record.executionId), 0);
+  } finally {
+    store.close();
     disconnect();
   }
 });

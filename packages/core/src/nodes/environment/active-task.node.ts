@@ -220,12 +220,17 @@ export const environmentActiveTaskNode = defineNode({
       clearDeadline({ ...continuation.state }, { ...context, activeTaskSessionId: targetSessionId })
     if (continuation?.state.depthDemand) {
       const sameSession = !continuation.state.observation?.sessionId || continuation.state.observation.sessionId === targetSessionId
+      const liveDepthConsumer = Boolean(
+        targetSessionId
+        && context.graphExecution?.executionId
+        && getActiveEnvironmentDepthConsumer(targetSessionId, context.graphExecution.executionId),
+      )
       const keepForMotion = initial?.motionId === continuation.state.motionId && Boolean(initial?.motionId)
-      const keepForProgram = sameSession && selected.steps.slice(initial?.stepIndex ?? 0).some(stepNeedsDepth)
+      const keepForProgram = sameSession && liveDepthConsumer && selected.steps.slice(initial?.stepIndex ?? 0).some(stepNeedsDepth)
       if (sameSession && (keepForMotion || keepForProgram)) {
         initial ??= { stepIndex: 0, evidence: [], updateRevision: 0 }
         initial.depthDemand = continuation.state.depthDemand
-      } else if (initial?.depthDemand?.consumerId !== continuation.state.depthDemand.consumerId) {
+      } else if (liveDepthConsumer && initial?.depthDemand?.consumerId !== continuation.state.depthDemand.consumerId) {
         releaseDepth({ ...continuation.state }, { ...context, activeTaskSessionId: targetSessionId })
       }
     }

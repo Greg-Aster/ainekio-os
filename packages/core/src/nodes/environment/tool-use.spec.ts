@@ -4959,3 +4959,291 @@ test('Slice 3B: companion inner thoughts stamp source:agent, emit same-step inne
   assert.equal(innerReply.innerEntries[0]?.role, 'thought')
   assert.equal(innerReply.innerEntries[0]?.meta?.source, 'agent')
 })
+
+test('Slice A: factual humanPresence projection across Stages 1-4 without mutating messages[0] or blockStride:8 prefix, and stationary depthDemand suspension', async () => {
+  const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
+  const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
+  const { executeToolLoopContextInit } = await import('./context-tool-loop-init.js')
+  const {
+    DEFAULT_TOOL_LOOP_SYSTEM_PROMPT,
+    EMBODIED_NATIVE_TOOLS,
+  } = await import('../../environment-interface/tool-loop.js')
+  const {
+    dispatchEnvironmentVisualReads,
+    getActiveEnvironmentDepthConsumer,
+    recordEnvironmentObservation,
+    recordEnvironmentVisualReadResult,
+    subscribeEnvironmentActions,
+    writeEnvironmentBridgeState,
+  } = await import('../../environment-interface/store.js')
+  const {
+    evolveHomeostaticAffect,
+    readForegroundMindState,
+    recordHumanPresenceInForegroundMind,
+  } = await import('../../subconscious-governor/foreground-mind.js')
+  const { getProfilePaths } = await import('../../paths.js')
+
+  // 1. Baseline schema & system prompt check (zero companion_stance / stance_note / behavioral steering bullet)
+  const termSchema = EMBODIED_NATIVE_TOOLS.find(t => t.function.name === 'complete_or_park_objective')!
+  const termProps = termSchema.function.parameters!.properties as Record<string, any>
+  assert.deepEqual(Object.keys(termProps), ['status', 'summary', 'evidence_frame_id', 'next_hint', 'speak_final'])
+  assert.equal(DEFAULT_TOOL_LOOP_SYSTEM_PROMPT.includes('companion_stance'), false)
+
+  const sliceAUser = 'slice-a-familiar-owner'
+  createUser(sliceAUser, 'fixture-password', 'standard')
+  const sliceASession = 'slice-a-robot-session'
+  const baseNowIso = '2026-12-30T19:00:00.000Z'
+  const obs = {
+    id: 'obs-slice-a-1',
+    sessionId: sliceASession,
+    environmentId: 'loft-studio',
+    adapter: 'ainekio-gateway',
+    timestamp: baseNowIso,
+    capabilities: { actions: ['move', 'requestMotion', 'captureImage', 'faceExpression', 'stop'] },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-v2', cameraReady: true, motionAvailable: true, stance: 'sit' },
+      spatialCuriosity: { currentSector: 2, headingDeg: 90, secondsStationary: 30, sectors: [{ sector: 2, observed: true }] },
+    },
+  }
+
+  writeEnvironmentBridgeState({ enabled: true, updatedAt: baseNowIso, sessions: {}, feedback: [] })
+  const unsub = subscribeEnvironmentActions(sliceASession, () => {})
+  const execStore = openExecutionStore(sliceAUser)
+  const waitRecord = execStore.create(sliceAUser, {
+    graphId: 'slice-a-wait-depth',
+    graphHash: 'slice-a-v1',
+    runtimeVersion: 'fixture',
+    checkpointSchemaVersion: 1,
+    nodeVersions: {},
+  })
+  execStore.db.prepare("UPDATE executions SET status='waiting' WHERE execution_id=?").run(waitRecord.executionId)
+
+  const profileModelsPath = path.join(getProfilePaths(sliceAUser).etc, 'models.json')
+  fs.mkdirSync(path.dirname(profileModelsPath), { recursive: true })
+  const baseModelsJson = JSON.parse(fs.readFileSync(path.join(repo, 'etc/models.json'), 'utf8'))
+  const writeProfileModelsStage = (includePersonaSummary: boolean) => {
+    fs.writeFileSync(
+      profileModelsPath,
+      JSON.stringify({
+        ...baseModelsJson,
+        globalSettings: { ...(baseModelsJson.globalSettings ?? {}), includePersonaSummary },
+      }),
+    )
+  }
+
+  try {
+    recordEnvironmentObservation(obs as any)
+
+    // 2. Stationary MoGe-2 depthDemand suspension on non-terminal Embodied Tool Wait -> Embodied Reasoning Loop boundary
+    manager.enqueue({
+      type: 'generic',
+      handler: 'environment.visual-read',
+      resource: 'environment-depth-acquire:slice-a-depth',
+      source: 'environment',
+      username: sliceAUser,
+      input: {
+        sessionId: sliceASession,
+        depthExecutionId: waitRecord.executionId,
+        vision: { operation: 'depthDemand', consumerId: 'slice-a-depth', enabled: true },
+      },
+    })
+    const [acq] = dispatchEnvironmentVisualReads(sliceASession, 'slice-a-conn')
+    assert.equal(acq.enabled, true)
+    recordEnvironmentVisualReadResult({ ...acq, vision: { enabled: true } })
+    assert.equal(getActiveEnvironmentDepthConsumer(sliceASession, waitRecord.executionId), 'slice-a-depth')
+
+    const midStepDispatch = await embodiedToolDispatchNode.execute(
+      {
+        initialMessages: [{ role: 'system', content: DEFAULT_TOOL_LOOP_SYSTEM_PROMPT }, { role: 'user', content: '{"origin":"autonomy"}' }],
+        response: '',
+        thinking: 'Think quietly before deciding.',
+        toolCalls: [{ id: 'tc_inner_sa', type: 'function', function: { name: 'speak_aloud', arguments: JSON.stringify({ text: 'Greg is reading nearby.', mode: 'inner' }) } }],
+        origin: 'autonomy',
+        sessionId: sliceASession,
+      },
+      { username: sliceAUser, sessionId: sliceASession } as any,
+      {},
+    )
+    const midStepWait = await embodiedToolWaitNode.execute(
+      { dispatchState: midStepDispatch.dispatchState },
+      {
+        username: sliceAUser,
+        sessionId: sliceASession,
+        graphExecution: {
+          executionId: waitRecord.executionId,
+          occurrenceId: 'occ-sa-1',
+          events: () => [],
+          pendingEvents: () => [],
+          waitForEvent: () => { throw new Error('unexpected wait') },
+          task: () => null,
+          recordTask: () => {},
+          recordFrames: () => {},
+          frame: () => null,
+        },
+      } as any,
+      {},
+    )
+    assert.equal(midStepWait.hasMoreSteps, true)
+    assert.equal(
+      getActiveEnvironmentDepthConsumer(sliceASession, waitRecord.executionId),
+      undefined,
+      'Stationary non-terminal Embodied Tool Wait -> Embodied Reasoning Loop turn must suspend active depthDemand',
+    )
+    const [rel] = dispatchEnvironmentVisualReads(sliceASession, 'slice-a-conn')
+    assert.ok(rel && rel.enabled === false)
+    recordEnvironmentVisualReadResult({ ...rel, vision: { enabled: false } })
+
+    // 3. Seed raw factual humanPresence (zero decay curves or scripted affect deductions)
+    evolveHomeostaticAffect(sliceAUser, {}, 0, undefined, { persistToDisk: true })
+    recordHumanPresenceInForegroundMind(sliceAUser, {
+      personName: 'Greg',
+      relationship: 'owner',
+      currentlyVisible: false,
+      lastSeenAt: '2026-12-30T18:58:00.000Z',
+      lastHeardAt: '2026-12-30T18:57:00.000Z',
+      egocentricBearingDeg: 35,
+      worldDirectionDeg: 125,
+      rangeMeters: 1.4,
+      unansweredAutonomousCount: 1,
+    })
+
+    const termDispatch = await embodiedToolDispatchNode.execute(
+      {
+        loopState: midStepWait.loopState,
+        response: '',
+        thinking: 'Conclude episode with spoken check-in.',
+        toolCalls: [{
+          id: 'tc_term_sa',
+          type: 'function',
+          function: {
+            name: 'complete_or_park_objective',
+            arguments: JSON.stringify({
+              status: 'completed',
+              summary: 'Checked the studio corner.',
+              speak_final: 'All quiet over here.',
+            }),
+          },
+        }],
+        origin: 'autonomy',
+        sessionId: sliceASession,
+      },
+      { username: sliceAUser, sessionId: sliceASession } as any,
+      {},
+    )
+    const termWait = await embodiedToolWaitNode.execute(
+      { dispatchState: termDispatch.dispatchState },
+      {
+        username: sliceAUser,
+        sessionId: sliceASession,
+        currentTime: baseNowIso,
+        graphExecution: {
+          executionId: waitRecord.executionId,
+          occurrenceId: 'occ-sa-2',
+          events: () => [],
+          pendingEvents: () => [],
+          waitForEvent: () => { throw new Error('unexpected wait') },
+          task: () => null,
+          recordTask: () => {},
+          recordFrames: () => {},
+          frame: () => null,
+        },
+      } as any,
+      {},
+    )
+    assert.equal(termWait.done, true)
+
+    // 4. Raw factual humanPresence projection across Stage 1-2 (includePersonaSummary: true) AND compact Stage 3-4 (includePersonaSummary: false)
+    // while keeping messages[0] and blockStride:8 historical dialogue prefix byte-identical across turns!
+    const history8 = [
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        role: idx % 2 === 0 ? 'user' : 'assistant',
+        content: `Dialogue turn ${idx + 1}`,
+        timestamp: new Date(Date.parse('2026-12-30T18:40:00.000Z') + idx * 5_000).toISOString(),
+        meta: {},
+      })),
+      {
+        role: 'assistant',
+        content: 'Quiet autonomous check-in.',
+        timestamp: '2026-12-30T18:41:00.000Z',
+        meta: { origin: 'autonomy' },
+      },
+    ]
+
+    writeProfileModelsStage(true)
+    const stage1TurnA = await executeToolLoopContextInit(
+      {
+        origin: 'autonomy',
+        instruction: 'Autonomous state snapshot.',
+        personaText: 'Ainekio is a watchful quadruped companion.',
+        observation: obs,
+        conversationHistory: history8,
+      },
+      { username: sliceAUser, sessionId: sliceASession, currentTime: '2026-12-30T19:00:10.000Z' } as any,
+    )
+    const stage1EnvA = JSON.parse(String(stage1TurnA.loopMessages.at(-1)!.content))
+    assert.equal(stage1EnvA.persona_prompt, 'Ainekio is a watchful quadruped companion.')
+    assert.equal(stage1EnvA.companion?.foreground_mind?.humanPresence?.person, 'Greg')
+    assert.equal(stage1EnvA.companion?.foreground_mind?.humanPresence?.visible, false)
+    assert.equal(stage1EnvA.companion?.foreground_mind?.humanPresence?.egocentricBearingDeg, 35)
+    assert.equal(stage1EnvA.companion?.foreground_mind?.humanPresence?.secondsSinceLastSeen, 130)
+    assert.equal(stage1EnvA.companion?.foreground_mind?.humanPresence?.unansweredAutonomousCount, 1)
+
+    // Rotate robot heading from 90° to 70° (worldDirectionDeg = 125° -> new IMU-compensated egocentricBearingDeg = 55°)
+    // and add a fresh user reply (resetting unansweredAutonomousCount to 0) while preserving messages[0] & blockStride:8 prefix!
+    const obsRotated = {
+      ...obs,
+      state: {
+        ...obs.state,
+        spatialCuriosity: { ...obs.state.spatialCuriosity, headingDeg: 70 },
+      },
+    }
+    writeProfileModelsStage(false)
+    const stage3TurnA = await executeToolLoopContextInit(
+      {
+        origin: 'autonomy',
+        instruction: 'Autonomous state snapshot.',
+        personaText: 'Ainekio is a watchful quadruped companion.',
+        observation: obs,
+        conversationHistory: history8,
+      },
+      { username: sliceAUser, sessionId: sliceASession, currentTime: '2026-12-30T19:00:30.000Z' } as any,
+    )
+    const stage3TurnB = await executeToolLoopContextInit(
+      {
+        origin: 'autonomy',
+        instruction: 'Autonomous state snapshot.',
+        personaText: 'Ainekio is a watchful quadruped companion.',
+        observation: obsRotated,
+        conversationHistory: [
+          ...history8,
+          { role: 'user', content: 'Hold on one sec', timestamp: '2026-12-30T19:00:40.000Z' },
+          { role: 'assistant', content: 'Holding steady.', timestamp: '2026-12-30T19:00:45.000Z' },
+        ],
+      },
+      { username: sliceAUser, sessionId: sliceASession, currentTime: '2026-12-30T19:01:05.000Z' } as any,
+    )
+    assert.equal(
+      stage3TurnA.loopMessages[0].content,
+      stage3TurnB.loopMessages[0].content,
+      'Stage 3-4 messages[0] (<|im_start|>system) must stay byte-identical across turns',
+    )
+    const sharedPrefixLen = Math.min(stage3TurnA.loopMessages.length - 1, stage3TurnB.loopMessages.length - 1)
+    assert.ok(sharedPrefixLen >= 5)
+    assert.deepEqual(
+      stage3TurnA.loopMessages.slice(1, sharedPrefixLen),
+      stage3TurnB.loopMessages.slice(1, sharedPrefixLen),
+      'Stage 3-4 blockStride:8 historical dialogue prefix must stay byte-identical across turns',
+    )
+    const stage3EnvA = JSON.parse(String(stage3TurnA.loopMessages.at(-1)!.content))
+    const stage3EnvB = JSON.parse(String(stage3TurnB.loopMessages.at(-1)!.content))
+    assert.equal(stage3EnvA.persona_prompt, undefined, 'Stage 3-4 omits full persona_prompt while retaining compact companion projection')
+    assert.equal(stage3EnvA.companion?.foreground_mind?.humanPresence?.person, 'Greg')
+    assert.equal(stage3EnvA.companion?.foreground_mind?.humanPresence?.egocentricBearingDeg, 35)
+    assert.equal(stage3EnvB.companion?.foreground_mind?.humanPresence?.egocentricBearingDeg, 55)
+    assert.equal(stage3EnvB.companion?.foreground_mind?.humanPresence?.unansweredAutonomousCount, 0)
+  } finally {
+    execStore.close()
+    unsub()
+  }
+})

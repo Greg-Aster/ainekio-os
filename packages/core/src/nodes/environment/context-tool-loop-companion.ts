@@ -5,6 +5,7 @@ import {
   buildSubconsciousCompanionContext,
   DEFAULT_HOMEOSTATIC_AFFECT,
   ENVIRONMENT_TRANSITION_WINDOW_MS,
+  readForegroundMindState,
   resolveObservationRobotId,
 } from '../../subconscious-governor/foreground-mind.js';
 import type { EnvironmentObservation } from '../../environment-interface/index.js';
@@ -179,11 +180,48 @@ function compactFactualSlice(raw: unknown, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
 }
 
+function extractObservationHeadingDeg(observation?: EnvironmentObservation | null): number | null {
+  if (!isRecord(observation?.state)) return null;
+  const sc = isRecord(observation!.state.spatialCuriosity) ? observation!.state.spatialCuriosity : null;
+  if (typeof sc?.headingDeg === 'number' && Number.isFinite(sc.headingDeg)) {
+    return ((sc.headingDeg % 360) + 360) % 360;
+  }
+  const imu = isRecord(observation!.state.imu) ? observation!.state.imu : null;
+  const rawYaw = imu?.yawDeg ?? imu?.yaw_deg ?? imu?.yaw;
+  if (typeof rawYaw === 'number' && Number.isFinite(rawYaw)) {
+    return ((rawYaw % 360) + 360) % 360;
+  }
+  return null;
+}
+
+function wrapSignedBearingDeg(deg: number): number {
+  let d = deg % 360;
+  if (d > 180) d -= 360;
+  if (d <= -180) d += 360;
+  const rounded = Number(d.toFixed(1));
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function isAutonomousAssistantEntry(meta?: Record<string, unknown>): boolean {
+  if (!meta) return false;
+  return Boolean(
+    meta.origin === 'autonomy'
+    || meta.autonomy === true
+    || meta.source === 'autonomy'
+    || meta.source === 'parallel-reflex'
+    || meta.type === 'curiosity'
+    || meta.isCuriosityQuestion === true
+    || meta.dialogueSource === 'robot-autonomy-controller'
+    || meta.dialogueSource === 'curiosity',
+  );
+}
+
 export function buildCompactToolLoopCompanionContext(params: {
   owner?: string;
   personaInput?: unknown;
   robotOperatorContext?: unknown;
   observation?: EnvironmentObservation | null;
+  conversationHistory?: unknown;
   sessionId?: string | null;
   referenceTime?: string;
 }): Record<string, unknown> | null {
@@ -293,6 +331,110 @@ export function buildCompactToolLoopCompanionContext(params: {
     };
   })();
   const recentShortTermGoals = (subCtx?.recentShortTermOutcomes ?? []).slice(0, 2);
+  const rawHistoryList = Array.isArray(params.conversationHistory)
+    ? params.conversationHistory
+    : (isRecord(params.conversationHistory) && Array.isArray(params.conversationHistory.messages)
+        ? params.conversationHistory.messages
+        : []);
+  const normalizedConvMessages = rawHistoryList
+    .filter(isRecord)
+    .map(entry => {
+      const tsRaw = entry.timestamp;
+      const tsNum = typeof tsRaw === 'number' && Number.isFinite(tsRaw)
+        ? tsRaw
+        : (typeof tsRaw === 'string' && Number.isFinite(Date.parse(tsRaw)) ? Date.parse(tsRaw) : undefined);
+      return {
+        role: typeof entry.role === 'string' ? entry.role : '',
+        content: typeof entry.content === 'string' ? entry.content : '',
+        ...(tsNum !== undefined ? { timestamp: tsNum } : {}),
+        ...(isRecord(entry.meta) ? { meta: entry.meta } : {}),
+      };
+    })
+    .filter(entry => Boolean(entry.role && entry.content));
+  const effectiveHumanPresence = (() => {
+    const fgState = owner ? (() => {
+      try { return readForegroundMindState(owner); } catch { return null; }
+    })() : null;
+    const prior = fgState?.humanPresence ?? subCtx?.humanPresence ?? null;
+    const currentHeadingDeg = extractObservationHeadingDeg(params.observation);
+
+    let latestUserMs: number | null = null;
+    let latestUserSpeaker = '';
+    for (const m of normalizedConvMessages) {
+      if (m.role.toLowerCase() !== 'user' || !m.content.trim()) continue;
+      if (typeof m.timestamp === 'number' && (latestUserMs === null || m.timestamp > latestUserMs)) {
+        latestUserMs = m.timestamp;
+        const spk = typeof m.meta?.speaker === 'string' ? m.meta.speaker.trim() : '';
+        if (spk && !GENERIC_HUMAN_SPEAKER_NAMES.has(spk.toLowerCase())) latestUserSpeaker = spk;
+      }
+    }
+    let unansweredAutonomousCount = prior?.unansweredAutonomousCount ?? 0;
+    if (normalizedConvMessages.length > 0) {
+      unansweredAutonomousCount = 0;
+      for (const m of normalizedConvMessages) {
+        if (m.role.toLowerCase() !== 'assistant' || !m.content.trim() || !isAutonomousAssistantEntry(m.meta)) continue;
+        if (typeof m.timestamp === 'number' && (latestUserMs === null || m.timestamp > latestUserMs)) {
+          unansweredAutonomousCount += 1;
+        }
+      }
+    }
+
+    const encounters = Object.values(fgState?.recentEncounters ?? {});
+    const newestEncounter = encounters
+      .slice()
+      .sort((a, b) => (Date.parse(b.lastSeenAt) || 0) - (Date.parse(a.lastSeenAt) || 0))[0]
+      ?? null;
+    const rawPerc = isRecord(params.observation?.state) && isRecord(params.observation!.state.perception)
+      ? params.observation!.state.perception
+      : null;
+    const livePersonObj = Array.isArray(rawPerc?.objects)
+      ? rawPerc!.objects.filter(isRecord).find(o => String(o.label ?? '').trim().toLowerCase() === 'person' || isRecord(o.identity))
+      : undefined;
+    const liveIdentityName = isRecord(livePersonObj?.identity) && typeof livePersonObj!.identity.name === 'string'
+      ? livePersonObj!.identity.name.trim()
+      : '';
+    const liveBox = isRecord(livePersonObj?.box) ? livePersonObj!.box : null;
+    const liveBearing = liveBox && typeof liveBox.x === 'number' && typeof liveBox.width === 'number'
+      ? wrapSignedBearingDeg((0.5 - (liveBox.x + liveBox.width / 2)) * 62)
+      : undefined;
+    const rawHumanName = typeof (persona?.identity as Record<string, unknown> | undefined)?.humanName === 'string'
+      ? ((persona!.identity as Record<string, unknown>).humanName as string).trim()
+      : '';
+    const personName = liveIdentityName || prior?.personName || newestEncounter?.personName || rawHumanName || latestUserSpeaker || (owner ?? '');
+    const currentlyVisible = Boolean(livePersonObj) || Boolean(prior?.currentlyVisible && !rawPerc);
+    const lastSeenAt = livePersonObj
+      ? (typeof rawPerc?.observedAt === 'string' ? rawPerc.observedAt : params.referenceTime)
+      : (prior?.lastSeenAt ?? newestEncounter?.lastSeenAt ?? undefined);
+    const lastHeardAt = latestUserMs !== null ? new Date(latestUserMs).toISOString() : (prior?.lastHeardAt ?? undefined);
+    if (!livePersonObj && !prior && !newestEncounter && latestUserMs === null && unansweredAutonomousCount === 0) {
+      return null;
+    }
+
+    let egocentricBearingDeg: number | undefined = liveBearing
+      ?? (typeof prior?.egocentricBearingDeg === 'number' ? wrapSignedBearingDeg(prior.egocentricBearingDeg)
+        : (typeof newestEncounter?.bearingDeg === 'number' ? wrapSignedBearingDeg(newestEncounter.bearingDeg) : undefined));
+    if (!currentlyVisible && typeof prior?.worldDirectionDeg === 'number' && Number.isFinite(prior.worldDirectionDeg) && currentHeadingDeg !== null) {
+      egocentricBearingDeg = wrapSignedBearingDeg(prior.worldDirectionDeg - currentHeadingDeg);
+    }
+
+    const parsedSeenMs = lastSeenAt ? Date.parse(lastSeenAt) : NaN;
+    const secondsSinceLastSeen = currentlyVisible
+      ? 0
+      : (Number.isFinite(parsedSeenMs) ? Math.max(0, Math.round((refNowMs - parsedSeenMs) / 1000)) : prior?.secondsSinceLastSeen ?? undefined);
+    const parsedHeardMs = lastHeardAt ? Date.parse(lastHeardAt) : NaN;
+    const secondsSinceLastHeard = Number.isFinite(parsedHeardMs)
+      ? Math.max(0, Math.round((refNowMs - parsedHeardMs) / 1000))
+      : (prior?.secondsSinceLastHeard ?? undefined);
+
+    return {
+      personName: personName || 'person',
+      currentlyVisible,
+      ...(egocentricBearingDeg !== undefined ? { egocentricBearingDeg } : {}),
+      ...(typeof secondsSinceLastSeen === 'number' ? { secondsSinceLastSeen } : {}),
+      ...(typeof secondsSinceLastHeard === 'number' ? { secondsSinceLastHeard } : {}),
+      unansweredAutonomousCount,
+    };
+  })();
 
   const hasNonEmptyMind = Boolean(
     subCtx && (
@@ -303,6 +445,7 @@ export function buildCompactToolLoopCompanionContext(params: {
       || Boolean(subCtx.parkedObjective)
       || Boolean(recentEnvTransition)
       || recentShortTermGoals.length > 0
+      || Boolean(effectiveHumanPresence)
       || affectModified
     ),
   );
@@ -380,6 +523,22 @@ export function buildCompactToolLoopCompanionContext(params: {
       }
       if (recentEnvTransition) {
         fg.environmentTransition = recentEnvTransition;
+      }
+      if (effectiveHumanPresence) {
+        fg.humanPresence = {
+          person: compactFactualSlice(effectiveHumanPresence.personName, 32),
+          visible: effectiveHumanPresence.currentlyVisible,
+          ...(typeof effectiveHumanPresence.egocentricBearingDeg === 'number'
+            ? { egocentricBearingDeg: effectiveHumanPresence.egocentricBearingDeg }
+            : {}),
+          ...(typeof effectiveHumanPresence.secondsSinceLastSeen === 'number'
+            ? { secondsSinceLastSeen: effectiveHumanPresence.secondsSinceLastSeen }
+            : {}),
+          ...(typeof effectiveHumanPresence.secondsSinceLastHeard === 'number'
+            ? { secondsSinceLastHeard: effectiveHumanPresence.secondsSinceLastHeard }
+            : {}),
+          unansweredAutonomousCount: effectiveHumanPresence.unansweredAutonomousCount,
+        };
       }
       if (recentShortTermGoals.length > 0 && budget.includeRole) {
         fg.recentShortTermGoals = recentShortTermGoals.map(item => ({

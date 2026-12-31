@@ -208,6 +208,45 @@ export function getActiveEnvironmentDepthConsumer(sessionId: string, executionId
   return undefined;
 }
 
+/**
+ * Releases active MoGe-2 `depthDemand` consumers for `executionId` across stationary
+ * `Embodied Tool Wait -> Embodied Reasoning Loop` reasoning intervals so secondary-GPU
+ * depth inference runs only during active locomotion or explicit depth/point/sector reads.
+ */
+export function suspendStationaryEnvironmentDepthDemand(sessionId: string, executionId: string): number {
+  if (!isSafeKey(sessionId) || !executionId) return 0;
+  if (!getEnvironmentActionSubscriberCount(sessionId)) return 0;
+  const state = peekEnvironmentBridgeState();
+  const session = getOwnRecordValue(state.sessions, sessionId);
+  const demands = session?.depthDemands;
+  if (!demands) return 0;
+  const manager = getQueueManager();
+  let released = 0;
+  for (const [consumerId, demand] of Object.entries(demands)) {
+    if (!isSafeKey(consumerId) || demand.executionId !== executionId) continue;
+    const alreadyReleasing = manager.getAllTasks().some(task =>
+      task.handler === 'environment.visual-read'
+      && task.input.sessionId === sessionId
+      && task.input.vision?.operation === 'depthDemand'
+      && task.input.vision?.consumerId === consumerId
+      && task.input.vision?.enabled === false
+      && ['queued', 'leased', 'waiting'].includes(task.state));
+    if (alreadyReleasing) continue;
+    manager.enqueue({
+      type: 'generic',
+      handler: 'environment.visual-read',
+      resource: `environment-depth-release:${consumerId}`,
+      username: demand.username,
+      source: 'environment',
+      maxAttempts: 1,
+      idempotencyKey: `depth-stationary-suspend:${consumerId}:${demand.requestId}`,
+      input: { sessionId, vision: { operation: 'depthDemand', consumerId, enabled: false } },
+    });
+    released += 1;
+  }
+  return released;
+}
+
 /** Read requests use Coordinator work identity, without a physical command or body lease. */
 export function reconcileEnvironmentDepthDemands(executionId?: string): void {
   const state = peekEnvironmentBridgeState();
