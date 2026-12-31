@@ -35,6 +35,22 @@ DEFAULT_LLAMA_CPP_SOURCE = "/workspace/llama.cpp-source"
 DEFAULT_VENV_PYTHON = "/workspace/unsloth-venv/bin/python"
 STREAM_CHUNK_BYTES = 1024 * 1024
 
+PER_SLOT_DEFAULT_MAX_SEQ_LEN: dict[str, int] = {
+    "persona": 4096,
+    "tool-loop": 16384,
+    "coder": 65536,
+}
+PER_SLOT_DEFAULT_LORA_RANK: dict[str, int] = {
+    "persona": 16,
+    "tool-loop": 32,
+    "coder": 32,
+}
+PER_SLOT_DEFAULT_LEARNING_RATE: dict[str, float] = {
+    "persona": 5.0e-5,
+    "tool-loop": 3.0e-5,
+    "coder": 3.0e-5,
+}
+
 
 def sha256_file(path: Path) -> str:
     hasher = hashlib.sha256()
@@ -235,6 +251,8 @@ def validate_job_input(raw: Any, *, allow_http_localhost: bool = False) -> dict[
         raise ValueError("persona slot requires manifestUrl and evalDatasetUrl")
 
     tc = raw.get("trainingConfig") if isinstance(raw.get("trainingConfig"), dict) else {}
+    resolved_rank = int(tc.get("loraRank", PER_SLOT_DEFAULT_LORA_RANK[slot]))
+    default_lr = 2.0e-5 if resume_adapter_url else PER_SLOT_DEFAULT_LEARNING_RATE[slot]
     return {
         "slot": slot,
         "baseModel": base_model,
@@ -245,12 +263,12 @@ def validate_job_input(raw: Any, *, allow_http_localhost: bool = False) -> dict[
         "uploadGgufUrl": upload_gguf_url,
         "uploadAdapterArchiveUrl": upload_adapter_archive_url,
         "trainingConfig": {
-            "loraRank": int(tc.get("loraRank", 32 if slot != "persona" else 16)),
-            "loraAlpha": int(tc.get("loraAlpha", 64 if slot != "persona" else 32)),
-            "learningRate": float(tc.get("learningRate", 2.0e-5 if resume_adapter_url else 1.0e-4)),
+            "loraRank": resolved_rank,
+            "loraAlpha": int(tc.get("loraAlpha", resolved_rank)),
+            "learningRate": float(tc.get("learningRate", default_lr)),
             "epochs": float(tc.get("epochs", 1.0)),
             "maxSteps": int(tc.get("maxSteps", -1)),
-            "maxSeqLength": int(tc.get("maxSeqLength", 4096 if slot == "persona" else 16384)),
+            "maxSeqLength": int(tc.get("maxSeqLength", PER_SLOT_DEFAULT_MAX_SEQ_LEN[slot])),
             "batchSize": int(tc.get("batchSize", 1)),
             "gradAccum": int(tc.get("gradAccum", 8)),
             "seed": int(tc.get("seed", 42)),

@@ -1,9 +1,10 @@
 # Training
 
-`brain/training` contains three finite, explicitly launched training systems. They
+`brain/training` contains four finite, explicitly launched training systems. They
 share this umbrella because they produce model artifacts, while keeping separate
 datasets, scheduling, ownership, and deployment decisions.
 
+- [Coding LoRA](coding-lora/README.md) prepares coding episodes, launches the shared Docker trainer and connects Qwen Code to the selected coder adapter.
 - `personalization/` builds profile-owned datasets from the canonical Curator
   store and launches local LoRA, remote LoRA, or full fine-tuning. The Training
   Wizard, automatic-training policy, and Sleep Workflow (`training.personalization`)

@@ -1,0 +1,13 @@
+[Unit]
+Description=Ainekio Coding Agent LoRA Proxy (Qwen Code CLI -> llama-server)
+After=network.target llama-cpp.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/metahuman/out/coding-lora
+ExecStart=/usr/bin/python3 %h/metahuman/brain/training/coding-lora/lora_proxy.py --port 48416 --upstream http://127.0.0.1:8080 --coder-registry %h/metahuman/profiles/Ainekio/etc/models.json --dump-schema %h/metahuman/out/coding-lora/qwen_wire_schema.json
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

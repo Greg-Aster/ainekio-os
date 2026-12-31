@@ -86,6 +86,42 @@ class ServerlessHandlerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 serverless_handler.safe_extract_adapter_archive(bad_tar, root / "dest")
 
+    def test_validate_job_input_enforces_per_slot_context_and_alpha_equals_rank(self):
+        persona = serverless_handler.validate_job_input({
+            "slot": "persona",
+            "datasetUrl": "https://r2.example.com/dev",
+            "evalDatasetUrl": "https://r2.example.com/eval",
+            "manifestUrl": "https://r2.example.com/manifest",
+            "uploadGgufUrl": "https://r2.example.com/out.gguf",
+            "uploadAdapterArchiveUrl": "https://r2.example.com/out.tar.gz",
+        })["trainingConfig"]
+        self.assertEqual(persona["maxSeqLength"], 4096)
+        self.assertEqual(persona["loraRank"], 16)
+        self.assertEqual(persona["loraAlpha"], 16)
+        self.assertEqual(persona["learningRate"], 5e-5)
+
+        tool_loop = serverless_handler.validate_job_input({
+            "slot": "tool-loop",
+            "datasetUrl": "https://r2.example.com/dev",
+            "uploadGgufUrl": "https://r2.example.com/out.gguf",
+            "uploadAdapterArchiveUrl": "https://r2.example.com/out.tar.gz",
+        })["trainingConfig"]
+        self.assertEqual(tool_loop["maxSeqLength"], 16384)
+        self.assertEqual(tool_loop["loraRank"], 32)
+        self.assertEqual(tool_loop["loraAlpha"], 32)
+        self.assertEqual(tool_loop["learningRate"], 3e-5)
+
+        coder = serverless_handler.validate_job_input({
+            "slot": "coder",
+            "datasetUrl": "https://r2.example.com/dev",
+            "uploadGgufUrl": "https://r2.example.com/out.gguf",
+            "uploadAdapterArchiveUrl": "https://r2.example.com/out.tar.gz",
+        })["trainingConfig"]
+        self.assertEqual(coder["maxSeqLength"], 65536)
+        self.assertEqual(coder["loraRank"], 32)
+        self.assertEqual(coder["loraAlpha"], 32)
+        self.assertEqual(coder["learningRate"], 3e-5)
+
     def test_execute_training_job_end_to_end_with_resume_and_cached_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

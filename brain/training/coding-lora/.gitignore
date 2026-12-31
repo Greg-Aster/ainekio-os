@@ -1,0 +1,7 @@
+__pycache__/
+out/
+*.jsonl
+*.gguf
+*.safetensors
+*.json
+!eval_tasks.json

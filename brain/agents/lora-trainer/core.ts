@@ -9,6 +9,7 @@
 import {
   buildAnchorMixedDataset,
   DEFAULT_CODING_ANCHOR_PATH,
+  CODING_V1_PEFT_DIR,
   DEFAULT_TOOL_LOOP_ANCHOR_PATH,
   evaluateLoraTrainingOverview,
   extractVerifiedToolLoopTrajectories,
@@ -24,8 +25,8 @@ import {
   withUserContext,
   type LoraTrainingSlot,
 } from '@metahuman/core'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 
 export interface LoraTrainerOptions {
@@ -34,15 +35,73 @@ export interface LoraTrainerOptions {
   curateOnly?: boolean
   force?: boolean
   approvalId?: string
+  benchmarkReport?: string
 }
 
 const VALID_SLOTS = new Set(['all', 'persona', 'tool-loop', 'coder'])
+
+export function verifyCodingBenchmarkGate(
+  benchmarkReportPath: string,
+  options: { baselinePath?: string; runnerScriptPath?: string; pythonBin?: string } = {},
+): { passedGate: boolean; reasons: string[]; candidatePassRate: number; toolErrorRate: number } {
+  const runnerScript = options.runnerScriptPath
+    ?? path.resolve(process.cwd(), 'brain/training/coding-lora/run_benchmark.py')
+  const pythonBin = options.pythonBin ?? 'python3'
+  const cliArgs = [runnerScript, '--check-gate', benchmarkReportPath]
+  if (options.baselinePath) {
+    cliArgs.push('--baseline', options.baselinePath)
+  }
+  try {
+    const stdout = execFileSync(pythonBin, cliArgs, { encoding: 'utf8' })
+    const parsed = JSON.parse(stdout) as {
+      passedGate?: boolean
+      reasons?: string[]
+      candidateSummary?: { pass_rate?: number; tool_error_rate?: number }
+    }
+    return {
+      passedGate: Boolean(parsed.passedGate),
+      reasons: Array.isArray(parsed.reasons) ? parsed.reasons : [],
+      candidatePassRate: Number(parsed.candidateSummary?.pass_rate ?? 0),
+      toolErrorRate: Number(parsed.candidateSummary?.tool_error_rate ?? 1),
+    }
+  } catch (err) {
+    const out = typeof (err as { stdout?: unknown })?.stdout === 'string'
+      ? ((err as { stdout: string }).stdout)
+      : ''
+    if (out.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(out) as {
+          passedGate?: boolean
+          reasons?: string[]
+          candidateSummary?: { pass_rate?: number; tool_error_rate?: number }
+        }
+        return {
+          passedGate: false,
+          reasons: Array.isArray(parsed.reasons) && parsed.reasons.length > 0
+            ? parsed.reasons
+            : ['Benchmark promotion gate exited non-zero'],
+          candidatePassRate: Number(parsed.candidateSummary?.pass_rate ?? 0),
+          toolErrorRate: Number(parsed.candidateSummary?.tool_error_rate ?? 1),
+        }
+      } catch {
+        // fall through
+      }
+    }
+    return {
+      passedGate: false,
+      reasons: [err instanceof Error ? err.message : String(err)],
+      candidatePassRate: 0,
+      toolErrorRate: 1,
+    }
+  }
+}
 
 export function parseLoraTrainerArgs(args: string[], triggerUsername = process.env.MH_TRIGGER_USERNAME): LoraTrainerOptions {
   let slot: LoraTrainingSlot | 'all' = 'all'
   let curateOnly = false
   let force = false
   let approvalId: string | undefined
+  let benchmarkReport: string | undefined
   let cliUsername: string | undefined
 
   for (let i = 0; i < args.length; i += 1) {
@@ -63,6 +122,10 @@ export function parseLoraTrainerArgs(args: string[], triggerUsername = process.e
       approvalId = args[++i]!.trim()
     } else if (arg.startsWith('--approval-id=')) {
       approvalId = arg.slice('--approval-id='.length).trim()
+    } else if (arg === '--benchmark-report' && args[i + 1]) {
+      benchmarkReport = args[++i]!.trim()
+    } else if (arg.startsWith('--benchmark-report=')) {
+      benchmarkReport = arg.slice('--benchmark-report='.length).trim()
     } else if (arg === '--username' && args[i + 1]) {
       cliUsername = args[++i]!.trim()
     } else if (arg.startsWith('--username=')) {
@@ -82,6 +145,7 @@ export function parseLoraTrainerArgs(args: string[], triggerUsername = process.e
     curateOnly,
     force,
     approvalId,
+    benchmarkReport,
   }
 }
 
@@ -192,7 +256,7 @@ export async function run(options: LoraTrainerOptions = {}, signal?: AbortSignal
       throw new Error(staged.error || 'Failed to stage anchor-mixed dataset')
     }
 
-    const v1CodingPeft = path.join(os.homedir(), 'ainekio-coding-lora', 'out', 'runs', 'coding-agent-35b-v1-sdpa-20261214', 'final', 'adapter')
+    const v1CodingPeft = CODING_V1_PEFT_DIR
     const resumeAdapterDir = targetSlot === 'coder' && fs.existsSync(path.join(v1CodingPeft, 'adapter_model.safetensors'))
       ? v1CodingPeft
       : null
@@ -217,6 +281,35 @@ export async function run(options: LoraTrainerOptions = {}, signal?: AbortSignal
     const candidateScore = evalLoss !== null && Number.isFinite(evalLoss)
       ? Number((1 / (1 + Math.max(0, evalLoss))).toFixed(4))
       : 0
+
+    // Strict executable benchmark gate for `coder` LoRA: NEVER auto-promote on loss alone.
+    if (targetSlot === 'coder') {
+      if (!options.benchmarkReport) {
+        return {
+          trained: true,
+          slot: targetSlot,
+          runLabel,
+          result,
+          promoted: null,
+          promotionBlockedReason:
+            'coder LoRA promotion is strictly gated on brain/training/coding-lora/run_benchmark.py --check-gate; '
+            + 'run the 20-task benchmark on the candidate adapter before promoting.',
+        }
+      }
+      const gateVerdict = verifyCodingBenchmarkGate(options.benchmarkReport)
+      if (!gateVerdict.passedGate) {
+        return {
+          trained: true,
+          slot: targetSlot,
+          runLabel,
+          result,
+          promoted: null,
+          benchmarkGate: gateVerdict,
+          promotionBlockedReason: `coder LoRA failed benchmark promotion gate: ${gateVerdict.reasons.join('; ')}`,
+        }
+      }
+    }
+
     const promoted = candidateScore > 0
       ? await promoteSleepSpecialistLoraCandidate({
           username: user.username,
@@ -226,6 +319,7 @@ export async function run(options: LoraTrainerOptions = {}, signal?: AbortSignal
           baseModel: result.baseModel,
           anchorDigest: mixed.anchorDigest,
           liveDigest: mixed.liveDigest,
+          loraScale: targetSlot === 'coder' ? 0.5 : 1,
           evaluationMetrics: {
             candidateScore,
             incumbentScore: 0,

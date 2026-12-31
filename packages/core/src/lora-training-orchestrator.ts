@@ -73,6 +73,35 @@ const SLOT_ESTIMATED_COST_USD: Record<LoraTrainingSlot, number> = {
   coder: 0.42,
 }
 
+export const SLOT_DEFAULT_TRAINING_CONFIG: Record<
+  LoraTrainingSlot,
+  {
+    maxSeqLength: number
+    loraRank: number
+    loraAlpha: number
+    learningRate: number
+  }
+> = {
+  persona: {
+    maxSeqLength: 4_096,
+    loraRank: 16,
+    loraAlpha: 16,
+    learningRate: 5.0e-5,
+  },
+  'tool-loop': {
+    maxSeqLength: 16_384,
+    loraRank: 32,
+    loraAlpha: 32,
+    learningRate: 3.0e-5,
+  },
+  coder: {
+    maxSeqLength: 65_536,
+    loraRank: 32,
+    loraAlpha: 32,
+    learningRate: 3.0e-5,
+  },
+}
+
 export interface TrainingSpendRecord {
   id: string
   slot: LoraTrainingSlot
@@ -782,6 +811,8 @@ export async function runServerlessLoraConsolidation(
     const uploadGgufUrl = presignFn(s3Config, outGgufKey, 'PUT', 7200)
     const uploadAdapterArchiveUrl = presignFn(s3Config, outArchiveKey, 'PUT', 7200)
 
+    const slotDefaults = SLOT_DEFAULT_TRAINING_CONFIG[request.slot]
+    const resolvedRank = request.trainingConfig?.loraRank ?? slotDefaults.loraRank
     const jobResult: RunpodServerlessTrainingJobResult = await runJobFn({
       apiKey,
       endpointId,
@@ -795,7 +826,10 @@ export async function runServerlessLoraConsolidation(
         uploadGgufUrl,
         uploadAdapterArchiveUrl,
         trainingConfig: {
-          learningRate: resumeAdapterUrl ? 2e-5 : 1e-4,
+          maxSeqLength: slotDefaults.maxSeqLength,
+          loraRank: resolvedRank,
+          loraAlpha: resolvedRank,
+          learningRate: resumeAdapterUrl ? 2.0e-5 : slotDefaults.learningRate,
           ...(request.trainingConfig ?? {}),
         },
       },

@@ -1,0 +1,432 @@
+[
+  {
+    "id": "mh-01-llamacpp-payload-guards",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "providers/llama-cpp",
+    "difficulty": "medium",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/providers/llama-cpp.ts",
+        "old_string": "  if (!endpoint?.trim() || !model?.trim()) return null\n  validateLlamaCppEndpoint(endpoint)\n  try {",
+        "new_string": "  if (!endpoint?.trim() || !model?.trim()) return null\n  try {\n    validateLlamaCppEndpoint(endpoint)"
+      },
+      {
+        "file": "packages/core/src/providers/llama-cpp.ts",
+        "old_string": "  if (!Array.isArray(embedding) || embedding.length === 0 || !embedding.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))) {",
+        "new_string": "  if (!Array.isArray(embedding) || !embedding.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))) {"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/providers/provider-security.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/providers/provider-security.spec.ts",
+    "prompt": "Provider security tests in `packages/core/src/providers/provider-security.spec.ts` are failing for `llama-cpp.ts`: `getLoadedLlamaCppContextSize` is silently returning `null` instead of rejecting disallowed/SSRF endpoints, and `embedWithLlamaCpp` accepts empty embedding vectors without throwing an invalid embedding vector error. Inspect `packages/core/src/providers/llama-cpp.ts`, fix both regressions, and verify the spec passes."
+  },
+  {
+    "id": "mh-02-runpod-empty-token-fallback",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "providers/runpod-output",
+    "difficulty": "easy",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/providers/runpod-output.ts",
+        "old_string": "    const tokenText = Array.isArray(tokens) && tokens.every(token => typeof token === 'string')\n      ? stringValue(tokens.join(''))\n      : stringValue(tokens);",
+        "new_string": "    const tokenText = Array.isArray(tokens) && tokens.every(token => typeof token === 'string')\n      ? tokens.join('')\n      : stringValue(tokens);"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/providers/runpod-output.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/providers/runpod-output.spec.ts",
+    "prompt": "In `packages/core/src/providers/`, vLLM array responses from RunPod that return an empty `tokens: []` array alongside `choice.text` or `choice.message.content` are returning an empty result instead of falling back to `text` or `message.content`. Find the bug in the RunPod output parser, fix it, and run `packages/core/src/providers/runpod-output.spec.ts` to confirm."
+  },
+  {
+    "id": "mh-03-failure-notice-replay-and-ack",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "queue/failure-notices",
+    "difficulty": "medium",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/queue/failure-notices.ts",
+        "old_string": "  await submitSystemEvent(task.username, `${title}\\n${task.error?.message || 'The worker reported failure without an error description.'}`, {\n    type: 'work_failure', source: 'work-coordinator', severity: 'error',\n    taskId: task.id, handler: task.handler, resource: task.resource,\n    failedAt: task.completedAt, errorCode: task.error?.code,\n    relatedExecutionId: task.durable?.executionId ?? task.correlationId,\n    idempotencyKey: `work-failure:${task.id}`,\n  })\n  manager.acknowledgeFailureNotice(task.id)",
+        "new_string": "  manager.acknowledgeFailureNotice(task.id)\n  await submitSystemEvent(task.username, `${title}\\n${task.error?.message || 'The worker reported failure without an error description.'}`, {\n    type: 'work_failure', source: 'work-coordinator', severity: 'error',\n    taskId: task.id, handler: task.handler, resource: task.resource,\n    failedAt: task.completedAt, errorCode: task.error?.code,\n    relatedExecutionId: task.durable?.executionId ?? task.correlationId,\n  })"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/queue/failure-notices.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/queue/failure-notices.spec.ts",
+    "prompt": "`packages/core/src/queue/failure-notices.spec.ts` is failing in `deliverWorkFailureNotice`: (1) `failureNoticePending` is being acknowledged before `submitSystemEvent` succeeds, so failed System Buffer writes lose their pending state before recovery can retry, and (2) `submitSystemEvent` is missing the deterministic `work-failure:<taskId>` `idempotencyKey`, allowing duplicate notices across restart/receipt replay. Fix `packages/core/src/queue/failure-notices.ts` and verify `failure-notices.spec.ts` passes."
+  },
+  {
+    "id": "mh-04-desire-submission-attribution",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "queue/work-submission",
+    "difficulty": "easy",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/queue/work-submission.ts",
+        "old_string": "  return {\n    ...input.metadata,\n    producer: 'desire-agent',\n    monitorAgentId: 'desire-agent',\n    desireAgentOperation: input.operation,\n    requestedBy,\n  };",
+        "new_string": "  return {\n    producer: 'desire-agent',\n    monitorAgentId: 'desire-agent',\n    desireAgentOperation: input.operation,\n    requestedBy,\n    ...input.metadata,\n  };"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/queue/work-submission.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/queue/work-submission.spec.ts",
+    "prompt": "Desire Agent task submissions built by `buildDesireAgentTaskInput` in `packages/core/src/queue/` are losing their canonical `producer: 'desire-agent'` (and `monitorAgentId` / `requestedBy`) attribution whenever the caller passes custom `metadata` such as `{ producer: 'agency-api' }`. Fix the metadata merge order so Desire Agent owns task attribution while preserving caller fields and `requestedBy`, then run `packages/core/src/queue/work-submission.spec.ts`."
+  },
+  {
+    "id": "mh-05-loop-guard-stalled-and-offbyone",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "durable-execution/loop-detection",
+    "difficulty": "hard",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/durable-execution/loop-detection.ts",
+        "old_string": "    .filter(key => !['actionId', 'decidedAt', 'timestamp', 'id', 'requestId', 'observedAt', 'createdAt', 'timing'].includes(key))",
+        "new_string": "    .filter(key => !['actionId', 'decidedAt', 'timestamp', 'id', 'requestId', 'observedAt'].includes(key))"
+      },
+      {
+        "file": "packages/core/src/durable-execution/loop-detection.ts",
+        "old_string": "    if (consecutive > maxIdenticalRepeats) {",
+        "new_string": "    if (consecutive > maxIdenticalRepeats + 1) {"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/durable-execution/loop-detection.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/durable-execution/loop-detection.spec.ts",
+    "prompt": "Durable execution loop detection (`packages/core/src/durable-execution/loop-detection.spec.ts`) is failing to stop two real infinite-loop cases: (1) repeated `physical_result` actions in production carry per-dispatch `createdAt` and `timing` fields that cause identical stalled moves to hash to different step signatures, and (2) repeated identical continuation instructions have an off-by-one threshold check and aren't blocked after `maxIdenticalRepeats` prior autonomy triggers without physical progress. Diagnose and fix `loop-detection.ts`, then run its spec."
+  },
+  {
+    "id": "mh-06-outbox-priority-precedence",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "durable-execution/coordinator-outbox",
+    "difficulty": "easy",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/durable-execution/coordinator-outbox.ts",
+        "old_string": "    ...input, priority: input.priority ?? execution.priority, username: execution.username, correlationId: effect.executionId,",
+        "new_string": "    ...input, priority: execution.priority ?? input.priority, username: execution.username, correlationId: effect.executionId,"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/durable-execution/work-scheduling.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/durable-execution/work-scheduling.spec.ts",
+    "prompt": "In `packages/core/src/durable-execution/`, `work-scheduling.spec.ts` is failing because coordinator work dispatches that explicitly specify their own priority (e.g. `priority: 'low'`) are being overridden by the parent execution's admitted priority instead of only inheriting `execution.priority` when `input.priority` is unset. Fix `executionWorkInput` and verify `work-scheduling.spec.ts` passes."
+  },
+  {
+    "id": "mh-07-observation-timing-fallback",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "environment-interface/timing",
+    "difficulty": "medium",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/environment-interface/timing.ts",
+        "old_string": "  const merged = mergeEnvironmentActionTiming(\n    { frameReadyAt: visual.timestamp },\n    metadata.actionTiming,\n    timing,\n  );",
+        "new_string": "  const merged = mergeEnvironmentActionTiming(\n    metadata.actionTiming,\n    timing,\n    { frameReadyAt: visual.timestamp },\n  );"
+      },
+      {
+        "file": "packages/core/src/environment-interface/timing.ts",
+        "old_string": "  const timing = mergeEnvironmentActionTiming(\n    firstVisualTimestamp ? { frameReadyAt: firstVisualTimestamp } : null,\n    metadata.actionTiming,\n    visualTiming,\n    value,\n  );",
+        "new_string": "  const timing = mergeEnvironmentActionTiming(\n    metadata.actionTiming,\n    visualTiming,\n    value,\n    firstVisualTimestamp ? { frameReadyAt: firstVisualTimestamp } : null,\n  );"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/environment-interface/timing.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/environment-interface/timing.spec.ts",
+    "prompt": "In `packages/core/src/environment-interface/timing.ts`, `attachEnvironmentObservationTiming` is letting the visual frame's `timestamp` fallback overwrite explicit owner-recorded `frameReadyAt` values supplied by the Adapter or Bridge. Fix the timing merge precedence for both the observation and attached visual frames so owner-recorded `frameReadyAt` wins over the fallback visual timestamp, and verify `timing.spec.ts` passes."
+  },
+  {
+    "id": "mh-08-vlm-depth-grid-projection",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "environment-interface/vlm-image",
+    "difficulty": "hard",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/environment-interface/vlm-image.ts",
+        "old_string": "    const idx = row * 8 + col;",
+        "new_string": "    const idx = col * 8 + row;"
+      },
+      {
+        "file": "packages/core/src/environment-interface/vlm-image.ts",
+        "old_string": "    const rangeM = Math.hypot(bodyX, bodyY);",
+        "new_string": "    const rangeM = Math.abs(bodyX);"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/environment-interface/vlm-image.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/environment-interface/vlm-image.spec.ts",
+    "prompt": "In `packages/core/src/environment-interface/vlm-image.ts`, `projectPointsFromDepthSpatial` is producing inaccurate `range_m` values for off-axis 2D `[x, y]` queries against the row-major 8x8 `ainekio-depth-grid-v1` depth grid (both looking up the wrong cell in the 8x8 grid and returning forward axis distance instead of radial horizontal range in the body XY plane). Inspect `vlm-image.ts`, fix both projection bugs, and run `vlm-image.spec.ts`."
+  },
+  {
+    "id": "mh-09-tts-speech-chunk-whitespace",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "tts/speech-chunks",
+    "difficulty": "medium",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/tts/speech-chunks.ts",
+        "old_string": "    .split(/\\n[^\\S\\n]*\\n+/)\n    .map(paragraph => paragraph.replace(/\\s+/g, ' ').trim())\n    .filter(Boolean);",
+        "new_string": "    .split(/\\n[ \\t]*\\n+/)\n    .map(paragraph => paragraph.replace(/[ \\t\\n]+/g, ' ').trim())\n    .filter(Boolean);"
+      },
+      {
+        "file": "packages/core/src/tts/speech-chunks.ts",
+        "old_string": "  if (opening.length < minOpeningChars && nextPhrase && opening.length + 1 + nextPhrase.length <= policy.maxChars) {",
+        "new_string": "  if (opening.length < minOpeningChars && nextPhrase) {"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/tts/speech-chunks.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/tts/speech-chunks.spec.ts",
+    "prompt": "`packages/core/src/tts/speech-chunks.spec.ts` has failing tests in `splitSpeechText`: non-ASCII horizontal whitespace (such as `\\u00a0`, `\\u2003`, `\\f`, `\\v`) is neither recognized on blank paragraph-separator lines nor normalized to ASCII spaces inside paragraphs, and short greeting merging ignores `policy.maxChars` when joining `opening` with `nextPhrase`. Fix `speech-chunks.ts` and verify the spec passes."
+  },
+  {
+    "id": "mh-10-agency-desire-awareness-leak",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "agency/lifecycle-policy",
+    "difficulty": "easy",
+    "seed_mutations": [
+      {
+        "file": "packages/core/src/agency/lifecycle-policy.ts",
+        "old_string": "  if (status === 'nascent' || status === 'evaluating') return 'nurture'",
+        "new_string": "  if (status === 'nascent') return 'nurture'\n  if (status === 'evaluating') return 'plan'"
+      },
+      {
+        "file": "packages/core/src/agency/lifecycle-policy.ts",
+        "old_string": "    const rawStrength = includeStrength ? (item as Record<string, unknown>).strength : undefined",
+        "new_string": "    const rawStrength = (item as Record<string, unknown>).strength"
+      }
+    ],
+    "locked_test_files": [
+      "packages/core/src/agency/lifecycle-policy.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test packages/core/src/agency/lifecycle-policy.spec.ts",
+    "prompt": "Agency lifecycle policy tests (`packages/core/src/agency/lifecycle-policy.spec.ts`) are failing: `projectDesireAwareness` leaks internal `strength` values into Robot Status summaries even when `includeStrength` is not enabled, and `recommendedOperationForStatus('evaluating')` returns `'plan'` instead of `'nurture'`. Fix `lifecycle-policy.ts` and verify the spec passes."
+  },
+  {
+    "id": "mh-11-training-preset-and-gpu-restore",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "brain/training/serve-promotion",
+    "difficulty": "medium",
+    "seed_mutations": [
+      {
+        "file": "brain/training/environment-action-selector/serve-promotion.ts",
+        "old_string": "    return lineChanged ? `${match[1]}${nextEntries.join(',')}` : line",
+        "new_string": "    return lineChanged ? `${match[1]}${nextPath}:0` : line"
+      },
+      {
+        "file": "brain/training/environment-action-selector/serve-promotion.ts",
+        "old_string": "    if (running.length) await systemctl('start', ...running)",
+        "new_string": "    await systemctl('start', ...TRAINING_GPU_SERVICES)"
+      }
+    ],
+    "locked_test_files": [
+      "brain/training/environment-action-selector/promotion-decision.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test brain/training/environment-action-selector/promotion-decision.spec.ts",
+    "prompt": "In `brain/training/environment-action-selector/serve-promotion.ts`, two tests in `promotion-decision.spec.ts` are failing: (1) `replacePresetAdapter` drops paired LoRA adapters on the `lora-scaled = ...` line instead of replacing only the target adapter entry while preserving paired entries and scale suffixes, and (2) `withTrainingGpuCapacity` unconditionally starts `llama-cpp.service` after training even when the service was inactive beforehand. Fix both bugs and verify `promotion-decision.spec.ts` passes."
+  },
+  {
+    "id": "mh-12-slim-triage-memory-omission",
+    "repo": "/home/greggles/metahuman",
+    "subsystem": "brain/training/triage-contract",
+    "difficulty": "medium",
+    "seed_mutations": [
+      {
+        "file": "brain/training/environment-action-selector/triage-contract.ts",
+        "old_string": "  const needsMemory = taskContext.includes('memory') || conversationContext.includes('memory')",
+        "new_string": "  const needsMemory = taskContext.includes('memory') && conversationContext.includes('memory')"
+      },
+      {
+        "file": "brain/training/environment-action-selector/triage-contract.ts",
+        "old_string": "  if (!record.needsMemory) {\n    const leaked = MEMORY_OPTIONAL_KEYS.filter(key => record[key] !== undefined)\n    if (leaked.length > 0) {\n      throw new Error(`Slim triage output must omit memory fields when needsMemory is false: ${leaked.join(', ')}`)\n    }\n  }",
+        "new_string": "  // Optional memory fields are schema-checked above."
+      }
+    ],
+    "locked_test_files": [
+      "brain/training/environment-action-selector/triage.spec.ts"
+    ],
+    "test_command": "node --experimental-test-module-mocks --import tsx --test brain/training/environment-action-selector/triage.spec.ts",
+    "prompt": "In `brain/training/environment-action-selector/triage-contract.ts`, two contract checks in `triage.spec.ts` are failing: `mapIntentOutputToSlimTriage` only sets `needsMemory = true` when BOTH `taskContext` and `conversationContext` include `'memory'` instead of either one, and `parseSlimTriageOutput` fails to reject optional memory fields (`memoryQuery`, `memoryTypes`, `memoryOrder`, `memoryTimeRange`, `memorySleepCycle`) when `needsMemory` is `false`. Fix both bugs and run `triage.spec.ts`."
+  },
+  {
+    "id": "ak-13-body-events-unarmed-and-tip",
+    "repo": "/home/greggles/Ainekio",
+    "subsystem": "gateway/body-events",
+    "difficulty": "hard",
+    "seed_mutations": [
+      {
+        "file": "Master/gateway/body_events.py",
+        "old_string": "        active_reasons = reasons if output_armed else (\"unavailable\", \"clipped\")",
+        "new_string": "        active_reasons = reasons"
+      },
+      {
+        "file": "Master/gateway/body_events.py",
+        "old_string": "            if kind == \"tipped\" or (not reacting and (last is None or now - last >= config[\"motion_cooldown_s\"])):",
+        "new_string": "            if not reacting and (last is None or now - last >= config[\"motion_cooldown_s\"]):"
+      }
+    ],
+    "locked_test_files": [
+      "tests/test_body_events.py"
+    ],
+    "test_command": "PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_body_events.py",
+    "prompt": "Tests in `tests/test_body_events.py` are failing due to two regressions in `Master/gateway/body_events.py`: (1) when servo outputs are unarmed (`output_armed=False`), `observe_feedback` falsely reports `below_calibration` / `above_calibration` range faults as unpowered legs rest under gravity instead of restricting unarmed checks to hardware reader faults (`unavailable`, `clipped`), and (2) confirmed `tipped` events are being suppressed by reaction-face (`be_*`) or `motion_cooldown_s` gating that should only apply to `rapid_movement`. Fix both issues and verify with `PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_body_events.py`."
+  },
+  {
+    "id": "ak-14-spatial-curiosity-hfov-activity",
+    "repo": "/home/greggles/Ainekio",
+    "subsystem": "gateway/spatial-curiosity",
+    "difficulty": "medium",
+    "seed_mutations": [
+      {
+        "file": "Master/gateway/spatial_curiosity.py",
+        "old_string": "        delta = ((center_deg - float(heading_deg) + 180.0) % 360.0) - 180.0",
+        "new_string": "        delta = center_deg - (float(heading_deg) % 360.0)"
+      },
+      {
+        "file": "Master/gateway/spatial_curiosity.py",
+        "old_string": "        self.last_motion_at = now\n        self.last_depth_signature = None",
+        "new_string": "        self.last_motion_at = now\n        self.last_human_activity_at = None\n        self.last_depth_signature = None"
+      }
+    ],
+    "locked_test_files": [
+      "tests/test_spatial_curiosity.py"
+    ],
+    "test_command": "PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_spatial_curiosity.py",
+    "prompt": "`tests/test_spatial_curiosity.py` is failing in `Master/gateway/spatial_curiosity.py`: (1) `sectors_within_camera_hfov` fails to wrap angular differences across the 0°/360° boundary (for example, heading 345° misses sector 7 at 315°), and (2) `reset_placement` / `reset_spatial` clears `last_human_activity_at` instead of preserving human activity recency across physical pickup/tip resets. Fix both bugs and run `PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_spatial_curiosity.py`."
+  },
+  {
+    "id": "ak-15-hotspot-rollback-and-cache",
+    "repo": "/home/greggles/Ainekio",
+    "subsystem": "gateway/hotspot",
+    "difficulty": "medium",
+    "seed_mutations": [
+      {
+        "file": "Master/gateway/hotspot.py",
+        "old_string": "                networks = {}\n                self._hotspot_error = f\"Could not inspect the robot hotspot: {exc}\"\n            self._network_cache = networks",
+        "new_string": "                networks = dict(self._network_cache)\n                self._hotspot_error = f\"Could not inspect the robot hotspot: {exc}\"\n            self._network_cache = networks"
+      },
+      {
+        "file": "Master/gateway/hotspot.py",
+        "old_string": "                try:\n                    await self._service(enabled)\n                except GatewayError as exc:\n                    if enabled and not self.enabled:\n                        try:\n                            await self._service(False)\n                        except GatewayError as rollback:\n                            raise GatewayError(f\"{exc}; could not restore the previous Off mode: {rollback}\") from exc\n                    raise\n                self.enabled = enabled",
+        "new_string": "                self.enabled = enabled\n                await self._service(enabled)"
+      }
+    ],
+    "locked_test_files": [
+      "tests/test_gateway_hotspot.py"
+    ],
+    "test_command": "PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_gateway_hotspot.py",
+    "prompt": "Hotspot management tests in `tests/test_gateway_hotspot.py` are failing for `Master/gateway/hotspot.py`: (1) when `connection_networks` hits a subprocess/tool failure (`FileNotFoundError` or `TimeoutExpired`), it reuses stale cached network names instead of clearing `_network_cache` to `{}`, and (2) `set_enabled(True)` sets `self.enabled = True` before `_service(True)` succeeds and fails to stop/roll back the hotspot target when activation fails from a previously Off state. Fix `RobotHotspot` and verify with `PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_gateway_hotspot.py`."
+  },
+  {
+    "id": "ak-16-token-store-staging-revoke",
+    "repo": "/home/greggles/Ainekio",
+    "subsystem": "gateway/security",
+    "difficulty": "easy",
+    "seed_mutations": [
+      {
+        "file": "Master/gateway/security.py",
+        "old_string": "            updated = {**self._tokens, robot_id: token}\n            previous = dict(self._pending)\n            self._pending.pop(robot_id, None)\n            try:\n                self._write(updated)\n            except Exception:\n                self._pending = previous\n                raise\n            self._tokens = updated",
+        "new_string": "            updated = {**self._tokens, robot_id: token}\n            self._tokens = updated\n            self._pending.pop(robot_id, None)\n            self._write(updated)"
+      },
+      {
+        "file": "Master/gateway/security.py",
+        "old_string": "            previous = dict(self._pending)\n            self._pending.pop(robot_id, None)\n            try:\n                self._write(updated)\n            except Exception:\n                self._pending = previous\n                raise",
+        "new_string": "            self._write(updated)"
+      }
+    ],
+    "locked_test_files": [
+      "tests/test_robot_settings.py"
+    ],
+    "test_command": "PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_robot_settings.py",
+    "prompt": "`tests/test_robot_settings.py` is failing on `RobotTokenStore` in `Master/gateway/security.py`: revoking a robot with a staged pending token leaves `self._pending[robot_id]` in the persisted JSON (causing reload schema errors or stale pending tokens), and `set()` / `revoke()` mutate in-memory token/pending state without rolling back if `_write()` raises an `OSError`. Fix `RobotTokenStore` and run `PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_robot_settings.py`."
+  },
+  {
+    "id": "ak-17-protocol-motion-speed-validation",
+    "repo": "/home/greggles/Ainekio",
+    "subsystem": "slave/protocol",
+    "difficulty": "easy",
+    "seed_mutations": [
+      {
+        "file": "Slave/software/protocol/control_v1.py",
+        "old_string": "    if operation == \"save\":\n        if len(fields) != 1:\n            _fail(\"save requires one speed setting\")\n        _motion_rate(message, next(iter(fields)))\n    elif fields:\n        _fail(\"unexpected speed setting\")",
+        "new_string": "    if operation == \"save\":\n        if not fields:\n            _fail(\"save requires one speed setting\")\n        for field in fields:\n            _motion_rate(message, field)"
+      }
+    ],
+    "locked_test_files": [
+      "tests/test_v2_commands.py"
+    ],
+    "test_command": "PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_v2_commands.py",
+    "prompt": "Wire protocol validation in `Slave/software/protocol/control_v1.py` is failing `tests/test_v2_commands.py`: `motion_speed` control messages must accept exactly ONE speed field (`rate` OR `joint_speed_limit_deg_s`, never both at once) when `op == \"save\"`, and must reject any speed setting fields when `op == \"get\"`. Fix `_validate_motion_speed` and verify with `PYTHONPATH=Master:Slave/software:. .venv/bin/python -m unittest tests/test_v2_commands.py`."
+  },
+  {
+    "id": "ak-18-firmware-feedback-v2-decode",
+    "repo": "/home/greggles/Ainekio",
+    "subsystem": "slave/firmware-c",
+    "difficulty": "hard",
+    "seed_mutations": [
+      {
+        "file": "Slave/firmware/esp32p4-wifi6/main/servo_feedback_model.c",
+        "old_string": "        c.jam_enabled=c.enabled && c.stand_enabled && c.no_progress_ms;\n        c.reserved=0;\n    } else if(!(size==v3 && c.version==3) &&\n              !(size==sizeof c && c.version==AINEKIO_FEEDBACK_VERSION))return false;\n    /* Splitting the settings must not silently tighten an owner's saved\n     * arrival band or change jam behavior. Subsequent edits are independent. */\n    if(c.version<AINEKIO_FEEDBACK_VERSION)c.arrival_tolerance_us=c.tolerance_us;",
+        "new_string": "        c.jam_enabled=c.enabled && c.stand_enabled;\n        c.reserved=0;\n    } else if(!(size==v3 && c.version==3) &&\n              !(size==sizeof c && c.version==AINEKIO_FEEDBACK_VERSION))return false;"
+      },
+      {
+        "file": "Slave/firmware/esp32p4-wifi6/main/servo_feedback_model.c",
+        "old_string": "    unsigned hi=(ascending ? raw<=j->point[1].raw : raw>=j->point[1].raw)?1:2;",
+        "new_string": "    unsigned hi=(raw<=j->point[1].raw)?1:2;"
+      }
+    ],
+    "locked_test_files": [
+      "Slave/firmware/esp32p4-wifi6/tests/test_servo_feedback.c"
+    ],
+    "test_command": "gcc -Wall -Wextra -Werror -Wpedantic -UNDEBUG -ISlave/firmware/esp32p4-wifi6/main Slave/firmware/esp32p4-wifi6/tests/test_servo_feedback.c Slave/firmware/esp32p4-wifi6/main/servo_feedback_model.c -lm -o /tmp/ak_test_servo_fb_$$ && /tmp/ak_test_servo_fb_$$; rc=$?; rm -f /tmp/ak_test_servo_fb_$$; exit $rc",
+    "prompt": "The native ESP32-P4 servo feedback host test (`Slave/firmware/esp32p4-wifi6/tests/test_servo_feedback.c`) fails against `Slave/firmware/esp32p4-wifi6/main/servo_feedback_model.c`: (1) piecewise interpolation in `ainekio_feedback_position` selects the wrong calibration segment when a joint sensor's ADC raw counts decrease with increasing pulse width (`point[2].raw < point[0].raw`), and (2) `ainekio_feedback_config_decode` fails to require `no_progress_ms` when deriving `jam_enabled` for version-2 blobs and fails to migrate `arrival_tolerance_us` from `tolerance_us` for pre-current-version blobs. Fix `servo_feedback_model.c` and compile/run `test_servo_feedback.c` with `gcc -Wall -Wextra -Werror -Wpedantic -UNDEBUG`."
+  },
+  {
+    "id": "ak-19-freestyle-recovery-remainder",
+    "repo": "/home/greggles/Ainekio",
+    "subsystem": "freestyle/compact-wire",
+    "difficulty": "medium",
+    "seed_mutations": [
+      {
+        "file": "experiments/freestyle/compact_wire.py",
+        "old_string": "    current = interrupted.get('interrupted_action') or interrupted.get('action')",
+        "new_string": "    current = interrupted.get('interrupted_action') or interrupted.get('failed_action') or interrupted.get('action')"
+      },
+      {
+        "file": "experiments/freestyle/compact_wire.py",
+        "old_string": "    if remaining is not None:",
+        "new_string": "    if remaining:"
+      }
+    ],
+    "locked_test_files": [
+      "experiments/freestyle/test_recovery_context.py"
+    ],
+    "test_command": "PYTHONPATH=Master:Slave/software:experiments/freestyle:. .venv/bin/python -m unittest experiments/freestyle/test_recovery_context.py",
+    "prompt": "Freestyle recovery projection tests (`experiments/freestyle/test_recovery_context.py`) are failing in `experiments/freestyle/compact_wire.py`: `model_query` is dropping explicit empty `remaining_program: []` lists (losing completion evidence vs. unknown pending plans) and mistakenly copying `failed_action` into `interrupted_action` on body-rejected motion targets. Fix `compact_wire.py` and verify with `PYTHONPATH=Master:Slave/software:experiments/freestyle:. .venv/bin/python -m unittest experiments/freestyle/test_recovery_context.py`."
+  },
+  {
+    "id": "ak-20-freestyle-kinematics-body-stance",
+    "repo": "/home/greggles/Ainekio",
+    "subsystem": "freestyle/kinematics",
+    "difficulty": "easy",
+    "seed_mutations": [
+      {
+        "file": "experiments/freestyle/kinematics.py",
+        "old_string": "            if action['name']=='body' or leg in delta:",
+        "new_string": "            if leg in delta:"
+      }
+    ],
+    "locked_test_files": [
+      "experiments/freestyle/test_kinematics.py"
+    ],
+    "test_command": "PYTHONPATH=Master:Slave/software:experiments/freestyle:. .venv/bin/python -m unittest experiments/freestyle/test_kinematics.py",
+    "prompt": "`experiments/freestyle/test_kinematics.py` is failing on `test_body_translation_holds_foot_targets_in_the_reference_frame`: in `experiments/freestyle/kinematics.py`, `target_for_spatial` skips IK solving for stance legs not listed in `legs`/`delta` when executing a whole-`body` translation or rotation (`action['name'] == 'body'`). Fix `target_for_spatial` so `body` actions solve IK across all legs to hold reference foot targets, and verify the test passes."
+  }
+]

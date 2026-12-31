@@ -17,27 +17,22 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import { ROOT } from './paths.js'
 import { storageClient } from './storage-client.js'
 
 export const VERIFIED_CODING_EPISODES_FILE = 'coding/verified-episodes.jsonl'
-export const DEFAULT_MAX_CODING_EPISODE_CHARS = 56_000
+export const DEFAULT_MAX_CODING_EPISODE_CHARS = 220_000
 
 export const CANONICAL_QWEN_CODE_TOOL_NAMES = [
-  'edit',
-  'glob',
-  'grep_search',
-  'read_file',
-  'run_shell_command',
-  'skill',
-  'tool_call',
-  'tool_search',
-  'write_file',
+  'agent', 'artifact', 'ask_user_question', 'display_image', 'edit',
+  'enter_plan_mode', 'exit_plan_mode', 'glob', 'grep_search', 'read_file',
+  'run_shell_command', 'skill', 'tool_call', 'tool_search', 'write_file',
 ] as const
 
 const CANONICAL_QWEN_CODE_TOOL_SET = new Set<string>(CANONICAL_QWEN_CODE_TOOL_NAMES)
 const MUTATING_CODING_TOOLS = new Set<string>(['edit', 'write_file'])
 
-const DEFAULT_WIRE_SCHEMA_PATH = path.join(os.homedir(), 'ainekio-coding-lora', 'qwen_wire_schema.json')
+const DEFAULT_WIRE_SCHEMA_PATH = path.join(ROOT, 'out', 'coding-lora', 'qwen_wire_schema.json')
 const DEFAULT_QWEN_PROJECTS_DIR = path.join(os.homedir(), '.qwen', 'projects')
 
 const ALLOWED_REPO_TOKENS: ReadonlyArray<{ token: string; repo: string }> = [
@@ -52,71 +47,25 @@ const MINIMAL_FALLBACK_SYSTEM_PROMPT =
 
 const MINIMAL_FALLBACK_TOOLS: readonly Record<string, unknown>[] = CANONICAL_QWEN_CODE_TOOL_NAMES.map(name => ({
   type: 'function',
-  function: {
-    name,
-    description: `Qwen Code CLI tool ${name}`,
-    parameters: { type: 'object', properties: {} },
-  },
+  function: { name, description: `Qwen Code CLI tool ${name}`, parameters: { type: 'object', properties: {} } },
 }))
 
-// Deterministic redaction patterns aligned with `ainekio-coding-lora/scrub_secrets.py`
-// plus AWS/R2 access keys so credentials can never enter training artifacts.
+// Deterministic redaction patterns aligned with `brain/training/coding-lora/scrub_secrets.py` + AWS/R2 keys.
 const REDACTION_RULES: ReadonlyArray<{ name: string; pattern: RegExp; placeholder: string }> = [
-  {
-    name: 'private_key_block',
-    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    placeholder: '<REDACTED_PRIVATE_KEY>',
-  },
-  {
-    name: 'google_api_key',
-    pattern: /AIzaSy[0-9A-Za-z_-]{33}/g,
-    placeholder: '<REDACTED_GOOGLE_API_KEY>',
-  },
-  {
-    name: 'anthropic_api_key',
-    pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g,
-    placeholder: '<REDACTED_ANTHROPIC_KEY>',
-  },
-  {
-    name: 'openai_or_qwen_sk_key',
-    pattern: /\bsk-(?:sp-)?[A-Za-z0-9._-]{20,}\b/g,
-    placeholder: '<REDACTED_SK_API_KEY>',
-  },
-  {
-    name: 'runpod_api_key',
-    pattern: /\brpa_[A-Za-z0-9]{20,}\b/g,
-    placeholder: '<REDACTED_RUNPOD_KEY>',
-  },
-  {
-    name: 'huggingface_token',
-    pattern: /\bhf_[A-Za-z0-9]{20,}\b/g,
-    placeholder: '<REDACTED_HF_TOKEN>',
-  },
-  {
-    name: 'github_token',
-    pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{25,})\b/g,
-    placeholder: '<REDACTED_GITHUB_TOKEN>',
-  },
-  {
-    name: 'aws_access_key_id',
-    pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-    placeholder: '<REDACTED_AWS_KEY_ID>',
-  },
-  {
-    name: 'jwt_token',
-    pattern: /\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/g,
-    placeholder: '<REDACTED_JWT_TOKEN>',
-  },
+  { name: 'private_key_block', pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, placeholder: '<REDACTED_PRIVATE_KEY>' },
+  { name: 'google_api_key', pattern: /AIzaSy[0-9A-Za-z_-]{33}/g, placeholder: '<REDACTED_GOOGLE_API_KEY>' },
+  { name: 'anthropic_api_key', pattern: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g, placeholder: '<REDACTED_ANTHROPIC_KEY>' },
+  { name: 'openai_or_qwen_sk_key', pattern: /\bsk-(?:sp-)?[A-Za-z0-9._-]{20,}\b/g, placeholder: '<REDACTED_SK_API_KEY>' },
+  { name: 'runpod_api_key', pattern: /\brpa_[A-Za-z0-9]{20,}\b/g, placeholder: '<REDACTED_RUNPOD_KEY>' },
+  { name: 'huggingface_token', pattern: /\bhf_[A-Za-z0-9]{20,}\b/g, placeholder: '<REDACTED_HF_TOKEN>' },
+  { name: 'github_token', pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{25,})\b/g, placeholder: '<REDACTED_GITHUB_TOKEN>' },
+  { name: 'aws_access_key_id', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, placeholder: '<REDACTED_AWS_KEY_ID>' },
+  { name: 'jwt_token', pattern: /\beyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/g, placeholder: '<REDACTED_JWT_TOKEN>' },
 ]
 
 const URL_TOKEN_RE = /([?&](?:token|api_key|apikey|access_token|secret|X-Amz-Signature)=)([A-Za-z0-9._~-]{24,})/gi
 const ENV_ASSIGN_RE = /\b((?:[A-Z0-9_]*?(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|CLIENT_SECRET|RUNPOD_KEY|PRIVATE_KEY|OPERATOR_PASSWORD|AWS_SECRET_ACCESS_KEY|AWS_ACCESS_KEY_ID))\s*=\s*)(['"]?)([A-Za-z0-9._/+=-]{16,})\2/gi
-
-const FAILURE_OUTPUT_MARKERS = [
-  '[API Error:',
-  'Operation cancelled.',
-  '400 Proxy payload error',
-] as const
+const FAILURE_OUTPUT_MARKERS = ['[API Error:', 'Operation cancelled.', '400 Proxy payload error'] as const
 
 export interface CodingWireToolCall {
   id: string
@@ -333,10 +282,31 @@ function truncateToolOutput(text: string, maxChars: number): string {
 }
 
 function parseShellExitCode(output: string): number | null {
-  const match = output.match(/Exit Code:\s*(-?\d+)/i)
+  const match = output.match(/(?:Exit Code:|Command exited with code)\s*(-?\d+)/i)
   if (!match) return null
   const code = Number(match[1])
   return Number.isFinite(code) ? code : null
+}
+
+function hasDegenerateThinkingLoop(reasoning: string): boolean {
+  const text = reasoning.trim()
+  if (text.length > 8000) return true
+  if (text.length < 240) return false
+  const chunkLen = 80
+  // Step by 1 across <= 8000 chars (~0.2ms) so repeated sentences of ANY period are caught
+  const lastHitAt = new Map<string, { count: number; lastPos: number }>()
+  for (let pos = 0; pos <= text.length - chunkLen; pos += 1) {
+    const chunk = text.slice(pos, pos + chunkLen)
+    const entry = lastHitAt.get(chunk)
+    if (!entry) {
+      lastHitAt.set(chunk, { count: 1, lastPos: pos })
+    } else if (pos - entry.lastPos >= chunkLen) {
+      entry.count += 1
+      entry.lastPos = pos
+      if (entry.count >= 3) return true
+    }
+  }
+  return false
 }
 
 function increment(map: Record<string, number>, reason: string): void {
@@ -420,7 +390,11 @@ export function extractVerifiedCodingEpisodesFromQwenJsonl(
     let verifiedReadAfterMutation = false
     let unsupportedTool = false
     let hasFailureMarker = false
+    let hasDegenerateLoop = false
     let recordedAt = first.timestamp || new Date().toISOString()
+    const failedToolCallIds = new Set<string>()
+    let prevCallSignatures: string[] = []
+    let consecutiveRepeatTurns = 0
 
     // Merge consecutive assistant records that belong to the same assistant turn
     // (e.g. a thought-only record immediately followed by a functionCall record).
@@ -482,6 +456,10 @@ export function extractVerifiedCodingEpisodesFromQwenJsonl(
           hasFailureMarker = true
           break
         }
+        if (reasoning && hasDegenerateThinkingLoop(reasoning)) {
+          hasDegenerateLoop = true
+          break
+        }
 
         const prev = messages[messages.length - 1]
         if (prev && prev.role === 'assistant' && !prev.tool_calls && !prev.content && calls.length > 0 && reasoning === '') {
@@ -512,10 +490,16 @@ export function extractVerifiedCodingEpisodesFromQwenJsonl(
           totalRedactions += scrubbedOut.redactions
           const boundedOut = truncateToolOutput(scrubbedOut.text, maxOutputChars)
 
+          if (fr.response?.error || boundedOut.startsWith('Error:')) {
+            if (fr.id) failedToolCallIds.add(fr.id)
+          }
           if (fr.name === 'run_shell_command') {
             const exitCode = parseShellExitCode(scrubbedOut.text)
             if (exitCode !== null) {
               lastShellExitCode = exitCode
+              if (exitCode !== 0 && fr.id) {
+                failedToolCallIds.add(fr.id)
+              }
               if (exitCode === 0 && lastMutationIndex >= 0) {
                 verifiedShellAfterMutation = true
               }
@@ -538,6 +522,10 @@ export function extractVerifiedCodingEpisodesFromQwenJsonl(
     }
     if (hasFailureMarker) {
       increment(rejected, 'runtime_failure_marker')
+      continue
+    }
+    if (hasDegenerateLoop) {
+      increment(rejected, 'degenerate_thinking_loop')
       continue
     }
     if (toolCalls === 0) {
@@ -564,12 +552,53 @@ export function extractVerifiedCodingEpisodesFromQwenJsonl(
     }
 
     const supervisedAssistantOrdinals: number[] = []
+    const seenToolSignatures = new Set<string>()
     let asstOrdinal = 0
     for (const msg of messages) {
       if (msg.role === 'assistant') {
-        supervisedAssistantOrdinals.push(asstOrdinal)
+        if (msg.reasoning_content && hasDegenerateThinkingLoop(msg.reasoning_content)) {
+          hasDegenerateLoop = true
+          break
+        }
+        const curSigs = (msg.tool_calls ?? []).map(
+          tc => `${tc.function.name}:${JSON.stringify(tc.function.arguments)}`,
+        )
+        if (
+          curSigs.length > 0
+          && curSigs.length === prevCallSignatures.length
+          && curSigs.every((s, idx) => s === prevCallSignatures[idx])
+        ) {
+          consecutiveRepeatTurns += 1
+          if (consecutiveRepeatTurns >= 2) {
+            hasDegenerateLoop = true
+            break
+          }
+        } else {
+          consecutiveRepeatTurns = 0
+        }
+        prevCallSignatures = curSigs
+
+        let turnFailedOrDuplicate = false
+        for (const tc of msg.tool_calls ?? []) {
+          const sig = `${tc.function.name}:${JSON.stringify(tc.function.arguments)}`
+          if (failedToolCallIds.has(tc.id) || seenToolSignatures.has(sig)) {
+            turnFailedOrDuplicate = true
+          }
+          seenToolSignatures.add(sig)
+        }
+        if (!turnFailedOrDuplicate) {
+          supervisedAssistantOrdinals.push(asstOrdinal)
+        }
         asstOrdinal += 1
       }
+    }
+    if (hasDegenerateLoop) {
+      increment(rejected, 'degenerate_loop')
+      continue
+    }
+    if (supervisedAssistantOrdinals.length === 0) {
+      increment(rejected, 'no_supervised_turns')
+      continue
     }
 
     const serializedForScan = JSON.stringify(messages)

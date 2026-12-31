@@ -4,11 +4,12 @@ Phase 3 & Phase 4: Multi-turn Qwen4-35B-A3B coding-agent LoRA trainer and valida
 
 Adapted from `/home/greggles/metahuman/brain/training/environment-action-selector/train_tool_loop.py`
 with support for:
-- Qwen Code CLI v0.30.0 9-tool wire contract (`qwen_wire_schema.json`)
-- Selective grounded-turn supervision (`supervisedAssistantOrdinals`)
-- 16,384-token context-condensed windows
+- Qwen Code CLI v0.30.0 15-tool wire contract (`qwen_wire_schema.json`)
+- Selective clean-turn supervision (`supervisedAssistantOrdinals`, masking failed turns via `labels = -100`)
+- 65,536-token (configurable up to 131,072) non-overlapping context windows
+- MoE-safe `alpha = r` (`r=32, alpha=32`) and `3e-5` learning rate defaults
 - CPU-only `--validate-only` mode (no GPU/Unsloth required locally)
-- Held-out evaluation loss (`--eval-data`) on RunPod
+- Held-out evaluation loss (`--eval-data`) with `load_best_model_at_end=True` on RunPod
 - GGUF-safe 2D LoRA target modules (`QWEN4_GGUF_LORA_TARGET_MODULES`) for `llama-server --lora-scaled`
 """
 
@@ -134,7 +135,7 @@ def normalize_messages(messages: list[dict[str, Any]], enable_thinking: bool) ->
     return out
 
 
-def tokenize_trajectory(tokenizer: Any, row: dict[str, Any], max_seq_cap: int = 16384) -> dict[str, list[int]]:
+def tokenize_trajectory(tokenizer: Any, row: dict[str, Any], max_seq_cap: int = 65536) -> dict[str, list[int]]:
     tools = row["tools"]
     enable_thinking = bool(row.get("enableThinking", True))
     messages = normalize_messages(row["messages"], enable_thinking=enable_thinking)
@@ -245,12 +246,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", required=True, help="Output adapter directory")
     parser.add_argument("--base-model", default="unsloth/Qwen4-35B-A3B")
     parser.add_argument("--tokenizer-dir", default=None, help="Optional local tokenizer directory for --validate-only")
-    parser.add_argument("--max-seq-cap", type=int, default=16384)
+    parser.add_argument("--max-seq-cap", type=int, default=65536)
     parser.add_argument("--lora-rank", type=int, default=32)
-    parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--max-steps", type=int, default=-1, help="Optional hard optimizer step cap (>0 overrides epochs)")
-    parser.add_argument("--learning-rate", type=float, default=1.0e-4)
+    parser.add_argument("--learning-rate", type=float, default=3.0e-5)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
@@ -263,7 +264,7 @@ def parse_args() -> argparse.Namespace:
 
 
 _WORKER_TOKENIZER: Any = None
-_WORKER_MAX_SEQ_CAP: int = 16384
+_WORKER_MAX_SEQ_CAP: int = 65536
 
 
 def _init_tok_worker(base_model: str, tokenizer_dir: str | None, offline: bool, max_seq_cap: int) -> None:
@@ -449,6 +450,8 @@ def main() -> None:
     raw_opt_steps = max(1, int((len(tokenized_dev) / max(1, args.batch_size * args.grad_accum)) * args.epochs))
     total_opt_steps = args.max_steps if args.max_steps > 0 else raw_opt_steps
     warmup_steps = min(max(2, int(round(0.05 * total_opt_steps))), max(1, total_opt_steps // 2))
+    has_eval = bool(tokenized_eval)
+    eval_save_steps = max(9, total_opt_steps // 2) if has_eval else 75
 
     training_args = TrainingArguments(
         output_dir=str(output_dir),
@@ -456,16 +459,22 @@ def main() -> None:
         max_steps=args.max_steps if args.max_steps > 0 else -1,
         per_device_train_batch_size=args.batch_size,
         per_device_eval_batch_size=1,
+        prediction_loss_only=True,
         gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.learning_rate,
         warmup_steps=warmup_steps,
         lr_scheduler_type="cosine",
         bf16=True,
         fp16=False,
-        logging_steps=10,
+        logging_steps=5,
+        eval_strategy="steps" if has_eval else "no",
+        eval_steps=eval_save_steps if has_eval else None,
         save_strategy="steps",
-        save_steps=75,
+        save_steps=eval_save_steps,
         save_total_limit=2,
+        load_best_model_at_end=has_eval,
+        metric_for_best_model="eval_loss" if has_eval else None,
+        greater_is_better=False if has_eval else None,
         torch_compile=False,
         optim="paged_adamw_8bit",
         seed=args.seed,

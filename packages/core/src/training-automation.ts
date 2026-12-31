@@ -1157,7 +1157,8 @@ export const DEFAULT_TOOL_LOOP_ANCHOR_PATH = path.resolve(
   ROOT,
   'brain/training/environment-action-selector/tool-loop-development.jsonl',
 )
-export const DEFAULT_CODING_ANCHOR_PATH = '/home/greggles/ainekio-coding-lora/out/coding-loop-development.jsonl'
+export const DEFAULT_CODING_ANCHOR_PATH = path.join(ROOT, 'out', 'coding-lora', 'coding-loop-development.jsonl')
+export const CODING_V1_PEFT_DIR = path.join(ROOT, 'out', 'coding-lora', 'runs', 'coding-agent-35b-v3-carbon-64k', 'final', 'adapter')
 
 export type AdapterLineageSlot = 'persona' | 'tool-loop' | 'coder'
 
@@ -1293,6 +1294,7 @@ export interface PromoteSleepSpecialistLoraInput {
   baseModel?: string
   anchorDigest?: string | null
   liveDigest?: string | null
+  loraScale?: number
   evaluationMetrics?: Record<string, unknown>
   modelsIniPath?: string
   systemctl?: SystemctlRunner
@@ -1827,7 +1829,7 @@ export async function promoteSleepSpecialistLoraCandidate(
         ...baseOptions,
         endpoint,
         model: llamaModelName,
-        lora: [{ path: adapterGgufPath, scale: 1 }],
+        lora: [{ path: adapterGgufPath, scale: Number.isFinite(input.loraScale) ? Number(input.loraScale) : 1 }],
       },
       metadata: {
         ...(parentDef?.metadata ?? {}),
@@ -2494,7 +2496,7 @@ async function runAutomaticSpecialistConsolidationForSleep(
   signal.throwIfAborted()
   const incumbentPeftDir = (() => {
     if (slot === 'coder') {
-      const v1AdapterDir = path.join(os.homedir(), 'ainekio-coding-lora', 'out', 'runs', 'coding-agent-35b-v1-sdpa-20261214', 'final', 'adapter')
+      const v1AdapterDir = CODING_V1_PEFT_DIR
       if (fs.existsSync(path.join(v1AdapterDir, 'adapter_model.safetensors'))) return v1AdapterDir
     }
     const latestAdapterPath = latestLineageEntry?.adapterPath

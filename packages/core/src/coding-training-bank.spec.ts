@@ -5,6 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import {
+  DEFAULT_MAX_CODING_EPISODE_CHARS,
   detectPrimaryRepoForPath,
   extractVerifiedCodingEpisodesFromQwenJsonl,
   findSurvivingCodingSecrets,
@@ -244,10 +245,10 @@ test('harvestVerifiedCodingTrajectories persists and deduplicates episodes in pr
     assert.equal(stored.length, 1)
     assert.equal(stored[0]!.convId, 'sess-harvest-1')
 
-    // Appending a legacy non-trajectory patch stub (no messages[]) or oversized trajectory (> 56k chars) must be ignored
+    // Appending a legacy non-trajectory patch stub (no messages[]) or oversized trajectory (> 220k chars) must be ignored
     const bankFile = path.join(profileDir, 'memory', 'training', 'coding', 'verified-episodes.jsonl')
     fs.appendFileSync(bankFile, `${JSON.stringify({ schemaVersion: 1, executionId: 'legacy-stub', patch: 'diff' })}\n`, 'utf8')
-    fs.appendFileSync(bankFile, `${JSON.stringify({ id: 'oversized-ep', convId: 'big', messages: [{ role: 'user', content: 'x'.repeat(60000) }, { role: 'assistant', content: 'done' }] })}\n`, 'utf8')
+    fs.appendFileSync(bankFile, `${JSON.stringify({ id: 'oversized-ep', convId: 'big', messages: [{ role: 'user', content: 'x'.repeat(DEFAULT_MAX_CODING_EPISODE_CHARS + 5000) }, { role: 'assistant', content: 'done' }] })}\n`, 'utf8')
     assert.equal(readVerifiedCodingTrajectories(username).length, 1)
   } finally {
     if (prevRoot === undefined) delete process.env.METAHUMAN_ROOT
@@ -255,4 +256,138 @@ test('harvestVerifiedCodingTrajectories persists and deduplicates episodes in pr
     fs.rmSync(tmpRoot, { recursive: true, force: true })
     fs.rmSync(profileDir, { recursive: true, force: true })
   }
+})
+
+test('extractVerifiedCodingEpisodesFromQwenJsonl supports 15 tools, masks intermediate failed turns, and rejects thinking loops', () => {
+  const repeatedThought = 'We should inspect the exact same line again and again without stopping right now! '.repeat(6)
+  const sessionText = jsonl([
+    // Episode 0: failed first shell turn -> agent recovery via grep_search + edit + passing test
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:00.000Z',
+      type: 'user',
+      cwd: '/home/greggles/metahuman',
+      message: { role: 'user', parts: [{ text: 'Locate bug with grep_search, fix it, and verify' }] },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:01.000Z',
+      type: 'assistant',
+      message: {
+        role: 'model',
+        parts: [{ functionCall: { id: 'fail1', name: 'run_shell_command', args: { command: 'pnpm test' } } }],
+      },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:02.000Z',
+      type: 'tool_result',
+      message: {
+        role: 'user',
+        parts: [{ functionResponse: { id: 'fail1', name: 'run_shell_command', response: { output: 'AssertionError\nExit Code: 1' } } }],
+      },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:03.000Z',
+      type: 'assistant',
+      message: {
+        role: 'model',
+        parts: [{ functionCall: { id: 'g1', name: 'grep_search', args: { pattern: 'buggyFn', path: 'packages/core' } } }],
+      },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:04.000Z',
+      type: 'tool_result',
+      message: {
+        role: 'user',
+        parts: [{ functionResponse: { id: 'g1', name: 'grep_search', response: { output: 'packages/core/a.ts:10:buggyFn()' } } }],
+      },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:05.000Z',
+      type: 'assistant',
+      message: {
+        role: 'model',
+        parts: [{ functionCall: { id: 'e1', name: 'edit', args: { file_path: 'packages/core/a.ts', old_string: 'buggyFn()', new_string: 'fixedFn()' } } }],
+      },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:06.000Z',
+      type: 'tool_result',
+      message: {
+        role: 'user',
+        parts: [{ functionResponse: { id: 'e1', name: 'edit', response: { output: 'Updated packages/core/a.ts' } } }],
+      },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:07.000Z',
+      type: 'assistant',
+      message: {
+        role: 'model',
+        parts: [{ functionCall: { id: 'ok1', name: 'run_shell_command', args: { command: 'pnpm test' } } }],
+      },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:08.000Z',
+      type: 'tool_result',
+      message: {
+        role: 'user',
+        parts: [{ functionResponse: { id: 'ok1', name: 'run_shell_command', response: { output: 'PASS\nExit Code: 0' } } }],
+      },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:00:09.000Z',
+      type: 'assistant',
+      message: { role: 'model', parts: [{ text: 'Fixed and verified.' }] },
+    },
+    // Episode 1: degenerate thinking loop (REJECT)
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:10:00.000Z',
+      type: 'user',
+      cwd: '/home/greggles/metahuman',
+      message: { role: 'user', parts: [{ text: 'Read file' }] },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:10:01.000Z',
+      type: 'assistant',
+      message: {
+        role: 'model',
+        parts: [
+          { thought: true, text: repeatedThought },
+          { functionCall: { id: 'r1', name: 'agent', args: { subagent_type: 'gemini', description: 'check', prompt: 'inspect' } } },
+        ],
+      },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:10:02.000Z',
+      type: 'tool_result',
+      message: { role: 'user', parts: [{ functionResponse: { id: 'r1', name: 'agent', response: { output: 'ok' } } }] },
+    },
+    {
+      sessionId: 'sess-v3',
+      timestamp: '2026-12-17T12:10:03.000Z',
+      type: 'assistant',
+      message: { role: 'model', parts: [{ text: 'ok' }] },
+    },
+  ])
+
+  const res = extractVerifiedCodingEpisodesFromQwenJsonl(sessionText, {
+    wireSchemaPath: '/nonexistent/wire-schema.json',
+  })
+
+  assert.equal(res.episodes.length, 1)
+  assert.equal(res.rejected.degenerate_thinking_loop, 1)
+  // Ordinal 0 failed (Exit Code: 1) and ordinal 3 repeated `pnpm test`, so ordinals [1, 2, 4] are supervised!
+  assert.deepEqual(res.episodes[0]!.supervisedAssistantOrdinals, [1, 2, 4])
+  assert.equal(res.episodes[0]!.tools.length, 15)
 })
