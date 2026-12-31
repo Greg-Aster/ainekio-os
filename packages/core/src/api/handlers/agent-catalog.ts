@@ -1,5 +1,5 @@
-import { getAgentCatalogService } from '../../agent-catalog.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { getAgentCatalogService } from '../../agents/agent-catalog.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { ensureQueueSystemStarted } from '../../queue/index.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { getProfileLockReason } from '../profile-lock.js';

@@ -9,7 +9,7 @@ process.env.METAHUMAN_ROOT = root;
 globalThis.fetch = async () => { throw new Error('No network in diagnostics API tests'); };
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 const {
   handleEnvironmentBridgeDiagnosticAudio,

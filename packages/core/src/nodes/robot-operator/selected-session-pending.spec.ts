@@ -8,7 +8,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'selected-session-pending-'))
 process.env.METAHUMAN_ROOT = root
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 setAuditEnabled(false)
 const { getQueueManager } = await import('../../queue/unified-queue-manager.js')
 const { summarizeEnvironmentBridgeState } = await import('../../environment-interface/store.js')

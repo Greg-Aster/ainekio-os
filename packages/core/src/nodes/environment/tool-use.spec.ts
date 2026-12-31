@@ -13,7 +13,7 @@ fs.cpSync(path.join(repo, 'etc/cognitive-graphs'), path.join(root, 'etc/cognitiv
 for (const name of ['agents.json', 'services.json']) fs.copyFileSync(path.join(repo, 'etc', name), path.join(root, 'etc', name))
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 setAuditEnabled(false)
 let fullGraphRun = false
 let failed = false
@@ -49,8 +49,8 @@ mock.module(new URL('../../terminal/client.ts', import.meta.url).href, { namedEx
       error: failed ? 'Fixture provider failed' : undefined, executionTime: 10, metadata: {} }
   },
 } })
-const router = await import('../../model-router.js')
-mock.module(new URL('../../model-router.ts', import.meta.url).href, { namedExports: { ...router,
+const router = await import('../../models/model-router.js')
+mock.module(new URL('../../models/model-router.ts', import.meta.url).href, { namedExports: { ...router,
   callLLM: async (input: any) => {
     modelInputs.push(input)
     if (autonomousScenario) {
@@ -96,18 +96,18 @@ nodeRegistry.set(testToolJsonParser.id, testToolJsonParser)
 nodeExecutors.set(testToolJsonParser.id, testToolJsonParser.execute)
 const realTts = nodeExecutors.get('tts')!
 nodeExecutors.set('tts', async () => ({ spoken: false }))
-const { createUser } = await import('../../users.js')
-const { systemPaths } = await import('../../path-builder.js')
+const { createUser } = await import('../../auth/users.js')
+const { systemPaths } = await import('../../storage/path-builder.js')
 const resetUsersDb = () => fs.rmSync(systemPaths.usersDb, { force: true })
 const { runDurableGraph, withGraphWork } = await import('../../durable-execution/runtime.js')
-const { validateSvelteFlowGraph, DEFAULT_GRAPH_SCHEDULER } = await import('../../cognitive-graph-schema.js')
+const { validateSvelteFlowGraph, DEFAULT_GRAPH_SCHEDULER } = await import('../../graph/cognitive-graph-schema.js')
 const { getQueueManager } = await import('../../queue/unified-queue-manager.js')
 const { ExecutionEngine } = await import('../../queue/execution-engine.js')
 const { openExecutionStore } = await import('../../durable-execution/storage.js')
 const { deliverDurableWorkReceipt } = await import('../../durable-execution/work-results.js')
-const { loadBufferForUser } = await import('../../conversation-buffer.js')
+const { loadBufferForUser } = await import('../../buffers/conversation-buffer.js')
 const { setEnvironmentBridgeEnabled } = await import('../../environment-interface/store.js')
-const { withUserContext } = await import('../../context.js')
+const { withUserContext } = await import('../../storage/context.js')
 const manager = getQueueManager()
 const engine = new ExecutionEngine({}, manager)
 after(() => {
@@ -3504,7 +3504,7 @@ test('delegate_operator faithfully dispatches every model-selected delegation wi
   const username = 'bb-faithful-dispatch-and-child-identity'
   resetUsersDb()
   createUser(username, 'fixture-password', 'owner')
-  const { getProfilePaths } = await import('../../path-builder.js')
+  const { getProfilePaths } = await import('../../storage/path-builder.js')
   const profilePaths = getProfilePaths(username)
   fs.mkdirSync(profilePaths.episodic, { recursive: true })
 
@@ -3877,7 +3877,7 @@ test('Defect C: composeTarget=inner routes embodied replies strictly to inner di
 test('direct terminal Big Brother work routes completion to terminal buffer without raw result in meta, and embodiedToolWait stamps meta.body', async () => {
   const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
   const { embodiedToolWaitNode } = await import('./embodied-tool-wait.node.js')
-  const { getProfilePaths } = await import('../../path-builder.js')
+  const { getProfilePaths } = await import('../../storage/path-builder.js')
   const username = 'wave2a-terminal-body-user'
   resetUsersDb()
   createUser(username, 'fixture-password', 'owner')
@@ -4297,7 +4297,7 @@ test('autonomy tool-free Case A routes unvoiced deliberation to inner thought in
 
 test('delegate_operator(background_agent) gates duplicate in-flight jobs and blocks autonomous unchanged-evidence rumination bypasses', async () => {
   const { embodiedToolDispatchNode } = await import('./embodied-tool-dispatch.node.js')
-  const { getBufferPathForUser, loadBufferForUser: readBuf } = await import('../../conversation-buffer.js')
+  const { getBufferPathForUser, loadBufferForUser: readBuf } = await import('../../buffers/conversation-buffer.js')
   const username = 'bg-gov-gate-owner'
   resetUsersDb()
   createUser(username, 'fixture-password', 'owner')
@@ -4998,7 +4998,7 @@ test('Slice A: factual humanPresence projection across Stages 1-4 without mutati
     readForegroundMindState,
     recordHumanPresenceInForegroundMind,
   } = await import('../../subconscious-governor/foreground-mind.js')
-  const { getProfilePaths } = await import('../../paths.js')
+  const { getProfilePaths } = await import('../../storage/paths.js')
 
   // 1. Baseline schema & system prompt check (zero companion_stance / stance_note / behavioral steering bullet)
   const termSchema = EMBODIED_NATIVE_TOOLS.find(t => t.function.name === 'complete_or_park_objective')!

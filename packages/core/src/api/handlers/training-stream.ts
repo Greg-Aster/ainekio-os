@@ -10,14 +10,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedHandler, UnifiedRequest, UnifiedResponse } from '../types.js';
 import { streamResponse } from '../types.js';
-import type { AuditEntry } from '../../audit.js';
+import type { AuditEntry } from '../../system/audit.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
 import type { MetaHumanEvent } from '../../infrastructure/event-bus/schema.js';
-import { listTrainingCandidates } from '../../adapters.js';
-import { systemPaths } from '../../path-builder.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import type { ProgressState } from '../../progress-tracker.js';
-import { validateSession } from '../../sessions.js';
+import { listTrainingCandidates } from '../../training/adapters.js';
+import { systemPaths } from '../../storage/path-builder.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import type { ProgressState } from '../../system/progress-tracker.js';
+import { validateSession } from '../../auth/sessions.js';
 import {
   getTrainingWatchDirs,
   listTrainingProcesses,
@@ -27,8 +27,8 @@ import {
   readTrainingOperations,
   type TrackedTrainingProcess,
   type TrainingRun,
-} from '../../training-process.js';
-import type { TrainingCandidateSummary, TrainingCleanupReceipt } from '../../training-schema.js';
+} from '../../training/training-process.js';
+import type { TrainingCandidateSummary, TrainingCleanupReceipt } from '../../training/training-schema.js';
 import { requireOwnerTrainingAccess, trainingFailure } from './training-access.js';
 import { sanitizeTrainingCandidateSummary } from './training-history.js';
 import { readTrainingAuditLogsForUser, TRAINING_AUDIT_EVENT_PATTERN } from './training-logs.js';

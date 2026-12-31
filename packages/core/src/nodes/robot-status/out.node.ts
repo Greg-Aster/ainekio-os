@@ -13,7 +13,7 @@ import {
   type RobotStatusTask,
   type RobotStatusTaskAction,
   type RobotStatusSituationEvidence,
-} from '../../robot-status.js'
+} from '../../robot/robot-status.js'
 import { defineNode, type NodeExecutionContext } from '../types.js'
 import { randomUUID } from 'node:crypto'
 import type { ExecutionObjective } from '../../durable-execution/types.js'
@@ -268,7 +268,7 @@ function projectRobotStatus(inputs: Record<string, unknown>, context: NodeExecut
   const action = lastAction(inputs, previous, now)
   const decision = isRecord(inputs.taskDecision) ? inputs.taskDecision : null
   const response = cleanText(inputs.response, 1_000)
-  const visualObservation = inputs.visualObservation as import('../../visual-observation.js').VisualObservationRecord | null | undefined
+  const visualObservation = inputs.visualObservation as import('../../robot/visual-observation.js').VisualObservationRecord | null | undefined
   const userInstruction = cleanText(inputs.userInstruction, 500)
     || (inputs.inputSource === 'user' ? cleanText(inputs.instruction, 500) : '')
   const reportedEnvironment = cleanText(visualObservation?.summary, 1_000)

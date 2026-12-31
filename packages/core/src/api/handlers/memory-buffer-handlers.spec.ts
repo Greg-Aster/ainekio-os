@@ -18,24 +18,24 @@ fs.writeFileSync(
   JSON.stringify({ enabled: true, model: 'fixture-embed', provider: 'llama-cpp', indexContentMode: 'user' }, null, 2),
 );
 
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
 
-const { registerProfileStorageConfigGetter, systemPaths } = await import('../../path-builder.js');
-const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../users.js');
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js');
-const { withUserContext } = await import('../../context.js');
-const { acquireLock, profileMemoryResetLockName } = await import('../../locks.js');
-const { acquireBufferLock, releaseBufferLock } = await import('../../buffer-locks.js');
-const { captureEventWithDetails, clearMemoryCaptureCache, createTask } = await import('../../memory.js');
+const { registerProfileStorageConfigGetter, systemPaths } = await import('../../storage/path-builder.js');
+const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../auth/users.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js');
+const { withUserContext } = await import('../../storage/context.js');
+const { acquireLock, profileMemoryResetLockName } = await import('../../system/locks.js');
+const { acquireBufferLock, releaseBufferLock } = await import('../../buffers/buffer-locks.js');
+const { captureEventWithDetails, clearMemoryCaptureCache, createTask } = await import('../../memory/memory.js');
 const { writeCuratedMemory } = await import('../../nodes/curator/curated-store.js');
 const { CURATOR_POLICY_VERSION } = await import('../../nodes/curator/contracts.js');
-const { loadIndex, saveIndex } = await import('../../vector-index.js');
-const { getBufferNotificationPath, writeBufferEntry } = await import('../../conversation-buffer.js');
-const { closeSessionDatabase, createSession, deleteSession } = await import('../../sessions.js');
-const { storageClient } = await import('../../storage-client.js');
+const { loadIndex, saveIndex } = await import('../../memory/vector-index.js');
+const { getBufferNotificationPath, writeBufferEntry } = await import('../../buffers/conversation-buffer.js');
+const { closeSessionDatabase, createSession, deleteSession } = await import('../../auth/sessions.js');
+const { storageClient } = await import('../../storage/storage-client.js');
 
 const { handleCapture } = await import('./memories.js');
 const { handleGetAllMemories } = await import('./memories-all.js');

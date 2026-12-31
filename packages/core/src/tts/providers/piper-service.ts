@@ -7,8 +7,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ROOT, systemPaths } from '../../path-builder.js';
-import { audit } from '../../audit.js';
+import { ROOT, systemPaths } from '../../storage/path-builder.js';
+import { audit } from '../../system/audit.js';
 import { getCachedAudio, cacheAudio, getCacheStats, clearCache } from '../cache.js';
 import {
   TTS_PROVIDER_CAPABILITIES,

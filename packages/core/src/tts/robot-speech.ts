@@ -1,4 +1,4 @@
-import { storageClient } from '../storage-client.js';
+import { storageClient } from '../storage/storage-client.js';
 import {
   enqueueEnvironmentAction,
   getLatestEnvironmentObservation,
@@ -14,7 +14,7 @@ import {
 } from './robot-audio.js';
 import { synthesizeKiolecPcm } from './kiolec-synth.js';
 import { ROBOT_SPEECH_CHUNK_POLICY } from './speech-chunks.js';
-import { createTTSService } from '../tts.js';
+import { createTTSService } from './tts.js';
 import {
   computeRobotSpeechVolume,
   getTTSProviderCapabilities,

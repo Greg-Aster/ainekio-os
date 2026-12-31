@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { registerProfileStorageConfigGetter } from '../../path-builder.js'
+import { registerProfileStorageConfigGetter } from '../../storage/path-builder.js'
 import {
   loadReflectionMemoryCandidates,
   ReflectionMemorySamplerNode,

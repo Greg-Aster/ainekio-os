@@ -6,7 +6,7 @@
  * separate downstream responsibility of the Inner Dialogue Saver node.
  */
 
-import { getBufferPathForUser, admitBufferEntry, type ConversationMessage } from '../../conversation-buffer.js';
+import { getBufferPathForUser, admitBufferEntry, type ConversationMessage } from '../../buffers/conversation-buffer.js';
 import { resolveEmbodiedBodyMetadata } from '../../subconscious-governor/foreground-mind.js';
 import { defineNode, isSafeCssColor, type NodeExecutor } from '../types.js';
 import { resolveNodeBufferUsername } from '../execution-helpers.js';

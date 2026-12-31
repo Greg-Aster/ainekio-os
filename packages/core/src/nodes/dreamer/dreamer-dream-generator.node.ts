@@ -1,13 +1,13 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 /**
  * Dreamer Dream Generator Node
  * Generates a surreal dream narrative from memory fragments using LLM
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { callLLM, type RouterMessage } from '../../model-router.js';
-import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
+import { callLLM, type RouterMessage } from '../../models/model-router.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona/persona-lora-lifecycle.js';
 import { projectCuriosityTaskBrief, sanitizeCompanionThoughtOutput } from '../curiosity/inner-curiosity-memory-context.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { throwIfSignalAborted } from '../execution-helpers.js';

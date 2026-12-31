@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { systemPaths } from '../paths.js';
+import { systemPaths } from '../storage/paths.js';
 import { readPendingSpeechArtifacts } from '../queue/queue-persister.js';
 import {
   decodeKiolecBase64,

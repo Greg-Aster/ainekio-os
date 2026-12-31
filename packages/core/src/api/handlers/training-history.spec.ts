@@ -7,7 +7,7 @@ import {
   parseTrainingConsoleLog,
   readTrainingHistory,
   readTrainingHistoryForUser,
-} from '../../training-process.js';
+} from '../../training/training-process.js';
 import {
   handleGetTrainingHistory,
   handleReviewTrainingCandidate,

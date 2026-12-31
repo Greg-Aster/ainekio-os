@@ -4,8 +4,8 @@ import {
   type DesireArchiveResult,
   type DesireOutcomeReviewResult,
 } from './desire-outcome-service.js'
-import { withUserContext } from '../context.js'
-import { getUserByUsername } from '../users.js'
+import { withUserContext } from '../storage/context.js'
+import { getUserByUsername } from '../auth/users.js'
 import type { WorkHandlerContext } from '../queue/execution-engine.js'
 import type { QueuedTask } from '../queue/types.js'
 import { buildDesireAgentTaskInput } from '../queue/work-submission.js'

@@ -1,12 +1,12 @@
 /** Graph-backed persona extraction used by onboarding, Persona Generator, and CLI. */
 
-import { getUserContext } from '../context.js'
+import { getUserContext } from '../storage/context.js'
 import {
   cognitiveGraphPath,
   loadGraphFile,
   requireGraphNodeOutput,
   runGraph,
-} from '../graph-runtime.js'
+} from '../graph/graph-runtime.js'
 import {
   type ChatMessage,
   type PersonaDraft,

@@ -598,7 +598,7 @@ test('GeminiAcpServer isolates HOME unconditionally for keyring auth, maps hydro
 })
 
 test('GeminiAcpServer.warmup and TerminalRuntime.warmupConfiguredProviders pre-warm ACP sessions before first user turn and retarget switched models', async () => {
-  const { saveUserConfig } = await import('../../config.js')
+  const { saveUserConfig } = await import('../../settings/config.js')
   const { TerminalRuntime } = await import('../runtime.js')
 
   const preCount = readRecords().length
@@ -658,7 +658,7 @@ test('GeminiAcpServer.warmup and TerminalRuntime.warmupConfiguredProviders pre-w
   }
 
   // TerminalRuntime.warmupConfiguredProviders() warms GeminiAcpServer on terminal daemon startup when enabled
-  const { createUser } = await import('../../users.js')
+  const { createUser } = await import('../../auth/users.js')
   createUser('warmup-operator', 'warmup-pass-123', 'owner')
   saveUserConfig('operator.json', {
     bigBrotherMode: {

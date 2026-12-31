@@ -11,7 +11,7 @@
 
 import type { QueuedTask } from '../queue/types.js';
 import type { UnifiedQueueManager } from '../queue/unified-queue-manager.js';
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 
 export interface ExecutableNodeContract {
   id: string;

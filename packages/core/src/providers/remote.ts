@@ -5,7 +5,7 @@
  * transports cover user-supplied Anthropic, OpenRouter, OpenAI, and Gemini credentials.
  */
 
-import { assertResolvedRemoteHostSafe } from '../network-url-guard.js'
+import { assertResolvedRemoteHostSafe } from '../security/network-url-guard.js'
 import { RunPodServerlessProvider } from './runpod.js'
 import {
   ProviderInputError,

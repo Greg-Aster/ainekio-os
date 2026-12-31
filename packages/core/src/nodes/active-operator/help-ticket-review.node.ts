@@ -2,7 +2,7 @@ import { defineNode } from '../types.js';
 import { getTicket, updateTicket, type HelpTicket } from '../../help-tickets/index.js';
 import { collectSystemReviewIssues, systemCodeReviewAuthorization } from '../../help-tickets/code-review.js';
 import { SYSTEM_CODE_REVIEW_PROMPT } from '../../help-tickets/code-review-prompts.js';
-import type { ConversationMessage } from '../../conversation-buffer.js';
+import type { ConversationMessage } from '../../buffers/conversation-buffer.js';
 
 interface IssueOutcome {
   id: string;

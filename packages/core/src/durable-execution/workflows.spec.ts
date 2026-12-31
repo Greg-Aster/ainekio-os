@@ -24,7 +24,7 @@ process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('Network access is forbidden in the workflow fixture') }
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
 const replies: unknown[] = []
 afterEach(() => { replies.length = 0 })
@@ -71,18 +71,18 @@ const manager = getQueueManager()
 const { runDurableGraph, withGraphWork } = await import('./runtime.js')
 const { deliverDurableWorkReceipt } = await import('./work-results.js')
 const { openExecutionStore } = await import('./storage.js')
-const { withUserContext } = await import('../context.js')
-const { getProfilePaths } = await import('../path-builder.js')
+const { withUserContext } = await import('../storage/context.js')
+const { getProfilePaths } = await import('../storage/path-builder.js')
 const { recordEnvironmentObservation, subscribeEnvironmentActions, dispatchEnvironmentActions,
   recordEnvironmentActionResult, publishEnvironmentObservation, setEnvironmentBridgeEnabled } = await import('../environment-interface/store.js')
-const { loadRobotStatus } = await import('../robot-status.js')
-const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js')
-const { invalidateModelCache } = await import('../model-resolver.js')
+const { loadRobotStatus } = await import('../robot/robot-status.js')
+const { validateSvelteFlowGraph } = await import('../graph/cognitive-graph-schema.js')
+const { invalidateModelCache } = await import('../models/model-resolver.js')
 const username = 'workflow-fixture'
-const { createUser } = await import('../users.js')
+const { createUser } = await import('../auth/users.js')
 if (!restartRequest) createUser(username, 'fixture-only-password', 'owner')
 const profile = getProfilePaths(username)
-const { createDefaultPersonaFacetConfig } = await import('../persona-facets.js')
+const { createDefaultPersonaFacetConfig } = await import('../persona/persona-facets.js')
 if (!restartRequest) {
   fs.mkdirSync(profile.etc, { recursive: true })
   fs.mkdirSync(profile.persona, { recursive: true })
@@ -232,7 +232,7 @@ if (restartRequest) {
 
 test('an edited template resumes the saved Environment graph without replaying its action', async () => {
   await withUserContext(user, async () => {
-    const { loadGraphForMode, clearGraphCache } = await import('../graph-streaming.js')
+    const { loadGraphForMode, clearGraphCache } = await import('../graph/graph-streaming.js')
     const { executionDefinition, resolveExecutionGraph } = await import('./graph-contract.js')
     const { getNode, materializeNodeProperties } = await import('../nodes/index.js')
     const loaded = await loadGraphForMode('environment', username)
@@ -470,7 +470,7 @@ test('the same saved workflow follows a different profile-configured provider th
 
 test('unified body_event enters Environment Mode directly and receives attributed conversation history', async () => {
   await withUserContext(user, async () => {
-    const { writeBufferEntry } = await import('../conversation-buffer.js')
+    const { writeBufferEntry } = await import('../buffers/conversation-buffer.js')
     const stopEntry = { role: 'user' as const, content: 'please stop', timestamp: Date.now(),
       meta: { sessionId: 'body-after-stop', executionId: 'stop-execution' } }
     await writeBufferEntry(username, 'conversation', stopEntry)
@@ -574,7 +574,7 @@ test('speech chunks admit during a live parent writer and replay without duplica
 test('admitted root and child graphs retain exact prompts while fresh invocations use the edited template', async () => {
   await withUserContext(user, async () => {
     const { executionDefinition, resolveExecutionGraph } = await import('./graph-contract.js')
-    const { executeGraph } = await import('../graph-executor.js')
+    const { executeGraph } = await import('../graph/graph-executor.js')
     const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js')
     const parseNode = defineNode({
       id: 'test_workflow_json_parse',

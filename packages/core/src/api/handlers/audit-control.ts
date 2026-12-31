@@ -7,8 +7,8 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { isAuditEnabled, configureAudit, getAuditSettings, purgeOldAuditLogs } from '../../audit.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { isAuditEnabled, configureAudit, getAuditSettings, purgeOldAuditLogs } from '../../system/audit.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 const MIN_RETENTION_DAYS = 1;

@@ -1,6 +1,6 @@
 import { compactLocomotionMeasurement } from '../../durable-execution/execution-context-helpers.js';
 import { isOperationalStatusInnerEntry } from '../../subconscious-governor/foreground-mind.js';
-import { getUser } from '../../users.js';
+import { getUser } from '../../auth/users.js';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);

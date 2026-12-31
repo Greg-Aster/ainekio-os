@@ -10,8 +10,8 @@ process.env.METAHUMAN_ROOT = isolatedRoot;
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
 
-const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../users.js');
-const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../auth/users.js');
+const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
 registerProfileStorageConfigGetter(getProfileStorageConfig);
 
 const {

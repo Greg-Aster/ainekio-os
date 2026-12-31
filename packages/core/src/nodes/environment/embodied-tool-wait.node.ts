@@ -48,9 +48,9 @@ import {
 } from '../../environment-interface/vlm-image.js';
 import { summarizeDepthSpatialClearance, type ActiveTaskState } from '../../environment-interface/active-task.js';
 import { getSpeechOutputSettings, robotSpeechDeliveryProgress } from '../../tts/robot-speech.js';
-import { loadGraphForMode } from '../../graph-streaming.js';
-import { requireGraphNodeOutput } from '../../graph-runtime.js';
-import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
+import { loadGraphForMode } from '../../graph/graph-streaming.js';
+import { requireGraphNodeOutput } from '../../graph/graph-runtime.js';
+import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../models/model-resolver.js';
 import {
   recordShortTermGoalOutcomeInForegroundMind,
   resolveEmbodiedBodyMetadata,

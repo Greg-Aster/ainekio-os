@@ -1,8 +1,8 @@
-import type { ModelRole } from '../../model-roles.js';
+import type { ModelRole } from '../../models/model-roles.js';
 import { reasoningProperty, modelRouterDefinition } from '../llm/model-router.schema.js';
-import { audit } from '../../audit.js'
+import { audit } from '../../system/audit.js'
 import type { Desire } from '../../agency/types.js'
-import { callLLMText } from '../../model-router.js'
+import { callLLMText } from '../../models/model-router.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js'
 import { throwIfNodeAborted } from '../execution-helpers.js';
 

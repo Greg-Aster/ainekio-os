@@ -7,7 +7,7 @@ import test, { after } from 'node:test';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-work-lifecycle-'));
 process.env.METAHUMAN_ROOT = root;
 globalThis.fetch = async () => { throw new Error('Network is forbidden in work lifecycle tests'); };
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
@@ -194,7 +194,7 @@ test('ExecutionEngine blocks persistent services and invalid agent IDs, and sani
         fs.symlinkSync(path.join(repoRoot, linked), target, 'dir');
       }
     }
-    const { createUser, getUserByUsername } = await import('../users.js');
+    const { createUser, getUserByUsername } = await import('../auth/users.js');
     if (!getUserByUsername('fixture')) {
       createUser('fixture', 'fixture-password', 'owner');
     }
@@ -334,8 +334,8 @@ test('executeChatTurn enforces authoritative live user resolution, deterministic
   const { spawnSync } = await import('node:child_process');
   const chatRoot = fs.mkdtempSync(path.join(root, 'chat-handler-'));
   const personaChatUrl = JSON.stringify(new URL('../api/handlers/persona-chat.ts', import.meta.url).href);
-  const usersUrl = JSON.stringify(new URL('../users.ts', import.meta.url).href);
-  const graphRuntimeUrl = JSON.stringify(new URL('../graph-runtime.ts', import.meta.url).href);
+  const usersUrl = JSON.stringify(new URL('../auth/users.ts', import.meta.url).href);
+  const graphRuntimeUrl = JSON.stringify(new URL('../graph/graph-runtime.ts', import.meta.url).href);
   const indexUrl = JSON.stringify(new URL('../index.ts', import.meta.url).href);
   try {
     const child = spawnSync(process.execPath, [
@@ -417,8 +417,8 @@ test('executeChatTurn enforces authoritative live user resolution, deterministic
 
 test('human Environment Mode conversation turn supersedes waiting Environment Mode execution and reconciles outbox/queue while inner mode preserves it', async () => {
   const { randomUUID } = await import('node:crypto');
-  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
-  const { createUser, getUserByUsername } = await import('../users.js');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../auth/sessions.js');
+  const { createUser, getUserByUsername } = await import('../auth/users.js');
   const { openExecutionStore } = await import('../durable-execution/storage.js');
   const { executionWorkInput } = await import('../durable-execution/coordinator-outbox.js');
   const { QueueSystem } = await import('./queue-system.js');
@@ -605,8 +605,8 @@ test('human Environment Mode conversation turn supersedes waiting Environment Mo
 
 test('superseding an autonomous Environment Mode execution parks its active objective in ForegroundMind and cancels it cleanly', async () => {
   const { randomUUID } = await import('node:crypto');
-  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
-  const { createUser, getUserByUsername } = await import('../users.js');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../auth/sessions.js');
+  const { createUser, getUserByUsername } = await import('../auth/users.js');
   const { openExecutionStore } = await import('../durable-execution/storage.js');
   const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
   const { QueueSystem } = await import('./queue-system.js');
@@ -732,8 +732,8 @@ test('superseding an autonomous Environment Mode execution parks its active obje
 
 test('robot-microphone audio_utterance environment_observation supersedes waiting autonomous Environment Mode execution and parks its objective', async () => {
   const { randomUUID } = await import('node:crypto');
-  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
-  const { createUser, getUserByUsername } = await import('../users.js');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../auth/sessions.js');
+  const { createUser, getUserByUsername } = await import('../auth/users.js');
   const { openExecutionStore } = await import('../durable-execution/storage.js');
   const { executionWorkInput } = await import('../durable-execution/coordinator-outbox.js');
   const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
@@ -1001,8 +1001,8 @@ test('robot-microphone audio_utterance environment_observation supersedes waitin
 
 test('non-disruptive non-human environment_observation dispatches (autonomy, wake bodyEvent, state/camera) never supersede active Environment Mode executions', async () => {
   const { randomUUID } = await import('node:crypto');
-  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
-  const { createUser, getUserByUsername } = await import('../users.js');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../auth/sessions.js');
+  const { createUser, getUserByUsername } = await import('../auth/users.js');
   const { openExecutionStore } = await import('../durable-execution/storage.js');
   const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
   const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js');
@@ -1254,8 +1254,8 @@ test('non-disruptive non-human environment_observation dispatches (autonomy, wak
 
 test('physical disruption body events (tipped, rapid_movement, servo_stall) supersede active Environment Mode executions and park interrupted goal in ForegroundMind', async () => {
   const { randomUUID } = await import('node:crypto');
-  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
-  const { createUser, getUserByUsername } = await import('../users.js');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../auth/sessions.js');
+  const { createUser, getUserByUsername } = await import('../auth/users.js');
   const { openExecutionStore } = await import('../durable-execution/storage.js');
   const { executionWorkInput } = await import('../durable-execution/coordinator-outbox.js');
   const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
@@ -1513,8 +1513,8 @@ test('physical disruption body events (tipped, rapid_movement, servo_stall) supe
 
 test('active human Environment Mode execution absorbs rapid_movement into its live event stream without cancellation and parks human objective on tipped/servo_stall preemption', async () => {
   const { randomUUID } = await import('node:crypto');
-  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
-  const { createUser, getUserByUsername } = await import('../users.js');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../auth/sessions.js');
+  const { createUser, getUserByUsername } = await import('../auth/users.js');
   const { openExecutionStore } = await import('../durable-execution/storage.js');
   const { executionWorkInput } = await import('../durable-execution/coordinator-outbox.js');
   const { readForegroundMindState, resetForegroundMindCache } = await import('../subconscious-governor/foreground-mind.js');
@@ -1737,8 +1737,8 @@ test('active human Environment Mode execution absorbs rapid_movement into its li
 
 test('executeEnvironmentObservation drops unmatched external action receipts and empty observations without spawning a graph execution', async () => {
   const { randomUUID } = await import('node:crypto');
-  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js');
-  const { createUser, getUserByUsername } = await import('../users.js');
+  const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../auth/sessions.js');
+  const { createUser, getUserByUsername } = await import('../auth/users.js');
   const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js');
   const { defineNode } = await import('../nodes/types.js');
   const { executeEnvironmentObservation } = await import('./execution-engine-handlers.js');

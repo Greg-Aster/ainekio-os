@@ -1,5 +1,5 @@
 import type { NodeDefinition } from '../types.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 
 export const reasoningProperty = {
   type: 'boolean' as const, default: false, label: 'Reasoning',

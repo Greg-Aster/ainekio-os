@@ -5,14 +5,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, getProfilePaths } from '../../path-builder.js';
-import { audit } from '../../audit.js';
+import { ROOT, getProfilePaths } from '../../storage/path-builder.js';
+import { audit } from '../../system/audit.js';
 import {
   ensureVoiceServiceRunning,
   getVoiceServiceUrl,
   isKokoroRuntimeInstalled,
   stopVoiceService,
-} from '../../voice-service-manager.js';
+} from '../voice-service-manager.js';
 import { eventBus, EventTypes, generateRequestId } from '../../infrastructure/event-bus/index.js';
 import { getCachedAudio, cacheAudio, getCacheStats, clearCache } from '../cache.js';
 import {

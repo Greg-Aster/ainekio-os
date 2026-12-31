@@ -1,9 +1,9 @@
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import {
   curiosityQuestionStore,
   CuriosityQuestionNotFoundError,
   CuriosityQuestionResolutionConflictError,
-} from '../../curiosity-questions.js';
+} from '../../curiosity/curiosity-questions.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import {
   agencyFailure,

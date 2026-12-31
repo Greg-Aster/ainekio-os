@@ -23,13 +23,13 @@
 
 import { defineNode, type NodeDefinition } from '../types.js';
 import { loadDesire } from '../../agency/storage.js';
-import { curiosityQuestionStore } from '../../curiosity-questions.js';
+import { curiosityQuestionStore } from '../../curiosity/curiosity-questions.js';
 import {
   loadResponseBuffer,
   createResponseBuffer,
   buildContextFromBuffer,
   type ResponseBuffer,
-} from '../../response-buffer.js';
+} from '../../buffers/response-buffer.js';
 import type { Desire } from '../../agency/types.js';
 
 interface CardData {

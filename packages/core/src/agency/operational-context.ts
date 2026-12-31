@@ -1,4 +1,4 @@
-import { readRobotStatusLive } from '../robot-status-live.js'
+import { readRobotStatusLive } from '../robot/robot-status-live.js'
 import { readEnvironmentBridgeState } from '../environment-interface/store.js'
 import { projectSpatialAffordances } from '../environment-interface/task-selection.js'
 import { openExecutionStore } from '../durable-execution/storage.js'

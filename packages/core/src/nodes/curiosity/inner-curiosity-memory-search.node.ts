@@ -1,4 +1,4 @@
-import { queryIndexWithReconciliation, type VectorIndexItem } from '../../vector-index.js';
+import { queryIndexWithReconciliation, type VectorIndexItem } from '../../memory/vector-index.js';
 import type { NodeExecutionContext } from '../types.js';
 import { throwIfNodeAborted } from '../execution-helpers.js';
 

@@ -7,15 +7,15 @@
 
 // IMPORTANT: users.ts must be imported BEFORE path-builder to ensure
 // profile storage config registration via dependency injection
-export * from './users';
-export * from './uuid';  // UUID generation (Node.js 12 compatible polyfill)
+export * from './auth/users';
+export * from './system/uuid';  // UUID generation (Node.js 12 compatible polyfill)
 
-export * from './path-builder';  // Core path functions (no dependencies)
-export * from './paths';  // Path utilities (systemPaths, getProfilePaths, ROOT)
-export * from './deployment';  // Deployment mode configuration (local vs server)
-export * from './identity';
-export { getStandingPersonaGoals } from './persona-summary';
-export * from './memory';
+export * from './storage/path-builder';  // Core path functions (no dependencies)
+export * from './storage/paths';  // Path utilities (systemPaths, getProfilePaths, ROOT)
+export * from './system/deployment';  // Deployment mode configuration (local vs server)
+export * from './auth/identity';
+export { getStandingPersonaGoals } from './persona/persona-summary';
+export * from './memory/memory';
 export {
   readEnvironmentTrainingBank, readEnvironmentTrainingReviews,
   reviewEnvironmentTrainingCandidate,
@@ -24,9 +24,9 @@ export {
   readEnvironmentTrainingEvidenceForProfile,
   extractVerifiedToolLoopTrajectories,
   readVerifiedToolLoopTrajectories,
-} from './environment-training-bank';
+} from './training/environment-training-bank';
 export type { EnvironmentTrainingCandidate,
-  EnvironmentTrainingReview, EnvironmentTrainingProposal } from './environment-training-bank';
+  EnvironmentTrainingReview, EnvironmentTrainingProposal } from './training/environment-training-bank';
 export {
   CANONICAL_QWEN_CODE_TOOL_NAMES,
   VERIFIED_CODING_EPISODES_FILE,
@@ -36,7 +36,7 @@ export {
   harvestVerifiedCodingTrajectories,
   readVerifiedCodingTrajectories,
   scrubCodingSecrets,
-} from './coding-training-bank';
+} from './training/coding-training-bank';
 export type {
   CodingExtractionResult,
   CodingHarvestOptions,
@@ -44,7 +44,7 @@ export type {
   CodingWireMessage,
   CodingWireToolCall,
   VerifiedCodingEpisode,
-} from './coding-training-bank';
+} from './training/coding-training-bank';
 export {
   DEFAULT_COOLDOWN_HOURS,
   DEFAULT_MAX_RUN_COST_USD,
@@ -59,7 +59,7 @@ export {
   resolveTrainingApproval,
   resolveTrainingTrustDecision,
   runServerlessLoraConsolidation,
-} from './lora-training-orchestrator';
+} from './training/lora-training-orchestrator';
 export type {
   LoraReadinessStatus,
   LoraSlotReadiness,
@@ -71,15 +71,15 @@ export type {
   ServerlessLoraTrainRequest,
   TrainingSpendRecord,
   TrainingTrustDecision,
-} from './lora-training-orchestrator';
-export * from './memory-content-filter';  // Content mode filtering for agent reflections
-export * from './persona-learning';
-export * from './persona-insights';
-export * from './psychoanalyzer-config';
+} from './training/lora-training-orchestrator';
+export * from './memory/memory-content-filter';  // Content mode filtering for agent reflections
+export * from './persona/persona-learning';
+export * from './persona/persona-insights';
+export * from './settings/psychoanalyzer-config';
 // Note: memory-validation is an internal utility, not exported
-export * from './memory-metrics-cache';
-export * from './curiosity-questions';
-export * from './audit';
+export * from './memory/memory-metrics-cache';
+export * from './curiosity/curiosity-questions';
+export * from './system/audit';
 export {
   buildEnvironmentSelectorEnvelope,
   validateEnvironmentSelectorOutput,
@@ -87,45 +87,45 @@ export {
 export type {
   EnvironmentModelOutput,
 } from './environment-interface/task-selection.js';
-export * from './ollama';
-export * from './ollama-lora';
-export * from './llm-backend';
-export * from './model-resolver';
+export * from './models/ollama';
+export * from './models/ollama-lora';
+export * from './models/llm-backend';
+export * from './models/model-resolver';
 export { promoteEnvironmentSpecialist } from './api/handlers/model-registry';
-export { compareEnvironmentSpecialistReports } from './environment-training-promotion';
-export * from './model-artifacts';
-export * from './model-router';
-export * from './agent-monitor';
-export * from './agent-executable-resolver';
-export * from './agent-catalog';
-export * from './agent-catalog-definitions';
-export * from './persona-facets';
-export * from './mood-settings';
-export * from './agent-process-runner';
-export * from './vector-index';
+export { compareEnvironmentSpecialistReports } from './training/environment-training-promotion';
+export * from './models/model-artifacts';
+export * from './models/model-router';
+export * from './agents/agent-monitor';
+export * from './agents/agent-executable-resolver';
+export * from './agents/agent-catalog';
+export * from './agents/agent-catalog-definitions';
+export * from './persona/persona-facets';
+export * from './settings/mood-settings';
+export * from './agents/agent-process-runner';
+export * from './memory/vector-index';
 export {
   cosineSimilarity,
-} from './embeddings';
-export * from './locks';
-export * from './logging';
-export * from './runtime-mode';
-export * from './sleep-config';
-export * from './sleep-runtime';
-export * from './adapters';
-export * from './persona-lora-lifecycle';
-export * from './training-dataset';
-export * from './training-automation';
-export * from './training-config';
-export * from './training-launch';
-export { finalizeTrainingProcess } from './training-process.js';
-export type { TrainingProcessName } from './training-process.js';
+} from './models/embeddings';
+export * from './system/locks';
+export * from './system/logging';
+export * from './system/runtime-mode';
+export * from './settings/sleep-config';
+export * from './settings/sleep-runtime';
+export * from './training/adapters';
+export * from './persona/persona-lora-lifecycle';
+export * from './training/training-dataset';
+export * from './training/training-automation';
+export * from './training/training-config';
+export * from './training/training-launch';
+export { finalizeTrainingProcess } from './training/training-process.js';
+export type { TrainingProcessName } from './training/training-process.js';
 // Shared trust and policy contracts
-export type { SkillRisk, TrustLevel } from './skills.js';
-export { loadTrustLevel } from './skills.js';
-export * from './tool-catalog';
+export type { SkillRisk, TrustLevel } from './tools/skills.js';
+export { loadTrustLevel } from './tools/skills.js';
+export * from './tools/tool-catalog';
 
-export { meetsMinimumTrust } from './policy.js';
-export * from './tts';
+export { meetsMinimumTrust } from './security/policy.js';
+export * from './tts/tts';
 export * from './tts/robot-audio.js';
 export {
   queueTTS,
@@ -141,7 +141,7 @@ export {
   type TTSQueueInterruptionResult,
 } from './tts/delivery-queue.js';
 export { parseThinkingBlocks } from './nodes/output/thinking-stripper.node.js';
-export * from './stt';
+export * from './stt/stt';
 export * from './environment-interface';
 export { collectSystemReviewIssues, systemCodeReviewAuthorization } from './help-tickets/code-review.js';
 // Cognitive mode - primary source for canWriteMemory
@@ -149,7 +149,7 @@ export type {
   CognitiveModeId,
   CognitiveModeDefinition,
   CognitiveModeConfig,
-} from './cognitive-mode.js';
+} from './graph/cognitive-mode.js';
 export {
   listCognitiveModes,
   getModeDefinition,
@@ -158,24 +158,24 @@ export {
   applyModeDefaults,
   canWriteMemory,
   canUseOperator,
-} from './cognitive-mode.js';
+} from './graph/cognitive-mode.js';
 
 // Memory policy - exclude canWriteMemory (use cognitive-mode version)
 export type {
   UserRole,
   EventType,
-} from './memory-policy.js';
+} from './memory/memory-policy.js';
 export {
   canWriteMemory as memoryPolicyCanWriteMemory,
   MemoryPolicy,
-} from './memory-policy.js';
-export * from './trust-coupling';
+} from './memory/memory-policy.js';
+export * from './security/trust-coupling';
 export {
   loadBufferForUser,
   type CanonicalBufferMode,
   type ConversationBuffer,
   type ConversationMessage,
-} from './conversation-buffer.js';
+} from './buffers/conversation-buffer.js';
 export {
   submitInnerDialogue,
   submitSystemEvent,
@@ -188,13 +188,13 @@ export {
   type BufferAdmissionOptions,
   type BufferAdmissionReceipt,
   type BufferEntry,
-} from './buffer-admission.js';
-export * from './response-buffer';
+} from './buffers/buffer-admission.js';
+export * from './buffers/response-buffer';
 
-export * from './progress-tracker';
-export * from './curiosity-memory-sampling.js';
+export * from './system/progress-tracker';
+export * from './curiosity/curiosity-memory-sampling.js';
 
-export * from './training-schema.js';
+export * from './training/training-schema.js';
 
 // Canonical durable Curator record contract used by training consumers.
 export type {
@@ -211,8 +211,8 @@ export {
 export { scanCuratedMemories, sourceCurationStatus } from './nodes/curator/curated-store.js';
 export type { CuratedMemoryScanOutcome } from './nodes/curator/curated-store.js';
 
-export * from './system-activity';
-export * from './robot-operator';
+export * from './system/system-activity';
+export * from './robot/robot-operator';
 export { readActivationAssessments } from './active-operator/activation-history.js';
 export type { ActivationAssessment } from './active-operator/activation.js';
 
@@ -247,28 +247,28 @@ export * from './persona/extractor';
 export * from './persona/merger';
 export * from './persona/cleanup';
 
-export * from './context';
-export * from './config';
-export * from './runpod-config';
-export * from './safe-file';  // Atomic file writes with backup for data safety
-export * from './robot-status.js';
+export * from './storage/context';
+export * from './settings/config';
+export * from './training/runpod-config';
+export * from './storage/safe-file';  // Atomic file writes with backup for data safety
+export * from './robot/robot-status.js';
 // users.ts exported at top of file (must load before path-builder)
-export * from './sessions';
-export * from './buffer-locks';     // Conversation buffer locking
-export * from './profile';
-export * from './profile-sync';
+export * from './auth/sessions';
+export * from './buffers/buffer-locks';     // Conversation buffer locking
+export * from './profiles/profile';
+export * from './profiles/profile-sync';
 
 // Profile storage management
-export { validateProfilePath, isValidProfilePath, isExternalStoragePath } from './path-security.js';
-export type { PathValidationResult, PathValidationOptions } from './path-security.js';
-export { detectStorageDevices, isExternalStorage, getStorageInfo, formatBytes } from './external-storage.js';
-export type { StorageDevice, StorageEvent } from './external-storage.js';
-export { migrateProfile, resetProfileToDefault, estimateMigrationDuration } from './profile-migration.js';
-export type { MigrationProgress, MigrationOptions, MigrationResult, EncryptionType, EncryptionOptions } from './profile-migration.js';
+export { validateProfilePath, isValidProfilePath, isExternalStoragePath } from './security/path-security.js';
+export type { PathValidationResult, PathValidationOptions } from './security/path-security.js';
+export { detectStorageDevices, isExternalStorage, getStorageInfo, formatBytes } from './storage/external-storage.js';
+export type { StorageDevice, StorageEvent } from './storage/external-storage.js';
+export { migrateProfile, resetProfileToDefault, estimateMigrationDuration } from './profiles/profile-migration.js';
+export type { MigrationProgress, MigrationOptions, MigrationResult, EncryptionType, EncryptionOptions } from './profiles/profile-migration.js';
 
 // Unified storage router
-export { storageClient } from './storage-client.js';
-export type { StorageRequest, WriteRequest, ReadRequest, WriteResult, ReadResult, StorageResponse, FileCategory } from './storage-client.js';
+export { storageClient } from './storage/storage-client.js';
+export type { StorageRequest, WriteRequest, ReadRequest, WriteResult, ReadResult, StorageResponse, FileCategory } from './storage/storage-client.js';
 
 // Profile encryption (low-level)
 // Note: unlockProfile/lockProfile are exported from encryption-manager.js (unified API)
@@ -302,8 +302,8 @@ export {
   ENCRYPTED_EXTENSION,
   CHUNKED_EXTENSION,
   ENCRYPTION_META_FILE,
-} from './encryption.js';
-export type { EncryptionMeta, EncryptedData } from './encryption.js';
+} from './security/encryption.js';
+export type { EncryptionMeta, EncryptedData } from './security/encryption.js';
 
 // VeraCrypt integration
 export {
@@ -320,8 +320,8 @@ export {
   getContainerProfileInfo,
   RECOMMENDED_SIZES,
   CONTAINER_EXTENSION,
-} from './veracrypt.js';
-export type { VeraCryptStatus, VeraCryptContainer, CreateContainerOptions, MountOptions } from './veracrypt.js';
+} from './security/veracrypt.js';
+export type { VeraCryptStatus, VeraCryptContainer, CreateContainerOptions, MountOptions } from './security/veracrypt.js';
 
 // LUKS integration (Linux native encryption)
 export {
@@ -342,8 +342,8 @@ export {
   createMetaHumanLuksContainer,
   isMetaHumanLuksContainer,
   LUKS_EXTENSION,
-} from './luks.js';
-export type { LuksResult, LuksStatus, LuksVolumeInfo } from './luks.js';
+} from './security/luks.js';
+export type { LuksResult, LuksStatus, LuksVolumeInfo } from './security/luks.js';
 
 // Unified encryption manager
 export {
@@ -355,8 +355,8 @@ export {
   requiresUnlock,
   getEffectiveProfilePath,
   shouldEncryptFiles,
-} from './encryption-manager.js';
-export type { EncryptionStatus, UnlockResult, EncryptionCapabilities } from './encryption-manager.js';
+} from './security/encryption-manager.js';
+export type { EncryptionStatus, UnlockResult, EncryptionCapabilities } from './security/encryption-manager.js';
 
 // Big Brother Mode - Escalation Backend Abstraction
 export { getBigBrotherSessionState, stopBigBrotherSession, executeInBigBrotherSession } from './terminal/client.js';
@@ -373,13 +373,13 @@ export {
   BACKEND_IDS,
   type BackendId,
   ensureBackendsInitialized,
-} from './escalation-backend';
+} from './models/escalation-backend';
 
 // Node Editor - Graph Execution
-export * from './cognitive-graph-schema';
-export * from './graph-executor';
-export * from './graph-runtime';
-export * from './graph-streaming';
+export * from './graph/cognitive-graph-schema';
+export * from './graph/graph-executor';
+export * from './graph/graph-runtime';
+export * from './graph/graph-streaming';
 
 // Unified Node System (schemas + executors colocated)
 export * from './nodes/index.js';
@@ -477,11 +477,11 @@ export {
 export * from './subconscious-governor/index.js';
 
 // Escalation backends (Big Brother mode - external LLM tool executors)
-export * from './tool-executor-config.js';
+export * from './tools/tool-executor-config.js';
 
 // Maintained inference and training defaults
-export * from './model-defaults.js';
-export * from './voice-service-manager.js';
+export * from './models/model-defaults.js';
+export * from './tts/voice-service-manager.js';
 export type { TTSOutputDelivery } from './nodes/output/tts.node.js';
 
 import { registerDomainWorkHandlers } from './coordinator/register-domain-handlers.js';

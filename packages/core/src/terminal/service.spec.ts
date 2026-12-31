@@ -94,7 +94,7 @@ const client = await import('./client.js')
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
 const { terminalDirectory, terminalServiceToken, terminalSocket, terminalReceipts } = await import('./paths.js')
-const { defaultAgentCatalogEntry } = await import('../agent-monitor-descriptors.js')
+const { defaultAgentCatalogEntry } = await import('../agents/agent-monitor-descriptors.js')
 const script = path.join(root, 'run.mjs')
 fs.writeFileSync(script, `import { eventBus } from ${JSON.stringify(new URL('../infrastructure/event-bus/client.ts', import.meta.url).href)}; eventBus.disconnect(); const { runTerminalService } = await import(${JSON.stringify(new URL('./service.ts', import.meta.url).href)}); await runTerminalService();`)
 let service: ReturnType<typeof spawn> | undefined
@@ -211,7 +211,7 @@ test('graph messages retain native roles through the private terminal service an
 })
 
 test('stream authentication is revoked after logout without terminating the Codex session', async () => {
-  const { createSession, deleteSession } = await import('../sessions.js')
+  const { createSession, deleteSession } = await import('../auth/sessions.js')
   const { handleTerminalEvents } = await import('../api/handlers/terminal.js')
   const auth = createSession('terminal-test-owner', 'owner')
   await client.executeBigBrotherTool({ prompt: 'reconnected-screen', data: {}, reasoning: false, username: 'terminal-test-owner', toolTaskId: 'auth-revoke-1' })
@@ -296,7 +296,7 @@ test('Agent Monitor launcher starts the same service and stop removes its regist
   assert.equal(state.status, 'running')
   await client.stopTerminalService()
   await eventually(() => !fs.existsSync(terminalSocket))
-  const { isAgentRunning } = await import('../agent-monitor-registry.js')
+  const { isAgentRunning } = await import('../agents/agent-monitor-registry.js')
   assert.equal(isAgentRunning('terminal'), false)
 })
 
@@ -555,7 +555,7 @@ test('direct /api/terminal/message routes to the single Big Brother coding agent
   await launch()
   t.after(async () => { await client.stopTerminalService(); await waitForExit() })
   const { handleTerminalMessage, handleTerminalState } = await import('../api/handlers/terminal.js')
-  const { loadBufferForUser } = await import('../conversation-buffer.js')
+  const { loadBufferForUser } = await import('../buffers/conversation-buffer.js')
   const username = 'chat-owner'
   const user = { userId: username, username, role: 'owner' as const, isAuthenticated: true }
 
@@ -842,7 +842,7 @@ test('single-instance desktop wrapper exiting with code 0 keeps tool work alive'
 test('H2: /tool accepts valid provider, rejects invalid provider with 400, and rejects non-owners before starting terminal daemon', async t => {
   // 1. Non-owner rejected BEFORE spawning terminal daemon (while stopped)
   assert.equal((await client.getTerminalState()).status, 'stopped')
-  const { systemPaths } = await import('../path-builder.js')
+  const { systemPaths } = await import('../storage/path-builder.js')
   const prevUsersDb = systemPaths.usersDb
   const usersDb = path.join(root, 'h2-users.json')
   fs.writeFileSync(usersDb, JSON.stringify({

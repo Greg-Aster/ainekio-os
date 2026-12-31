@@ -4,7 +4,7 @@
  * Conversation Buffer admission, also reused by User Input save options.
  */
 
-import { getBufferPathForUser, admitBufferEntry, type ConversationMessage } from '../../conversation-buffer.js';
+import { getBufferPathForUser, admitBufferEntry, type ConversationMessage } from '../../buffers/conversation-buffer.js';
 import { resolveEmbodiedBodyMetadata } from '../../subconscious-governor/foreground-mind.js';
 import { defineNode, type NodeExecutor } from '../types.js';
 import { resolveNodeBufferUsername } from '../execution-helpers.js';

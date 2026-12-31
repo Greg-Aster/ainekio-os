@@ -5,8 +5,8 @@
 
 import path from 'node:path';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { scanEpisodicMemoryRecords } from '../../memory.js';
-import { resolvePath, getStorageStatus } from '../../storage-client.js';
+import { scanEpisodicMemoryRecords } from '../../memory/memory.js';
+import { resolvePath, getStorageStatus } from '../../storage/storage-client.js';
 import { isFastRejectedCuratorMemory, loadProfileMemoryTypePolicy, type EpisodicMemory } from './contracts.js';
 import { curatedRecordFilename, sourceCurationStatus } from './curated-store.js';
 import { assembleCuratorSources } from './source-assembler.js';

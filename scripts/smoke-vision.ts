@@ -2,11 +2,11 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { withUserContext } from '../packages/core/src/context.js'
-import { loadBackendConfig } from '../packages/core/src/llm-backend.js'
-import { callLLM } from '../packages/core/src/model-router.js'
-import { resolveModelForCognitiveMode } from '../packages/core/src/model-resolver.js'
-import { getUsers } from '../packages/core/src/users.js'
+import { withUserContext } from '../packages/core/src/storage/context.js'
+import { loadBackendConfig } from '../packages/core/src/models/llm-backend.js'
+import { callLLM } from '../packages/core/src/models/model-router.js'
+import { resolveModelForCognitiveMode } from '../packages/core/src/models/model-resolver.js'
+import { getUsers } from '../packages/core/src/auth/users.js'
 
 const args = process.argv.slice(2)
 

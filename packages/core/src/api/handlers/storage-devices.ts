@@ -8,7 +8,7 @@ import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import {
   detectStorageDevices,
   formatBytes,
-} from '../../external-storage.js';
+} from '../../storage/external-storage.js';
 
 /**
  * GET /api/profile-path/devices

@@ -1,5 +1,5 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 /**
  * Desire Plan Generator Node
  *
@@ -26,9 +26,9 @@ import type {
   DesireGoalType,
   DesireMilestone,
 } from '../../agency/types.js';
-import type { TrustLevel } from '../../skills.js';
+import type { TrustLevel } from '../../tools/skills.js';
 import { generatePlanId, initializeGoalProgress } from '../../agency/types.js';
-import { callLLM, normalizeModelRole, type RouterMessage } from '../../model-router.js';
+import { callLLM, normalizeModelRole, type RouterMessage } from '../../models/model-router.js';
 import { loadExecutionAttempts } from '../../agency/storage.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 

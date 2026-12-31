@@ -3,9 +3,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { setAuditEnabled } from '../../audit.js'
-import { loadBufferForUser } from '../../conversation-buffer.js'
-import { registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js'
+import { setAuditEnabled } from '../../system/audit.js'
+import { loadBufferForUser } from '../../buffers/conversation-buffer.js'
+import { registerProfileStorageConfigGetter, systemPaths } from '../../storage/path-builder.js'
 import { createRobotBufferMessage, isInnerMonologueSpeechAction, RobotBufferNode } from './robot-buffer.node.js'
 
 setAuditEnabled(false)

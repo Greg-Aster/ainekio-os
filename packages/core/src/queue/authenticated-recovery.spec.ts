@@ -11,26 +11,26 @@ import test from 'node:test'
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-authenticated-recovery-'))
 process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('External effects are forbidden in the authentication/recovery test') }
-const { ROOT, systemPaths } = await import('../path-builder.js')
+const { ROOT, systemPaths } = await import('../storage/path-builder.js')
 assert.equal(ROOT, root)
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
-const sessions = await import('../sessions.js')
+const sessions = await import('../auth/sessions.js')
 const { claimWorkCoordinatorOwnership } = await import('./work-coordinator-ownership.js')
 const { openExecutionStore } = await import('../durable-execution/storage.js')
 const { recoverDurableExecutions } = await import('../durable-execution/recovery.js')
 const { UnifiedQueueManager } = await import('./unified-queue-manager.js')
 const { handleHttpRequest } = await import('../api/adapters/http.js')
-const { createUser, updateUserMetadata } = await import('../users.js')
-const { lockProfile, unlockProfile } = await import('../encryption-manager.js')
-const { getProfilePaths } = await import('../paths.js')
+const { createUser, updateUserMetadata } = await import('../auth/users.js')
+const { lockProfile, unlockProfile } = await import('../security/encryption-manager.js')
+const { getProfilePaths } = await import('../storage/paths.js')
 const { ExecutionCheckpointer } = await import('../durable-execution/checkpointer.js')
 const { executionWorkInput, relayExecutionOutbox } = await import('../durable-execution/coordinator-outbox.js')
 const { deliverDurableWorkReceipt } = await import('../durable-execution/work-results.js')
 const { ExecutionStore } = await import('../durable-execution/store.js')
-const { loadBufferForUser } = await import('../conversation-buffer.js')
+const { loadBufferForUser } = await import('../buffers/conversation-buffer.js')
 
 const definition = { graphId: 'auth-recovery-fixture', graphHash: 'v1', runtimeVersion: 'v1',
   checkpointSchemaVersion: 1, nodeVersions: {} }
@@ -118,7 +118,7 @@ test('authentication owns recovery selection across startup, profile switches an
     })
 
     await t.test('Brain workers observe the same selected session without selecting an old user', () => {
-      const source = `const {getCurrentlyActiveUser}=await import(${JSON.stringify(new URL('../sessions.ts', import.meta.url).href)}); console.log(JSON.stringify(getCurrentlyActiveUser()))`
+      const source = `const {getCurrentlyActiveUser}=await import(${JSON.stringify(new URL('../auth/sessions.ts', import.meta.url).href)}); console.log(JSON.stringify(getCurrentlyActiveUser()))`
       const output = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source], {
         env: { ...process.env, METAHUMAN_ROOT: root }, encoding: 'utf8', timeout: 10_000,
       }).trim().split('\n').at(-1)!
@@ -406,7 +406,7 @@ test('input handoff rechecks authenticated selection after loading the graph and
   const tokenA = await login('profile-a')
   const tokenB = await login('profile-b')
   sessions.selectAuthenticatedSession(tokenA)
-  const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js')
+  const { validateSvelteFlowGraph } = await import('../graph/cognitive-graph-schema.js')
   const { executionDefinition } = await import('../durable-execution/graph-contract.js')
   const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js')
   const receiverNode = defineNode({
@@ -485,15 +485,15 @@ test('legacy cookies migrate once and a retired JSON snapshot cannot restore del
   const migrationRoot = fs.mkdtempSync(path.join(root, 'legacy-sessions-'))
   const code = `
     import fs from 'node:fs'; import path from 'node:path';
-    const {systemPaths}=await import(${JSON.stringify(new URL('../path-builder.ts', import.meta.url).href)});
+    const {systemPaths}=await import(${JSON.stringify(new URL('../storage/path-builder.ts', import.meta.url).href)});
     const legacy=path.join(systemPaths.run,'sessions.json');
     fs.mkdirSync(systemPaths.run,{recursive:true});
     const session={id:'old-cookie',userId:'fixture-user',role:'owner',createdAt:new Date().toISOString(),
       expiresAt:new Date(Date.now()+3600000).toISOString(),lastActivity:new Date().toISOString()};
     const snapshot=JSON.stringify({version:1,sessions:[session],runtime:{id:'old-runtime',pid:process.pid,sessionId:session.id}});
     fs.writeFileSync(legacy,snapshot,{mode:0o600});
-    const {setAuditEnabled}=await import(${JSON.stringify(new URL('../audit.ts', import.meta.url).href)});setAuditEnabled(false);
-    const sessions=await import(${JSON.stringify(new URL('../sessions.ts', import.meta.url).href)});
+    const {setAuditEnabled}=await import(${JSON.stringify(new URL('../system/audit.ts', import.meta.url).href)});setAuditEnabled(false);
+    const sessions=await import(${JSON.stringify(new URL('../auth/sessions.ts', import.meta.url).href)});
     const imported=sessions.getSession(session.id);
     const selected=sessions.getCurrentlyActiveUser();
     sessions.deleteSession(session.id);
@@ -509,7 +509,7 @@ test('legacy cookies migrate once and a retired JSON snapshot cannot restore del
   assert.equal(migrated.legacyExists, false)
   assert.equal(migrated.backups, 1)
   assert.equal(migrated.backupMatches, true)
-  const deleted = JSON.parse(run(`const sessions=await import(${JSON.stringify(new URL('../sessions.ts', import.meta.url).href)});
+  const deleted = JSON.parse(run(`const sessions=await import(${JSON.stringify(new URL('../auth/sessions.ts', import.meta.url).href)});
     console.log(JSON.stringify(sessions.getSession('old-cookie')));`))
   assert.equal(deleted, null, 'A new process must use SQLite, not the retired snapshot')
 })
@@ -525,8 +525,8 @@ test('an overlapping activity write cannot overwrite the new server runtime', as
   const common = `
     import fs from 'node:fs'; import path from 'node:path';
     const {eventBus}=await import(${JSON.stringify(new URL('../infrastructure/event-bus/client.ts', import.meta.url).href)});eventBus.disconnect();
-    const {setAuditEnabled}=await import(${JSON.stringify(new URL('../audit.ts', import.meta.url).href)});setAuditEnabled(false);
-    const sessions=await import(${JSON.stringify(new URL('../sessions.ts', import.meta.url).href)});
+    const {setAuditEnabled}=await import(${JSON.stringify(new URL('../system/audit.ts', import.meta.url).href)});setAuditEnabled(false);
+    const sessions=await import(${JSON.stringify(new URL('../auth/sessions.ts', import.meta.url).href)});
     const directory=${JSON.stringify(directory)};
     const filename=name=>path.join(directory,name);`
   const activity = common + `

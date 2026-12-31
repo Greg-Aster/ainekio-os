@@ -12,7 +12,7 @@ globalThis.fetch = async () => { throw new Error('Network access is forbidden in
 
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
 const { writeEnvironmentBridgeState } = await import('../../environment-interface/store.js');
 const {

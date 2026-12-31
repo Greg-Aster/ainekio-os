@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto';
 
-import { audit } from '../../audit.js';
-import { loadCuriosityConfig, type CuriosityConfig } from '../../config.js';
+import { audit } from '../../system/audit.js';
+import { loadCuriosityConfig, type CuriosityConfig } from '../../settings/config.js';
 import {
   curiosityQuestionStore,
   evaluateQuestionAdmission,
   type CuriosityQuestionRecord,
-} from '../../curiosity-questions.js';
-import type { CuriosityMemorySample } from '../../curiosity-memory-sampling.js';
-import { loadTrustLevel } from '../../skills.js';
-import { storageClient } from '../../storage-client.js';
+} from '../../curiosity/curiosity-questions.js';
+import type { CuriosityMemorySample } from '../../curiosity/curiosity-memory-sampling.js';
+import { loadTrustLevel } from '../../tools/skills.js';
+import { storageClient } from '../../storage/storage-client.js';
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js';
 import { sanitizeCompanionThoughtOutput } from './inner-curiosity-memory-context.js';
 import { throwIfNodeAborted } from '../execution-helpers.js';

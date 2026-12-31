@@ -86,7 +86,7 @@
       "lineCount": 14
     },
     {
-      "path": "packages/core/src/adapters.ts",
+      "path": "packages/core/src/training/adapters.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -254,77 +254,77 @@
       "lineCount": 71
     },
     {
-      "path": "packages/core/src/agent-bootstrap.ts",
+      "path": "packages/core/src/agents/agent-bootstrap.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 93
     },
     {
-      "path": "packages/core/src/agent-catalog-api.spec.ts",
+      "path": "packages/core/src/agents/agent-catalog-api.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 38
     },
     {
-      "path": "packages/core/src/agent-catalog-definitions.ts",
+      "path": "packages/core/src/agents/agent-catalog-definitions.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 423
     },
     {
-      "path": "packages/core/src/agent-catalog.spec.ts",
+      "path": "packages/core/src/agents/agent-catalog.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 131
     },
     {
-      "path": "packages/core/src/agent-catalog.ts",
+      "path": "packages/core/src/agents/agent-catalog.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 345
     },
     {
-      "path": "packages/core/src/agent-executable-resolver.ts",
+      "path": "packages/core/src/agents/agent-executable-resolver.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 38
     },
     {
-      "path": "packages/core/src/agent-monitor-descriptors.ts",
+      "path": "packages/core/src/agents/agent-monitor-descriptors.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 595
     },
     {
-      "path": "packages/core/src/agent-monitor-registry.ts",
+      "path": "packages/core/src/agents/agent-monitor-registry.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 191
     },
     {
-      "path": "packages/core/src/agent-monitor-types.ts",
+      "path": "packages/core/src/agents/agent-monitor-types.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 157
     },
     {
-      "path": "packages/core/src/agent-monitor.ts",
+      "path": "packages/core/src/agents/agent-monitor.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 765
     },
     {
-      "path": "packages/core/src/agent-process-runner.ts",
+      "path": "packages/core/src/agents/agent-process-runner.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -1626,7 +1626,7 @@
       "lineCount": 552
     },
     {
-      "path": "packages/core/src/audit.ts",
+      "path": "packages/core/src/system/audit.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -1731,35 +1731,35 @@
       "lineCount": 472
     },
     {
-      "path": "packages/core/src/buffer-admission-memory.spec.ts",
+      "path": "packages/core/src/buffers/buffer-admission-memory.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 69
     },
     {
-      "path": "packages/core/src/buffer-admission.ts",
+      "path": "packages/core/src/buffers/buffer-admission.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 253
     },
     {
-      "path": "packages/core/src/buffer-locks.ts",
+      "path": "packages/core/src/buffers/buffer-locks.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 306
     },
     {
-      "path": "packages/core/src/buffer-ownership.spec.ts",
+      "path": "packages/core/src/buffers/buffer-ownership.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 245
     },
     {
-      "path": "packages/core/src/chat-settings.ts",
+      "path": "packages/core/src/settings/chat-settings.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -1773,56 +1773,56 @@
       "lineCount": 364
     },
     {
-      "path": "packages/core/src/cloudflare-exposure.spec.ts",
+      "path": "packages/core/src/tunnels/cloudflare-exposure.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 60
     },
     {
-      "path": "packages/core/src/cloudflare-exposure.ts",
+      "path": "packages/core/src/tunnels/cloudflare-exposure.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 83
     },
     {
-      "path": "packages/core/src/cloudflare-tunnel.ts",
+      "path": "packages/core/src/tunnels/cloudflare-tunnel.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 275
     },
     {
-      "path": "packages/core/src/cognitive-graph-contract.ts",
+      "path": "packages/core/src/graph/cognitive-graph-contract.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 39
     },
     {
-      "path": "packages/core/src/cognitive-graph-schema.spec.ts",
+      "path": "packages/core/src/graph/cognitive-graph-schema.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 51
     },
     {
-      "path": "packages/core/src/cognitive-graph-schema.ts",
+      "path": "packages/core/src/graph/cognitive-graph-schema.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 821
     },
     {
-      "path": "packages/core/src/cognitive-mode.ts",
+      "path": "packages/core/src/graph/cognitive-mode.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 325
     },
     {
-      "path": "packages/core/src/config.ts",
+      "path": "packages/core/src/settings/config.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -1892,112 +1892,112 @@
       "lineCount": 191
     },
     {
-      "path": "packages/core/src/context.ts",
+      "path": "packages/core/src/storage/context.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 221
     },
     {
-      "path": "packages/core/src/conversation-buffer.spec.ts",
+      "path": "packages/core/src/buffers/conversation-buffer.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 129
     },
     {
-      "path": "packages/core/src/conversation-buffer.ts",
+      "path": "packages/core/src/buffers/conversation-buffer.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 299
     },
     {
-      "path": "packages/core/src/conversation-memory-idempotency.spec.ts",
+      "path": "packages/core/src/buffers/conversation-memory-idempotency.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 119
     },
     {
-      "path": "packages/core/src/curiosity-memory-sampling.spec.ts",
+      "path": "packages/core/src/curiosity/curiosity-memory-sampling.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 90
     },
     {
-      "path": "packages/core/src/curiosity-memory-sampling.ts",
+      "path": "packages/core/src/curiosity/curiosity-memory-sampling.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 257
     },
     {
-      "path": "packages/core/src/curiosity-questions.spec.ts",
+      "path": "packages/core/src/curiosity/curiosity-questions.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 169
     },
     {
-      "path": "packages/core/src/curiosity-questions.ts",
+      "path": "packages/core/src/curiosity/curiosity-questions.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 366
     },
     {
-      "path": "packages/core/src/deployment.ts",
+      "path": "packages/core/src/system/deployment.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 342
     },
     {
-      "path": "packages/core/src/dream-memory-indexing.spec.ts",
+      "path": "packages/core/src/memory/dream-memory-indexing.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 37
     },
     {
-      "path": "packages/core/src/embeddings.ts",
+      "path": "packages/core/src/models/embeddings.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 203
     },
     {
-      "path": "packages/core/src/encryption-manager.spec.ts",
+      "path": "packages/core/src/security/encryption-manager.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 29
     },
     {
-      "path": "packages/core/src/encryption-manager.ts",
+      "path": "packages/core/src/security/encryption-manager.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 736
     },
     {
-      "path": "packages/core/src/encryption.ts",
+      "path": "packages/core/src/security/encryption.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 739
     },
     {
-      "path": "packages/core/src/env-config.ts",
+      "path": "packages/core/src/settings/env-config.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 138
     },
     {
-      "path": "packages/core/src/environment-conversation-memory.spec.ts",
+      "path": "packages/core/src/memory/environment-conversation-memory.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -2109,28 +2109,28 @@
       "lineCount": 43
     },
     {
-      "path": "packages/core/src/escalation-backend.ts",
+      "path": "packages/core/src/models/escalation-backend.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 384
     },
     {
-      "path": "packages/core/src/escalation-constants.ts",
+      "path": "packages/core/src/models/escalation-constants.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 21
     },
     {
-      "path": "packages/core/src/external-storage.spec.ts",
+      "path": "packages/core/src/storage/external-storage.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 33
     },
     {
-      "path": "packages/core/src/external-storage.ts",
+      "path": "packages/core/src/storage/external-storage.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -2158,35 +2158,35 @@
       "lineCount": 452
     },
     {
-      "path": "packages/core/src/graph-executor.spec.ts",
+      "path": "packages/core/src/graph/graph-executor.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 317
     },
     {
-      "path": "packages/core/src/graph-executor.ts",
+      "path": "packages/core/src/graph/graph-executor.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 945
     },
     {
-      "path": "packages/core/src/graph-runtime.spec.ts",
+      "path": "packages/core/src/graph/graph-runtime.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 71
     },
     {
-      "path": "packages/core/src/graph-runtime.ts",
+      "path": "packages/core/src/graph/graph-runtime.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 268
     },
     {
-      "path": "packages/core/src/graph-streaming.ts",
+      "path": "packages/core/src/graph/graph-streaming.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -2207,7 +2207,7 @@
       "lineCount": 98
     },
     {
-      "path": "packages/core/src/identity.ts",
+      "path": "packages/core/src/auth/identity.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -2256,21 +2256,21 @@
       "lineCount": 324
     },
     {
-      "path": "packages/core/src/inner-dialogue-idempotency.spec.ts",
+      "path": "packages/core/src/buffers/inner-dialogue-idempotency.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 180
     },
     {
-      "path": "packages/core/src/llm-backend.ts",
+      "path": "packages/core/src/models/llm-backend.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 943
     },
     {
-      "path": "packages/core/src/llm-config.ts",
+      "path": "packages/core/src/models/llm-config.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -2284,28 +2284,28 @@
       "lineCount": 266
     },
     {
-      "path": "packages/core/src/locks.ts",
+      "path": "packages/core/src/system/locks.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 154
     },
     {
-      "path": "packages/core/src/logger.ts",
+      "path": "packages/core/src/system/logger.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 68
     },
     {
-      "path": "packages/core/src/logging.ts",
+      "path": "packages/core/src/system/logging.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 76
     },
     {
-      "path": "packages/core/src/luks.ts",
+      "path": "packages/core/src/security/luks.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -2319,56 +2319,56 @@
       "lineCount": 174
     },
     {
-      "path": "packages/core/src/memory-content-filter.ts",
+      "path": "packages/core/src/memory/memory-content-filter.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 169
     },
     {
-      "path": "packages/core/src/memory-enrichment.spec.ts",
+      "path": "packages/core/src/memory/memory-enrichment.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 197
     },
     {
-      "path": "packages/core/src/memory-idempotency.spec.ts",
+      "path": "packages/core/src/memory/memory-idempotency.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 77
     },
     {
-      "path": "packages/core/src/memory-metrics-cache.ts",
+      "path": "packages/core/src/memory/memory-metrics-cache.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 367
     },
     {
-      "path": "packages/core/src/memory-policy.ts",
+      "path": "packages/core/src/memory/memory-policy.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 493
     },
     {
-      "path": "packages/core/src/memory-tool-parameters.spec.ts",
+      "path": "packages/core/src/memory/memory-tool-parameters.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 23
     },
     {
-      "path": "packages/core/src/memory-validation.ts",
+      "path": "packages/core/src/memory/memory-validation.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 279
     },
     {
-      "path": "packages/core/src/memory.ts",
+      "path": "packages/core/src/memory/memory.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -2396,7 +2396,7 @@
       "lineCount": 70
     },
     {
-      "path": "packages/core/src/mobile-release.ts",
+      "path": "packages/core/src/system/mobile-release.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -2410,21 +2410,21 @@
       "lineCount": 372
     },
     {
-      "path": "packages/core/src/model-artifacts.spec.ts",
+      "path": "packages/core/src/models/model-artifacts.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 63
     },
     {
-      "path": "packages/core/src/model-artifacts.ts",
+      "path": "packages/core/src/models/model-artifacts.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 342
     },
     {
-      "path": "packages/core/src/model-defaults.ts",
+      "path": "packages/core/src/models/model-defaults.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -2438,35 +2438,35 @@
       "lineCount": 195
     },
     {
-      "path": "packages/core/src/model-resolver-role.spec.ts",
+      "path": "packages/core/src/models/model-resolver-role.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 31
     },
     {
-      "path": "packages/core/src/model-resolver.ts",
+      "path": "packages/core/src/models/model-resolver.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 659
     },
     {
-      "path": "packages/core/src/model-router.ts",
+      "path": "packages/core/src/models/model-router.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 523
     },
     {
-      "path": "packages/core/src/mood-settings.ts",
+      "path": "packages/core/src/settings/mood-settings.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 148
     },
     {
-      "path": "packages/core/src/mood.spec.ts",
+      "path": "packages/core/src/settings/mood.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4223,28 +4223,28 @@
       "lineCount": 61
     },
     {
-      "path": "packages/core/src/ollama-lora.spec.ts",
+      "path": "packages/core/src/models/ollama-lora.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 46
     },
     {
-      "path": "packages/core/src/ollama-lora.ts",
+      "path": "packages/core/src/models/ollama-lora.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 193
     },
     {
-      "path": "packages/core/src/ollama.ts",
+      "path": "packages/core/src/models/ollama.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 910
     },
     {
-      "path": "packages/core/src/onboarding.ts",
+      "path": "packages/core/src/auth/onboarding.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4272,14 +4272,14 @@
       "lineCount": 237
     },
     {
-      "path": "packages/core/src/path-builder-encryption.spec.ts",
+      "path": "packages/core/src/security/path-builder-encryption.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 40
     },
     {
-      "path": "packages/core/src/path-builder.ts",
+      "path": "packages/core/src/storage/path-builder.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4293,56 +4293,56 @@
       "lineCount": 254
     },
     {
-      "path": "packages/core/src/path-security.ts",
+      "path": "packages/core/src/security/path-security.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 308
     },
     {
-      "path": "packages/core/src/paths.ts",
+      "path": "packages/core/src/storage/paths.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 56
     },
     {
-      "path": "packages/core/src/persona-facets.spec.ts",
+      "path": "packages/core/src/persona/persona-facets.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 77
     },
     {
-      "path": "packages/core/src/persona-facets.ts",
+      "path": "packages/core/src/persona/persona-facets.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 280
     },
     {
-      "path": "packages/core/src/persona-learning.spec.ts",
+      "path": "packages/core/src/persona/persona-learning.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 307
     },
     {
-      "path": "packages/core/src/persona-learning.ts",
+      "path": "packages/core/src/persona/persona-learning.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 348
     },
     {
-      "path": "packages/core/src/persona-summary.spec.ts",
+      "path": "packages/core/src/persona/persona-summary.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 38
     },
     {
-      "path": "packages/core/src/persona-summary.ts",
+      "path": "packages/core/src/persona/persona-summary.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4391,7 +4391,7 @@
       "lineCount": 463
     },
     {
-      "path": "packages/core/src/policy.ts",
+      "path": "packages/core/src/security/policy.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4405,35 +4405,35 @@
       "lineCount": 755
     },
     {
-      "path": "packages/core/src/profile-migration.ts",
+      "path": "packages/core/src/profiles/profile-migration.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 1273
     },
     {
-      "path": "packages/core/src/profile-sync.spec.ts",
+      "path": "packages/core/src/profiles/profile-sync.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 141
     },
     {
-      "path": "packages/core/src/profile-sync.ts",
+      "path": "packages/core/src/profiles/profile-sync.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 609
     },
     {
-      "path": "packages/core/src/profile.ts",
+      "path": "packages/core/src/profiles/profile.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 1974
     },
     {
-      "path": "packages/core/src/progress-tracker.ts",
+      "path": "packages/core/src/system/progress-tracker.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4524,14 +4524,14 @@
       "lineCount": 289
     },
     {
-      "path": "packages/core/src/psychoanalyzer-config.spec.ts",
+      "path": "packages/core/src/settings/psychoanalyzer-config.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 88
     },
     {
-      "path": "packages/core/src/psychoanalyzer-config.ts",
+      "path": "packages/core/src/settings/psychoanalyzer-config.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4741,7 +4741,7 @@
       "lineCount": 319
     },
     {
-      "path": "packages/core/src/recovery-codes.ts",
+      "path": "packages/core/src/security/recovery-codes.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4755,70 +4755,70 @@
       "lineCount": 493
     },
     {
-      "path": "packages/core/src/response-buffer.ts",
+      "path": "packages/core/src/buffers/response-buffer.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 463
     },
     {
-      "path": "packages/core/src/robot-operator.spec.ts",
+      "path": "packages/core/src/robot/robot-operator.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 432
     },
     {
-      "path": "packages/core/src/robot-operator.ts",
+      "path": "packages/core/src/robot/robot-operator.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 439
     },
     {
-      "path": "packages/core/src/robot-status.spec.ts",
+      "path": "packages/core/src/robot/robot-status.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 517
     },
     {
-      "path": "packages/core/src/robot-status.ts",
+      "path": "packages/core/src/robot/robot-status.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 438
     },
     {
-      "path": "packages/core/src/runpod-config.ts",
+      "path": "packages/core/src/training/runpod-config.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 41
     },
     {
-      "path": "packages/core/src/runtime-mode.ts",
+      "path": "packages/core/src/system/runtime-mode.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 196
     },
     {
-      "path": "packages/core/src/s3-upload.ts",
+      "path": "packages/core/src/storage/s3-upload.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 227
     },
     {
-      "path": "packages/core/src/safe-file.spec.ts",
+      "path": "packages/core/src/storage/safe-file.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 33
     },
     {
-      "path": "packages/core/src/safe-file.ts",
+      "path": "packages/core/src/storage/safe-file.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4832,14 +4832,14 @@
       "lineCount": 175
     },
     {
-      "path": "packages/core/src/security-policy.spec.ts",
+      "path": "packages/core/src/security/security-policy.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 48
     },
     {
-      "path": "packages/core/src/security-policy.ts",
+      "path": "packages/core/src/security/security-policy.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4853,42 +4853,42 @@
       "lineCount": 47
     },
     {
-      "path": "packages/core/src/sessions.spec.ts",
+      "path": "packages/core/src/auth/sessions.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 25
     },
     {
-      "path": "packages/core/src/sessions.ts",
+      "path": "packages/core/src/auth/sessions.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 620
     },
     {
-      "path": "packages/core/src/skills.ts",
+      "path": "packages/core/src/tools/skills.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 684
     },
     {
-      "path": "packages/core/src/sleep-config.spec.ts",
+      "path": "packages/core/src/settings/sleep-config.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 61
     },
     {
-      "path": "packages/core/src/sleep-config.ts",
+      "path": "packages/core/src/settings/sleep-config.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 171
     },
     {
-      "path": "packages/core/src/sleep-runtime.ts",
+      "path": "packages/core/src/settings/sleep-runtime.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4902,14 +4902,14 @@
       "lineCount": 245
     },
     {
-      "path": "packages/core/src/storage-client.ts",
+      "path": "packages/core/src/storage/storage-client.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 582
     },
     {
-      "path": "packages/core/src/stt.ts",
+      "path": "packages/core/src/stt/stt.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4923,7 +4923,7 @@
       "lineCount": 382
     },
     {
-      "path": "packages/core/src/system-activity.ts",
+      "path": "packages/core/src/system/system-activity.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -4986,28 +4986,28 @@
       "lineCount": 133
     },
     {
-      "path": "packages/core/src/tool-catalog.ts",
+      "path": "packages/core/src/tools/tool-catalog.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 106
     },
     {
-      "path": "packages/core/src/tool-executor-config.ts",
+      "path": "packages/core/src/tools/tool-executor-config.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 220
     },
     {
-      "path": "packages/core/src/training-automation.spec.ts",
+      "path": "packages/core/src/training/training-automation.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 186
     },
     {
-      "path": "packages/core/src/training-automation.ts",
+      "path": "packages/core/src/training/training-automation.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -5021,70 +5021,70 @@
       "lineCount": 218
     },
     {
-      "path": "packages/core/src/training-config.ts",
+      "path": "packages/core/src/training/training-config.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 58
     },
     {
-      "path": "packages/core/src/training-dataset.ts",
+      "path": "packages/core/src/training/training-dataset.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 147
     },
     {
-      "path": "packages/core/src/training-launch.spec.ts",
+      "path": "packages/core/src/training/training-launch.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 91
     },
     {
-      "path": "packages/core/src/training-launch.ts",
+      "path": "packages/core/src/training/training-launch.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 425
     },
     {
-      "path": "packages/core/src/training-process.spec.ts",
+      "path": "packages/core/src/training/training-process.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 87
     },
     {
-      "path": "packages/core/src/training-process.ts",
+      "path": "packages/core/src/training/training-process.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 123
     },
     {
-      "path": "packages/core/src/trust-coupling.ts",
+      "path": "packages/core/src/security/trust-coupling.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 148
     },
     {
-      "path": "packages/core/src/tts-node-ownership.spec.ts",
+      "path": "packages/core/src/tts/tts-node-ownership.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 256
     },
     {
-      "path": "packages/core/src/tts-synthesis-ownership.spec.ts",
+      "path": "packages/core/src/tts/tts-synthesis-ownership.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 79
     },
     {
-      "path": "packages/core/src/tts.ts",
+      "path": "packages/core/src/tts/tts.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -5203,49 +5203,49 @@
       "lineCount": 51
     },
     {
-      "path": "packages/core/src/update-ownership.spec.ts",
+      "path": "packages/core/src/system/update-ownership.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 48
     },
     {
-      "path": "packages/core/src/user-resolver.ts",
+      "path": "packages/core/src/auth/user-resolver.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 108
     },
     {
-      "path": "packages/core/src/users.ts",
+      "path": "packages/core/src/auth/users.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 691
     },
     {
-      "path": "packages/core/src/uuid.ts",
+      "path": "packages/core/src/system/uuid.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 44
     },
     {
-      "path": "packages/core/src/vector-index.spec.ts",
+      "path": "packages/core/src/memory/vector-index.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 183
     },
     {
-      "path": "packages/core/src/vector-index.ts",
+      "path": "packages/core/src/memory/vector-index.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 912
     },
     {
-      "path": "packages/core/src/veracrypt.ts",
+      "path": "packages/core/src/security/veracrypt.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
@@ -5294,21 +5294,21 @@
       "lineCount": 1615
     },
     {
-      "path": "packages/core/src/voice-service-manager.spec.ts",
+      "path": "packages/core/src/tts/voice-service-manager.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 41
     },
     {
-      "path": "packages/core/src/voice-service-manager.ts",
+      "path": "packages/core/src/tts/voice-service-manager.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,
       "lineCount": 304
     },
     {
-      "path": "packages/core/src/voice-service-ownership.spec.ts",
+      "path": "packages/core/src/tts/voice-service-ownership.spec.ts",
       "area": "core-engine",
       "kind": "code",
       "priority": 1,

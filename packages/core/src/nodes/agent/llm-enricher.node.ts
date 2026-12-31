@@ -1,5 +1,5 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 /**
  * LLM Enricher Node
  *
@@ -7,8 +7,8 @@ import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { callLLM } from '../../model-router.js';
-import { extractMemoryContent } from '../../memory-content-filter.js';
+import { callLLM } from '../../models/model-router.js';
+import { extractMemoryContent } from '../../memory/memory-content-filter.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { throwIfSignalAborted } from '../execution-helpers.js';
 

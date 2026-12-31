@@ -38,7 +38,7 @@ executor and the web editor.
 - **Visible `TTS Output` only:** Every workflow that speaks aloud admits audio
   solely through a visible `TTS Output` (`nodeType: "tts"`) node on its canvas
   (enforced mechanically by `scripts/check-architecture.ts` and
-  `packages/core/src/tts-node-ownership.spec.ts`). Each `TTS Output` node exposes
+  `packages/core/src/tts/tts-node-ownership.spec.ts`). Each `TTS Output` node exposes
   a non-destructive `muted: boolean` property. In `environment-mode.json`,
   `Conversation TTS Output` (`tts-out`, `defaultMode: "conversation"`) handles
   outward companion dialogue and muttering aloud, while `Speak Thoughts Aloud
@@ -82,7 +82,7 @@ executor and the web editor.
   `observation.visual` camera evidence when image-capable, and standard
   buffer/memory persistence.
 - Inner, System, and Robot buffer admissions outside a graph reuse their canonical
-  buffer nodes directly in `packages/core/src/buffer-admission.ts`; there are no
+  buffer nodes directly in `packages/core/src/buffers/buffer-admission.ts`; there are no
   standalone single-node buffer admission graphs.
 - Desire Agent remains the sole public Agency controller; `desire-executor.json`
   binds returned action evidence to the Desire, plan version, and step, stops on

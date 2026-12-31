@@ -6,17 +6,17 @@
  */
 
 import type { Desire, DesireExecution, DesireOutcomeReview, OutcomeVerdict } from './types.js';
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
-import { getUserContext } from '../context.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
+import { getUserContext } from '../storage/context.js';
 import { assertAgencyOwner } from './config.js';
-import type { ExecutionEventHandler, GraphExecutionState } from '../graph-executor.js';
+import type { ExecutionEventHandler, GraphExecutionState } from '../graph/graph-executor.js';
 import {
   cognitiveGraphPath,
   loadGraphFile,
   requireGraphNodeOutput,
   runGraph,
   type CachedGraphEntry,
-} from '../graph-runtime.js';
+} from '../graph/graph-runtime.js';
 
 // ============================================================================
 // Progress Callback Types

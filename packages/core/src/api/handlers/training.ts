@@ -6,16 +6,16 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { audit } from '../../audit.js';
-import { stopTrainingProcesses } from '../../training-process.js';
+import { audit } from '../../system/audit.js';
+import { stopTrainingProcesses } from '../../training/training-process.js';
 import {
   readTrainingDataSettings,
   updateTrainingDataSettings,
   readProfileTrainingConfig,
   updateProfileTrainingConfig,
-} from '../../training-config.js';
-import { launchTrainingJob, validateTrainingLaunchConfig, type TrainingLaunchRequest } from '../../training-launch.js';
-import { isTrainingTarget, parseTrainingDataSettings } from '../../training-schema.js';
+} from '../../training/training-config.js';
+import { launchTrainingJob, validateTrainingLaunchConfig, type TrainingLaunchRequest } from '../../training/training-launch.js';
+import { isTrainingTarget, parseTrainingDataSettings } from '../../training/training-schema.js';
 import {
   hasPrototypePollutionKeys,
   isPlainObject,

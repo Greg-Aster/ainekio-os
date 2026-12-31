@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { getAgentMonitorSnapshot } from '../agent-monitor.js';
-import { getRunningAgents, stopAgent } from '../agent-monitor-registry.js';
+import { getAgentMonitorSnapshot } from '../agents/agent-monitor.js';
+import { getRunningAgents, stopAgent } from '../agents/agent-monitor-registry.js';
 import { handleAgentsControl } from '../api/handlers/agent.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
 
@@ -15,7 +15,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 
 async function startThroughBoundedLauncher() {
   const source = [
-    "import { startAgentProcess } from './packages/core/src/agent-process-runner.ts'",
+    "import { startAgentProcess } from './packages/core/src/agents/agent-process-runner.ts'",
     "const result = await startAgentProcess('maintenance-service', { actor: 'validation', source: 'validation/bounded-launcher', useBootstrap: true, detached: true, waitForMs: 5000, checkLock: true })",
     "console.log('SERVICE_START_RESULT=' + JSON.stringify(result))",
   ].join(';');

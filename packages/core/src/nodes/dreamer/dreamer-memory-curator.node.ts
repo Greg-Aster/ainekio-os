@@ -4,8 +4,8 @@
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { audit } from '../../audit.js';
-import { scanEpisodicMemoryRecords } from '../../memory.js';
+import { audit } from '../../system/audit.js';
+import { scanEpisodicMemoryRecords } from '../../memory/memory.js';
 import { throwIfSignalAborted } from '../execution-helpers.js';
 
 interface Memory {

@@ -12,14 +12,14 @@ import {
   forbiddenResponse,
   badRequestResponse,
 } from '../types.js';
-import { getIndexStatus, type MemoryIndexStatus } from '../../vector-index.js';
+import { getIndexStatus, type MemoryIndexStatus } from '../../memory/vector-index.js';
 import { submitMemoryIndexRefresh } from '../../queue/index.js';
-import { getSecurityPolicy } from '../../security-policy.js';
-import { audit } from '../../audit.js';
-import { storageClient } from '../../storage-client.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
-import { assertProfileMemoryAvailable } from '../../locks.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { getSecurityPolicy } from '../../security/security-policy.js';
+import { audit } from '../../system/audit.js';
+import { storageClient } from '../../storage/storage-client.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../security/encryption.js';
+import { assertProfileMemoryAvailable } from '../../system/locks.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 
 function isLockedError(error: unknown): boolean {
   return isProfileLockedError(error)

@@ -7,12 +7,12 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { loadFreshOperatorConfig, saveUserConfig, invalidateOperatorConfig } from '../../config.js';
+import { loadFreshOperatorConfig, saveUserConfig, invalidateOperatorConfig } from '../../settings/config.js';
 import { getBigBrotherSessionState, stopBigBrotherSession } from '../../terminal/client.js';
-import { audit } from '../../audit.js';
-import { isBackendId } from '../../escalation-constants.js';
-import { warmEscalationBackend } from '../../escalation-backend.js';
-import { loadToolExecutorConfig } from '../../tool-executor-config.js';
+import { audit } from '../../system/audit.js';
+import { isBackendId } from '../../models/escalation-constants.js';
+import { warmEscalationBackend } from '../../models/escalation-backend.js';
+import { loadToolExecutorConfig } from '../../tools/tool-executor-config.js';
 import { isPlainObject } from '../request-boundary.js';
 
 const DEFAULT_CONFIG = {

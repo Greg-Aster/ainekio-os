@@ -7,10 +7,10 @@
  */
 
 import { createHash } from 'node:crypto';
-import type { SvelteFlowGraph, SvelteFlowNode } from '../cognitive-graph-schema.js';
+import type { SvelteFlowGraph, SvelteFlowNode } from '../graph/cognitive-graph-schema.js';
 import { canonicalJSON } from '../durable-execution/store.js';
 import { EMBODIED_NATIVE_TOOLS } from '../environment-interface/tool-loop.js';
-import { CANONICAL_TOOL_LOOP_TOOL_NAMES, matchesToolLoopToolContract } from '../persona-lora-lifecycle.js';
+import { CANONICAL_TOOL_LOOP_TOOL_NAMES, matchesToolLoopToolContract } from '../persona/persona-lora-lifecycle.js';
 import type { ProviderToolDefinition } from '../providers/types.js';
 
 export type ToolDefinition = ProviderToolDefinition;

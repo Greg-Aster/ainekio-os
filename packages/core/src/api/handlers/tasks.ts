@@ -7,9 +7,9 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse, badRequestResponse, notFoundResponse } from '../types.js';
-import { withUserContext } from '../../context.js';
-import { createTask, listActiveTasks, listCompletedTasks, updateTask, updateTaskStatus } from '../../memory.js';
-import { auditDataChange } from '../../audit.js';
+import { withUserContext } from '../../storage/context.js';
+import { createTask, listActiveTasks, listCompletedTasks, updateTask, updateTaskStatus } from '../../memory/memory.js';
+import { auditDataChange } from '../../system/audit.js';
 
 /**
  * GET /api/tasks - List tasks with optional status filtering

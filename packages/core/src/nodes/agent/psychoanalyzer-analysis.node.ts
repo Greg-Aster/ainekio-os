@@ -2,17 +2,17 @@ import { modelRouterDefinition, reasoningProperty } from '../llm/model-router.sc
 import {
   callLLM,
   type RouterMessage,
-} from '../../model-router.js'
-import type { ModelRole } from '../../model-resolver.js'
-import type { PersonaCore } from '../../identity.js'
+} from '../../models/model-router.js'
+import type { ModelRole } from '../../models/model-resolver.js'
+import type { PersonaCore } from '../../auth/identity.js'
 import {
   validatePersonaLearningProposal,
   type PersonaLearningProposal,
-} from '../../persona-learning.js'
+} from '../../persona/persona-learning.js'
 import {
   validatePsychoanalyzerConfig,
   type PsychoanalyzerConfig,
-} from '../../psychoanalyzer-config.js'
+} from '../../settings/psychoanalyzer-config.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js'
 import { throwIfNodeAborted } from '../execution-helpers.js';
 

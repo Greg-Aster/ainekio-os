@@ -13,9 +13,9 @@ fs.writeFileSync(path.join(root, 'logs/run/queue/service-token'), 'fixture-servi
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
-const { beginAuthenticatedRuntime } = await import('../sessions.js');
+const { beginAuthenticatedRuntime } = await import('../auth/sessions.js');
 beginAuthenticatedRuntime();
 
 const { QueueSystem, getQueueManager, resetQueueManager } = await import('../queue/index.js');

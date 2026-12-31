@@ -8,9 +8,9 @@ import {
   successResponse,
   unauthorizedResponse,
 } from '../types.js';
-import { audit } from '../../audit.js';
-import { systemPaths } from '../../paths.js';
-import { safeWriteJSON } from '../../safe-file.js';
+import { audit } from '../../system/audit.js';
+import { systemPaths } from '../../storage/paths.js';
+import { safeWriteJSON } from '../../storage/safe-file.js';
 
 type IndexContentMode = 'user' | 'all' | 'agent';
 

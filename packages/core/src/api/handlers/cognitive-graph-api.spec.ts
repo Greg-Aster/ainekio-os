@@ -22,25 +22,25 @@ fs.copyFileSync(
 
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled, queryAuditLog } = await import('../../audit.js');
+const { setAuditEnabled, queryAuditLog } = await import('../../system/audit.js');
 setAuditEnabled(false);
-const { registerProfileStorageConfigGetter } = await import('../../path-builder.js');
-const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../users.js');
+const { registerProfileStorageConfigGetter } = await import('../../storage/path-builder.js');
+const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../auth/users.js');
 registerProfileStorageConfigGetter(getProfileStorageConfig);
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js');
-const { closeSessionDatabase, createSession, deleteSession } = await import('../../sessions.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js');
+const { closeSessionDatabase, createSession, deleteSession } = await import('../../auth/sessions.js');
 const { getTTSQueueState } = await import('../../tts/delivery-queue.js');
-const { loadGraphForMode } = await import('../../graph-streaming.js');
+const { loadGraphForMode } = await import('../../graph/graph-streaming.js');
 const { routeRequest } = await import('../router.js');
 const { handleGetCognitiveGraph, handleCreateCognitiveGraph } = await import('./cognitive-graph.js');
 const { handleListCognitiveGraphs } = await import('./cognitive-graphs.js');
 const { handleGetNodeSchemas } = await import('./node-schemas.js');
 const { handleGetChatSettings, handleUpdateChatSettings, handleApplyChatPreset } = await import('./chat-settings.js');
-const chatSettingsModule = await import('../../chat-settings.js');
+const chatSettingsModule = await import('../../settings/chat-settings.js');
 const { handleEnqueueTask } = await import('./unified-queue.js');
 const { handleExecuteGraphStream } = await import('./execute-graph-stream.js');
 const { executeChatTurn } = await import('./persona-chat.js');
-const { saveCognitiveMode } = await import('../../cognitive-mode.js');
+const { saveCognitiveMode } = await import('../../graph/cognitive-mode.js');
 
 const ownerAccount = createUser('cg-owner', 'owner-pass', 'owner');
 const standardAccount = createUser('cg-standard', 'std-pass', 'standard');

@@ -10,12 +10,12 @@ const cache = fileURLToPath(new URL('../../../../../node_modules/.cache/', impor
 fs.mkdirSync(cache, { recursive: true });
 const root = fs.mkdtempSync(path.join(cache, 'api-profile-migration-'));
 process.env.METAHUMAN_ROOT = root;
-const { ROOT, getProfilePaths } = await import('../../path-builder.js');
+const { ROOT, getProfilePaths } = await import('../../storage/path-builder.js');
 assert.equal(ROOT, root);
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
-const { createUser, getProfileStorageConfig } = await import('../../users.js');
-const { withUserContext } = await import('../../context.js');
+const { createUser, getProfileStorageConfig } = await import('../../auth/users.js');
+const { withUserContext } = await import('../../storage/context.js');
 const { astroHandler } = await import('../adapters/astro.js');
 setAuditEnabled(false);
 eventBus.disconnect();

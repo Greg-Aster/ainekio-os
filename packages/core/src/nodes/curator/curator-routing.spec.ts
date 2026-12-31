@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test, { after, mock } from 'node:test'
 
-const router = await import('../../model-router.js')
+const router = await import('../../models/model-router.js')
 const calls: any[] = []
 let response: Record<string, unknown> = {}
-mock.module('../../model-router.js', { namedExports: { ...router,
+mock.module('../../models/model-router.js', { namedExports: { ...router,
   callLLM: async (options: unknown) => {
     calls.push(options)
     return { content: JSON.stringify(response) }

@@ -6,7 +6,7 @@
 import type { UnifiedQueueManager } from './unified-queue-manager.js';
 import { WorkOutcomeUnknownError, type QueuedTask, type TaskInput } from './types.js';
 import { advanceSleepWorkflow } from './sleep-workflow.js';
-import { audit } from '../audit.js';
+import { audit } from '../system/audit.js';
 import { deliverDurableWorkReceipt } from '../durable-execution/work-results.js';
 import {
   ExecutionBusyError,
@@ -18,7 +18,7 @@ import {
   executionWorkInput,
   reconcileTerminatedExecutionWork,
 } from '../durable-execution/coordinator-outbox.js';
-import { GraphConfigurationError } from '../graph-streaming.js';
+import { GraphConfigurationError } from '../graph/graph-streaming.js';
 
 export class MissingWorkHandlerError extends Error {}
 export {

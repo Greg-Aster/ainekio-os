@@ -5,10 +5,10 @@
  * speech flow exclusively through `TTSNode.execute(...)`.
  */
 
-import type { ResponseEntryReference } from '../cognitive-graph-contract.js';
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
-import type { ConversationMessage } from '../conversation-buffer.js';
-import type { ExecutionEventHandler, NodeExecutionState } from '../graph-executor.js';
+import type { ResponseEntryReference } from '../graph/cognitive-graph-contract.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
+import type { ConversationMessage } from '../buffers/conversation-buffer.js';
+import type { ExecutionEventHandler, NodeExecutionState } from '../graph/graph-executor.js';
 import { ConversationBufferNode } from '../nodes/output/conversation-buffer.node.js';
 import { ImageOutputNode } from '../nodes/output/image-output.node.js';
 import { InnerDialogueBufferNode } from '../nodes/output/inner-dialogue-buffer.node.js';

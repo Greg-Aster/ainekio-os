@@ -2,10 +2,10 @@
  * Tool-call dispatch and durable receipt settlement helpers for `runReasoningTurn()`.
  */
 
-import { CANONICAL_EMBODIED_TOOL_NAMES } from '../cognitive-graph-contract.js';
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
+import { CANONICAL_EMBODIED_TOOL_NAMES } from '../graph/cognitive-graph-contract.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 import type { ExecutionEvent } from '../durable-execution/types.js';
-import type { ExecutionEventHandler, NodeExecutionState } from '../graph-executor.js';
+import type { ExecutionEventHandler, NodeExecutionState } from '../graph/graph-executor.js';
 import { embodiedToolDispatchNode } from '../nodes/environment/embodied-tool-dispatch.node.js';
 import { embodiedToolWaitNode } from '../nodes/environment/embodied-tool-wait.node.js';
 import type { ProviderToolCall } from '../providers/types.js';

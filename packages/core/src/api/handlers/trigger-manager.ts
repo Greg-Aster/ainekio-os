@@ -1,5 +1,5 @@
-import { audit } from '../../audit.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { audit } from '../../system/audit.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { ensureQueueSystemStarted, getTriggerConfigService, type TriggerConfigPatch } from '../../queue/index.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { getProfileLockReason } from '../profile-lock.js';

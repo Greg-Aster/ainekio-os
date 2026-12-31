@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-terminal-test-'))
 process.env.METAHUMAN_ROOT = root
 process.env.SHELL = '/bin/bash'
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
@@ -340,7 +340,7 @@ process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', result
 })
 
 test('warmupConfiguredProviders ignores unregistered profile dirs and skips locked AES-256 profiles quietly', async () => {
-  const { createUser, updateProfileStorage } = await import('../users.js')
+  const { createUser, updateProfileStorage } = await import('../auth/users.js')
   const strayDir = path.join(root, 'profiles', 'unregistered-stray', 'etc')
   fs.mkdirSync(strayDir, { recursive: true })
   fs.writeFileSync(path.join(strayDir, 'operator.json'), JSON.stringify({

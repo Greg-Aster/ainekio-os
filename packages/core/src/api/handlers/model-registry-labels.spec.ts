@@ -5,14 +5,14 @@ import os from 'node:os'
 import path from 'node:path'
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'model-labels-'))
 process.env.METAHUMAN_ROOT = root
-const backend = await import('../../llm-backend.js')
-mock.module('../../llm-backend.js', { namedExports: { ...backend,
+const backend = await import('../../models/llm-backend.js')
+mock.module('../../models/llm-backend.js', { namedExports: { ...backend,
   getBackendStatus: async () => ({ backend: 'llama-cpp', resolvedBackend: 'llama-cpp', model: 'shared' }),
   detectAvailableBackends: async () => ({ ollama: { running: false }, llamaCpp: { running: false } }),
 } })
-const { migrateModelRegistry, parseModelRegistry } = await import('../../model-resolver.js')
+const { migrateModelRegistry, parseModelRegistry } = await import('../../models/model-resolver.js')
 const { handleGetModelRegistry } = await import('./model-registry.js')
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 setAuditEnabled(false)
 eventBus.disconnect()

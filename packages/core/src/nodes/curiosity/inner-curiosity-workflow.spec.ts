@@ -4,10 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import type { RouterCallOptions, RouterMessage } from '../../model-router.js';
-import { registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js';
-import { initializeEncryption, lockProfile } from '../../encryption.js';
-import { getProfileStorageConfig } from '../../users.js';
+import type { RouterCallOptions, RouterMessage } from '../../models/model-router.js';
+import { registerProfileStorageConfigGetter, systemPaths } from '../../storage/path-builder.js';
+import { initializeEncryption, lockProfile } from '../../security/encryption.js';
+import { getProfileStorageConfig } from '../../auth/users.js';
 
 import {
   executeInnerCuriosityAnswerGenerator,
@@ -729,7 +729,7 @@ test('H2 & M1 & M2: curiosity research blocks non-owner/low-trust before tool ex
 });
 
 test('outward curiosity admission ages out >7d stale pending questions while enforcing maxOpenQuestions on fresh pending questions', async t => {
-  const { curiosityQuestionStore } = await import('../../curiosity-questions.js');
+  const { curiosityQuestionStore } = await import('../../curiosity/curiosity-questions.js');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'outward-curiosity-aging-'));
   const username = `curiosity-aging-${process.pid}`;
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -790,7 +790,7 @@ test('Stage-3 includePersonaSummary: false suppresses personaPrompt in inner_cur
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   registerProfileStorageConfigGetter(candidate => (candidate === username ? { path: root, type: 'internal' } : undefined));
 
-  const { invalidateModelCache } = await import('../../model-resolver.js');
+  const { invalidateModelCache } = await import('../../models/model-resolver.js');
   const etcDir = path.join(root, 'etc');
   fs.mkdirSync(etcDir, { recursive: true });
 
@@ -862,8 +862,8 @@ test('curiosity-mode.json short-circuits downstream answer, inner_dialogue_buffe
   fs.mkdirSync(personaDir, { recursive: true });
   fs.mkdirSync(etcDir, { recursive: true });
   fs.mkdirSync(episodicDir, { recursive: true });
-  const { createDefaultPersonaFacetConfig } = await import('../../persona-facets.js');
-  const { getDefaultPersonaCore } = await import('../../identity.js');
+  const { createDefaultPersonaFacetConfig } = await import('../../persona/persona-facets.js');
+  const { getDefaultPersonaCore } = await import('../../auth/identity.js');
   const defaultCore = getDefaultPersonaCore();
   fs.writeFileSync(path.join(personaDir, 'core.json'), JSON.stringify({
     ...defaultCore,
@@ -933,10 +933,10 @@ test('curiosity-mode.json short-circuits downstream answer, inner_dialogue_buffe
       agent: { persona: 'local-test', autonomy: 'local-test' },
     },
   }));
-  const { invalidateModelCache } = await import('../../model-resolver.js');
+  const { invalidateModelCache } = await import('../../models/model-resolver.js');
   invalidateModelCache();
 
-  const { executeGraph } = await import('../../graph-executor.js');
+  const { executeGraph } = await import('../../graph/graph-executor.js');
   const graph = JSON.parse(fs.readFileSync(new URL('../../../../../etc/cognitive-graphs/curiosity-mode.json', import.meta.url), 'utf8'));
   const execId = 'hygiene-short-circuit-1';
   const graphState = await executeGraph(graph, {

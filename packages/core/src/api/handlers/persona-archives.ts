@@ -5,13 +5,13 @@
  * encryption, and persistence belong to the canonical identity/storage owners.
  */
 
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import {
   deletePersonaCoreArchive,
   listPersonaCoreArchives,
   readPersonaCoreArchive,
   restorePersonaCoreArchive,
-} from '../../identity.js';
+} from '../../auth/identity.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 

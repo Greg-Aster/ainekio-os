@@ -39,8 +39,8 @@ let mockEmbedImpl: (opts: MockEmbedCallRecord) => Promise<number[]> = async ({ t
   return [0.0, 0.1, 0.1, 0.9, 0.0, 0.0, 0.2, 0.0];
 };
 
-const actualRouter = await import('../model-router.js');
-mock.module('../model-router.js', {
+const actualRouter = await import('../models/model-router.js');
+mock.module('../models/model-router.js', {
   namedExports: {
     ...actualRouter,
     callEmbeddings: async (options: MockEmbedCallRecord) => {
@@ -78,15 +78,15 @@ eventBus.subscribe = ((listener: (event: any) => void) => {
   subscribedAgencyListeners.push(listener);
   return originalSubscribe(listener);
 }) as typeof eventBus.subscribe;
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 
-const { createUser } = await import('../users.js');
-const { withUserContext } = await import('../context.js');
-const { captureEventWithDetails } = await import('../memory.js');
-const { loadPersonaCore } = await import('../identity.js');
-const { storageClient } = await import('../storage-client.js');
-const { getBufferPathForUser, loadBufferForUser } = await import('../conversation-buffer.js');
+const { createUser } = await import('../auth/users.js');
+const { withUserContext } = await import('../storage/context.js');
+const { captureEventWithDetails } = await import('../memory/memory.js');
+const { loadPersonaCore } = await import('../auth/identity.js');
+const { storageClient } = await import('../storage/storage-client.js');
+const { getBufferPathForUser, loadBufferForUser } = await import('../buffers/conversation-buffer.js');
 const { saveDesire } = await import('../agency/storage.js');
 const { initializeDesireMetrics } = await import('../agency/types.js');
 const { openExecutionStore } = await import('../durable-execution/storage.js');

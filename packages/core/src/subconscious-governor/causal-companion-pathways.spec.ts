@@ -37,14 +37,14 @@ globalThis.fetch = (async () => ({
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 
-const { createUser, getProfileStorageConfig } = await import('../users.js');
-const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+const { createUser, getProfileStorageConfig } = await import('../auth/users.js');
+const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
 registerProfileStorageConfigGetter(getProfileStorageConfig);
-const { withUserContext } = await import('../context.js');
-const { storageClient } = await import('../storage-client.js');
+const { withUserContext } = await import('../storage/context.js');
+const { storageClient } = await import('../storage/storage-client.js');
 const { saveDesire } = await import('../agency/storage.js');
 const { initializeDesireMetrics } = await import('../agency/types.js');
 const { findCueMatchedDesires } = await import('../agency/lifecycle-policy.js');
@@ -60,7 +60,7 @@ const {
 const {
   CuriosityQuestionStore,
   expireStalePendingQuestions,
-} = await import('../curiosity-questions.js');
+} = await import('../curiosity/curiosity-questions.js');
 const {
   readForegroundMindState,
   resetForegroundMindCache,

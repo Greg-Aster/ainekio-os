@@ -5,8 +5,8 @@
  * Persona Memory. Buffer retention and long-term memory remain independent.
  */
 
-import type { ConversationMessage } from '../../conversation-buffer.js';
-import { captureEventWithDetails, type CaptureResult } from '../../memory.js';
+import type { ConversationMessage } from '../../buffers/conversation-buffer.js';
+import { captureEventWithDetails, type CaptureResult } from '../../memory/memory.js';
 import { isOperationalStatusInnerEntry, recordInnerThoughtInForegroundMind } from '../../subconscious-governor/foreground-mind.js';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { resolveTargetUsername } from '../execution-helpers.js';

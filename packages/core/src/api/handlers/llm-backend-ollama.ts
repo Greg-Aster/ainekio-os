@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 
 // Dynamic imports
 let stopOllamaService: any;

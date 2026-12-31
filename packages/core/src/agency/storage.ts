@@ -8,13 +8,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { getUserContext } from '../context.js';
-import { audit } from '../audit.js';
-import { acquireLock } from '../locks.js';
-import { isProfileLockedError } from '../profile-sync.js';
+import { getUserContext } from '../storage/context.js';
+import { audit } from '../system/audit.js';
+import { acquireLock } from '../system/locks.js';
+import { isProfileLockedError } from '../profiles/profile-sync.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
-import { deleteProfileData, storageClient, validateProfileDeletion } from '../storage-client.js';
-import { ENCRYPTED_EXTENSION } from '../encryption.js';
+import { deleteProfileData, storageClient, validateProfileDeletion } from '../storage/storage-client.js';
+import { ENCRYPTED_EXTENSION } from '../security/encryption.js';
 import type {
   Desire,
   DesireStatus,

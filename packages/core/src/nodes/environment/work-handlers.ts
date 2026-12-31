@@ -19,7 +19,7 @@ export function registerEnvironmentToolsWorkHandler(): void {
     if (user.role !== 'owner') {
       throw new Error('Big Brother tool execution requires owner role');
     }
-    const { runGraph, requireGraphNodeOutput } = await import('../../graph-runtime.js');
+    const { runGraph, requireGraphNodeOutput } = await import('../../graph/graph-runtime.js');
     const { buildBigBrotherChildGraphContext } = await import('../utility/big-brother-tools.node.js');
     const rawParentContext = task.input.graphContext && typeof task.input.graphContext === 'object'
       ? task.input.graphContext as Record<string, any>
@@ -31,7 +31,7 @@ export function registerEnvironmentToolsWorkHandler(): void {
     const workIdentity = task.durable?.effectId || task.id;
     const isDirectTerminal = task.input.selectedContext?.directUserRequest === true;
     const targetGraph = task.input.graph
-      ?? (await (await import('../../graph-streaming.js')).loadGraphForMode('big-brother-tool', user.username)).graph;
+      ?? (await (await import('../../graph/graph-streaming.js')).loadGraphForMode('big-brother-tool', user.username)).graph;
     const state = await runGraph({
       graph: targetGraph,
       signal: context.signal,

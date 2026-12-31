@@ -1,13 +1,13 @@
 /** Thin credentials-sync transport over the canonical Profile Sync owner. */
 
-import { audit } from '../../audit.js'
+import { audit } from '../../system/audit.js'
 import {
   SyncValidationError,
   applySyncableCredentials,
   getSyncableCredentials,
   isProfileLockedError,
   type SyncableCredentials,
-} from '../../profile-sync.js'
+} from '../../profiles/profile-sync.js'
 import type { UnifiedRequest, UnifiedResponse } from '../types.js'
 
 function requireOwner(req: UnifiedRequest): UnifiedResponse | null {

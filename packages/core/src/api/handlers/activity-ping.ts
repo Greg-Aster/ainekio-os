@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getQueueSystem } from '../../queue/queue-system.js';
 import { getProfileLockReason } from '../profile-lock.js';
 /**

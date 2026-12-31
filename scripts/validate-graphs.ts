@@ -12,7 +12,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateSvelteFlowGraph } from '../packages/core/src/cognitive-graph-schema.js';
+import { validateSvelteFlowGraph } from '../packages/core/src/graph/cognitive-graph-schema.js';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const GRAPHS_DIR = path.join(REPO_ROOT, 'etc', 'cognitive-graphs');

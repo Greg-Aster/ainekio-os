@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 
-import { ROOT } from '../../path-builder.js'
+import { ROOT } from '../../storage/path-builder.js'
 import { buildDreamerMessages, DreamerDreamGeneratorNode } from './dreamer-dream-generator.node.js'
 import { normalizeDreamContinuations } from './dreamer-dream-saver.node.js'
 import {
@@ -104,8 +104,8 @@ test('Dreamer graph has one persistence path and no persona-learning branch', ()
 test('DreamerDreamGeneratorNode forwards cognitiveMode, projects taskBrief cleanly, strips <think>, and blocks HTML refusals', async t => {
   const http = await import('node:http')
   const os = await import('node:os')
-  const { registerProfileStorageConfigGetter } = await import('../../path-builder.js')
-  const { invalidateModelCache } = await import('../../model-resolver.js')
+  const { registerProfileStorageConfigGetter } = await import('../../storage/path-builder.js')
+  const { invalidateModelCache } = await import('../../models/model-resolver.js')
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dreamer-cogmode-'))
   const username = `dreamer-cogmode-${process.pid}`

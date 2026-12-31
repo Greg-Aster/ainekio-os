@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import { acquireLock } from '../locks.js'
+import { acquireLock } from '../system/locks.js'
 import { TerminalProcess } from './process.js'
 import {
   assertNotSymlink,

@@ -108,7 +108,7 @@ test('the agent startup CLI returns failure when a selected boot service cannot 
     'environment-bridge': { id: 'environment-bridge', enabled: true, type: 'manual', startOnSystemBoot: true, agentPath: 'environment-bridge/index.ts' },
   } }))
   const entry = new URL('../packages/cli/src/main.ts', import.meta.url).href
-  const audit = new URL('../packages/core/src/audit.ts', import.meta.url).href
+  const audit = new URL('../packages/core/src/system/audit.ts', import.meta.url).href
   const bus = new URL('../packages/core/src/infrastructure/event-bus/client.ts', import.meta.url).href
   try {
     const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `

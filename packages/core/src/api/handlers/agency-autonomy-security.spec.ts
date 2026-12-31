@@ -22,13 +22,13 @@ fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path
 
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(true);
-const { registerProfileStorageConfigGetter } = await import('../../path-builder.js');
-const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../users.js');
+const { registerProfileStorageConfigGetter } = await import('../../storage/path-builder.js');
+const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../auth/users.js');
 registerProfileStorageConfigGetter(getProfileStorageConfig);
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js');
-const { createSession, deleteSession } = await import('../../sessions.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js');
+const { createSession, deleteSession } = await import('../../auth/sessions.js');
 const { claimWorkCoordinatorOwnership } = await import('../../queue/work-submission.js');
 claimWorkCoordinatorOwnership();
 const { getQueueSystem } = await import('../../queue/queue-system.js');
@@ -63,7 +63,7 @@ const {
   handleActiveOperatorControl,
   handleUpdateActiveOperatorConfig,
 } = await import('./active-operator.js');
-const { curiosityQuestionStore } = await import('../../curiosity-questions.js');
+const { curiosityQuestionStore } = await import('../../curiosity/curiosity-questions.js');
 const { getTicket } = await import('../../help-tickets/index.js');
 const {
   addScratchpadEntryToFolder,

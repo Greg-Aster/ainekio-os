@@ -8,7 +8,7 @@ import {
   profileSyncConfigSummary,
   saveProfileSyncConfig,
   validateProfileSyncConfig,
-} from '../../profile-sync.js'
+} from '../../profiles/profile-sync.js'
 import type { UnifiedRequest, UnifiedResponse } from '../types.js'
 import { successResponse } from '../types.js'
 

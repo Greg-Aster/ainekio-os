@@ -3,8 +3,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 
-import { validateSvelteFlowGraph, type SvelteFlowGraph } from '../../cognitive-graph-schema.js'
-import { findMissingExecutors } from '../../graph-runtime.js'
+import { validateSvelteFlowGraph, type SvelteFlowGraph } from '../../graph/cognitive-graph-schema.js'
+import { findMissingExecutors } from '../../graph/graph-runtime.js'
 import { getNode } from '../index.js'
 
 const root = path.resolve(process.cwd())

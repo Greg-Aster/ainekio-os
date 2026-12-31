@@ -8,11 +8,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { ENCRYPTED_EXTENSION } from '../encryption.js';
-import { isProfileLockedError } from '../profile-sync.js';
-import { storageClient } from '../storage-client.js';
-import { generateId } from '../paths.js';
-import { audit } from '../audit.js';
+import { ENCRYPTED_EXTENSION } from '../security/encryption.js';
+import { isProfileLockedError } from '../profiles/profile-sync.js';
+import { storageClient } from '../storage/storage-client.js';
+import { generateId } from '../storage/paths.js';
+import { audit } from '../system/audit.js';
 import type {
   HelpTicket,
   TicketStatus,

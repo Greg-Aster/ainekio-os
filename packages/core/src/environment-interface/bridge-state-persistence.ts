@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { systemPaths } from '../paths.js';
-import { acquireLock } from '../locks.js';
+import { systemPaths } from '../storage/paths.js';
+import { acquireLock } from '../system/locks.js';
 import type { QueuedTask } from '../queue/types.js';
 import type {
   EnvironmentBridgeState,

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test, { after, mock } from 'node:test'
-const identity = await import('../../identity.js')
+const identity = await import('../../auth/identity.js')
 let persona: any = identity.getDefaultPersonaCore()
 const loadCalls: Array<string | undefined> = []
 const facetCalls: Array<string | undefined> = []
-mock.module('../../identity.js', { namedExports: { ...identity,
+mock.module('../../auth/identity.js', { namedExports: { ...identity,
   loadPersonaWithFacet: (username?: string) => { loadCalls.push(username); return persona },
   getActiveFacet: (username?: string) => { facetCalls.push(username); return persona ? 'default' : 'inactive' },
 } })

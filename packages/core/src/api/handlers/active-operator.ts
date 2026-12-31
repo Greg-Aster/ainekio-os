@@ -7,13 +7,13 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { audit } from '../../audit.js';
-import { isAgentRunning } from '../../agent-monitor-registry.js';
-import { startAgentProcess } from '../../agent-process-runner.js';
+import { audit } from '../../system/audit.js';
+import { isAgentRunning } from '../../agents/agent-monitor-registry.js';
+import { startAgentProcess } from '../../agents/agent-process-runner.js';
 import { getModeController, loadActiveOperatorConfig, updateActiveOperatorConfig } from '../../active-operator/index.js';
 import { getQueueManager } from '../../queue/index.js';
 import type { AutonomyMode } from '../../queue/types.js';
-import { isRobotAutonomyWorkItem, loadRobotOperatorConfig, readRobotOperatorRuntimeState } from '../../robot-operator.js';
+import { isRobotAutonomyWorkItem, loadRobotOperatorConfig, readRobotOperatorRuntimeState } from '../../robot/robot-operator.js';
 import { agencyFailure, agencySuccess, mapAgencyHandlerError, rejectUnknownKeys, requireOwnerAgencyAccess, validatePlainObjectBody } from './agency-access.js';
 import { getProfileLockReason } from '../profile-lock.js';
 

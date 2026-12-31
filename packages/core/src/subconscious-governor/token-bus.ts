@@ -15,28 +15,28 @@ import { loadConfig as loadActiveOperatorConfig } from '../active-operator/state
 import { isOpenDesire, WAITING_DESIRE_STATUSES } from '../agency/lifecycle-policy.js';
 import { getDesireFolderPath, listAllDesires } from '../agency/storage.js';
 import type { Desire } from '../agency/types.js';
-import { getBufferPathForUser, loadBufferForUser } from '../conversation-buffer.js';
+import { getBufferPathForUser, loadBufferForUser } from '../buffers/conversation-buffer.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import type { ExecutionStore } from '../durable-execution/store.js';
 import type { ExecutionObjective } from '../durable-execution/types.js';
-import { ENCRYPTED_EXTENSION } from '../encryption.js';
+import { ENCRYPTED_EXTENSION } from '../security/encryption.js';
 import { currentEnvironmentPerception, type EnvironmentPerception } from '../environment-interface/perception.js';
 import { getEnvironmentPerception, getLatestEnvironmentObservation } from '../environment-interface/store.js';
 import { readFactualQuietHours } from '../environment-interface/tool-loop.js';
 import type { EnvironmentNormalizedBox, EnvironmentObservation } from '../environment-interface/types.js';
-import { getActiveFacet, loadPersonaCore, type PersonaCore } from '../identity.js';
+import { getActiveFacet, loadPersonaCore, type PersonaCore } from '../auth/identity.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
 import type { RobotAutonomyActivityRecord } from '../nodes/robot-operator/autonomy-activity-history.node.js';
 import { readActiveQueueItems } from '../queue/queue-persister.js';
 import type { AutonomyMode, QueuedTask } from '../queue/types.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
-import { readRobotOperatorBodyConnection } from '../robot-operator.js';
-import { isWithinSleepWindow, loadSleepConfig, type SleepConfig } from '../sleep-config.js';
-import { isSleepRuntimeActive } from '../sleep-runtime.js';
-import { resolvePath, storageClient } from '../storage-client.js';
+import { readRobotOperatorBodyConnection } from '../robot/robot-operator.js';
+import { isWithinSleepWindow, loadSleepConfig, type SleepConfig } from '../settings/sleep-config.js';
+import { isSleepRuntimeActive } from '../settings/sleep-runtime.js';
+import { resolvePath, storageClient } from '../storage/storage-client.js';
 import { isImplausibleCompanionAffordanceLabel } from '../types/environment.js';
 import { peekTTSQueue } from '../tts/delivery-queue.js';
-import { getUserByUsername } from '../users.js';
+import { getUserByUsername } from '../auth/users.js';
 import {
   DEFAULT_SOCIAL_GREETING_COOLDOWN_MS, ENVIRONMENT_TRANSITION_WINDOW_MS, type EmbodiedExecutionScope,
   isOperationalStatusInnerEntry, isPersonGreetedRecently, matchesEmbodiedScope,

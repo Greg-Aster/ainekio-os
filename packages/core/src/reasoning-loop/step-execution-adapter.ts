@@ -6,7 +6,7 @@
  * with zero LangGraph Pregel or ExecutionCheckpointer dependencies.
  */
 
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 import type { GraphNodeExecution } from '../durable-execution/graph-contract.js';
 import type { ExecutionStore } from '../durable-execution/store.js';
 import type {
@@ -16,7 +16,7 @@ import type {
   ExecutionTransition,
 } from '../durable-execution/types.js';
 import type { EnvironmentVisualFrame } from '../types/environment.js';
-import type { ObservationHistoryQuery, VisualObservationRecord } from '../visual-observation.js';
+import type { ObservationHistoryQuery, VisualObservationRecord } from '../robot/visual-observation.js';
 
 export class StepWaitSignal {
   readonly isStepWait = true;
@@ -95,7 +95,7 @@ export function createStepCollector(
           return full;
         },
         async callGraph(childGraph: SvelteFlowGraph, childContext: Record<string, any>) {
-          const { runGraph } = await import('../graph-runtime.js');
+          const { runGraph } = await import('../graph/graph-runtime.js');
           return runGraph({
             graph: childGraph,
             context: childContext,

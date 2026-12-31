@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { withUserContext } from '../context.js'
+import { withUserContext } from '../storage/context.js'
 import {
   initializeDesireMetrics,
   initializeScratchpadSummary,

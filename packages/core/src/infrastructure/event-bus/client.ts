@@ -14,7 +14,7 @@ import path from 'node:path';
 import ws from 'ws';
 import type { RawData, WebSocket as WsWebSocket } from 'ws';
 const WebSocketClient = ws;
-import { systemPaths } from '../../path-builder.js';
+import { systemPaths } from '../../storage/path-builder.js';
 import type { MetaHumanEvent, EventSource } from './schema.js';
 import { createEvent } from './schema.js';
 

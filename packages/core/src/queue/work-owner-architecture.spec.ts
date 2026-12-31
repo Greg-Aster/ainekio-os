@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT } from '../paths.js';
+import { ROOT } from '../storage/paths.js';
 
 function source(relativePath: string): string {
   return fs.readFileSync(path.join(ROOT, relativePath), 'utf8');
@@ -96,7 +96,7 @@ assert.ok(
 );
 assert.ok(
   source('packages/core/src/infrastructure/event-bus/client.ts').includes('_socket?.unref?.()')
-    && source('packages/core/src/agent-process-runner.ts').includes('child.stdout')
+    && source('packages/core/src/agents/agent-process-runner.ts').includes('child.stdout')
     && source('packages/cli/src/main.ts').includes('detached: true'),
   'service startup and event-bus observability must not leave a hidden terminal owner',
 );
@@ -175,12 +175,12 @@ assert.ok(
 );
 
 assert.ok(
-  !source('packages/core/src/memory.ts').includes('getQueueSystem().enqueue'),
+  !source('packages/core/src/memory/memory.ts').includes('getQueueSystem().enqueue'),
   'memory producers in CLI and brain processes must not create process-local coordinator ledgers',
 );
 
 assert.ok(
-  source('packages/core/src/memory.ts').includes('submitCoordinatorWork'),
+  source('packages/core/src/memory/memory.ts').includes('submitCoordinatorWork'),
   'memory index work must use the server-owned coordinator handoff',
 );
 
@@ -190,7 +190,7 @@ assert.ok(
   'full vector-index reconciliation must execute behind its canonical coordinator handler',
 );
 
-const vectorIndexSource = source('packages/core/src/vector-index.ts');
+const vectorIndexSource = source('packages/core/src/memory/vector-index.ts');
 assert.ok(
   vectorIndexSource.includes('callEmbeddings')
     && !vectorIndexSource.includes('embedText(')
@@ -214,7 +214,7 @@ for (const indexAdmissionPath of [
 assert.ok(
   !fs.existsSync(path.join(ROOT, 'brain/agents/auto-indexer'))
     && !source('etc/agents.json').includes('auto-indexer')
-    && !source('packages/core/src/agent-catalog-definitions.ts').includes('auto-indexer'),
+    && !source('packages/core/src/agents/agent-catalog-definitions.ts').includes('auto-indexer'),
   'the superseded Auto Indexer agent facade and registration must stay deleted',
 );
 

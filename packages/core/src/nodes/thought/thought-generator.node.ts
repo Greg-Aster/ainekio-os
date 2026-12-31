@@ -1,14 +1,14 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 /**
  * Thought Generator Node
  * Generates a single reasoning step from memory context
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { callLLM } from '../../model-router.js';
-import { loadPersonaCore } from '../../identity.js';
-import { audit } from '../../audit.js';
+import { callLLM } from '../../models/model-router.js';
+import { loadPersonaCore } from '../../auth/identity.js';
+import { audit } from '../../system/audit.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
 const DEFAULT_SYSTEM_PROMPT_TEMPLATE = `You are {{personaName}}, extending a private train of thought.

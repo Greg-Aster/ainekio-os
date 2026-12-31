@@ -1,6 +1,6 @@
-import { MODEL_ROLE_OPTIONS, type ModelRole } from '../../model-roles.js'
+import { MODEL_ROLE_OPTIONS, type ModelRole } from '../../models/model-roles.js'
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { callLLM, type RouterMessage } from '../../model-router.js'
+import { callLLM, type RouterMessage } from '../../models/model-router.js'
 import {
   calculateElapsedDecay,
   DESIRE_SOURCE_WEIGHTS,

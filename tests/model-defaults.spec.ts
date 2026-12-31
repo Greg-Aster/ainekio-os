@@ -11,7 +11,7 @@ import {
   MODEL_ROLES,
   isModelRole,
   validateRegistry,
-} from '../packages/core/src/model-resolver.js'
+} from '../packages/core/src/models/model-resolver.js'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const retiredModelIds = [
@@ -36,11 +36,11 @@ assert.equal(CORE_TRAINING_MODEL, 'unsloth/Qwen4-35B-A3B')
 assert.equal(CORE_FULL_TRAINING_MODEL, 'Qwen/Qwen3.5-4B')
 
 // Verify @metahuman/core/model-defaults stays dependency-free and browser-safe.
-const coreModelDefaultsSource = fs.readFileSync(path.join(ROOT, 'packages/core/src/model-defaults.ts'), 'utf8')
-assert.doesNotMatch(coreModelDefaultsSource, /^\s*import\b/m, 'packages/core/src/model-defaults.ts must remain dependency-free')
-assert.doesNotMatch(coreModelDefaultsSource, /\bexport\b[^;\n]*\bfrom\s+['"]/, 'packages/core/src/model-defaults.ts must not re-export runtime modules')
-assert.doesNotMatch(coreModelDefaultsSource, /\b(?:require|import)\s*\(/, 'packages/core/src/model-defaults.ts must not dynamically load dependencies')
-assert.doesNotMatch(coreModelDefaultsSource, /\b(?:node:|process\.)/, 'packages/core/src/model-defaults.ts must remain browser-safe')
+const coreModelDefaultsSource = fs.readFileSync(path.join(ROOT, 'packages/core/src/models/model-defaults.ts'), 'utf8')
+assert.doesNotMatch(coreModelDefaultsSource, /^\s*import\b/m, 'packages/core/src/models/model-defaults.ts must remain dependency-free')
+assert.doesNotMatch(coreModelDefaultsSource, /\bexport\b[^;\n]*\bfrom\s+['"]/, 'packages/core/src/models/model-defaults.ts must not re-export runtime modules')
+assert.doesNotMatch(coreModelDefaultsSource, /\b(?:require|import)\s*\(/, 'packages/core/src/models/model-defaults.ts must not dynamically load dependencies')
+assert.doesNotMatch(coreModelDefaultsSource, /\b(?:node:|process\.)/, 'packages/core/src/models/model-defaults.ts must remain browser-safe')
 
 for (const relativeRoot of [
   'etc',

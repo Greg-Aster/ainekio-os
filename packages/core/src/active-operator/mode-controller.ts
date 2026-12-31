@@ -7,7 +7,7 @@
 
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
-import { audit } from '../audit.js';
+import { audit } from '../system/audit.js';
 import { reconcileTerminatedExecutionWork } from '../durable-execution/coordinator-outbox.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import {
@@ -20,10 +20,10 @@ import {
   isAutonomousExecution,
   isRobotAutonomyWorkItem,
   readRobotOperatorRuntimeState,
-} from '../robot-operator.js';
-import { getCurrentlyActiveUser } from '../sessions.js';
-import { resolvePath } from '../storage-client.js';
-import { readLastActiveUsername } from '../system-activity.js';
+} from '../robot/robot-operator.js';
+import { getCurrentlyActiveUser } from '../auth/sessions.js';
+import { resolvePath } from '../storage/storage-client.js';
+import { readLastActiveUsername } from '../system/system-activity.js';
 import { loadConfig, saveConfig } from './state-persister.js';
 
 function taskExecutionIds(task: QueuedTask): string[] {

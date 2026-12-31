@@ -348,7 +348,7 @@ export class ExecutionCheckpointer extends SqliteSaver {
     })
     for (const raw of rawHeads) {
       const values = await reviveJsonPlus(raw, baseLoads)
-      for (const [, node] of (values.nodeEntries ?? []) as Array<[string, import('../graph-executor.js').NodeExecutionState]>) {
+      for (const [, node] of (values.nodeEntries ?? []) as Array<[string, import('../graph/graph-executor.js').NodeExecutionState]>) {
         if (!['environment_active_task_step', 'environment_active_task_wait'].includes(node.definition?.type ?? '') || !node.outputs?.state) continue
         candidates.push({
           at: node.endTime ?? node.startTime ?? 0,
@@ -422,14 +422,14 @@ export class ExecutionCheckpointer extends SqliteSaver {
     const rows = this.store.db.prepare('SELECT invocation_id, definition FROM execution_graphs WHERE execution_id = ?')
       .all(effect.executionId) as Array<{ invocation_id: string; definition: string }>
     const results = []
-    const { getGraphOutput } = await import('../graph-executor.js')
+    const { getGraphOutput } = await import('../graph/graph-executor.js')
     for (const row of rows) {
       if (!row.invocation_id.startsWith(prefix) || !/^\d+$/.test(row.invocation_id.slice(prefix.length))) continue
       const reader = new ExecutionCheckpointer(this.store, this.lease, undefined, row.invocation_id)
       const saved = await reader.getTuple({ configurable: { thread_id: effect.executionId } })
       if (!saved) continue // The process can fail before its first graph checkpoint.
       const values = saved.checkpoint.channel_values
-      const nodes = new Map((values.nodeEntries ?? []) as Array<[string, import('../graph-executor.js').NodeExecutionState]>)
+      const nodes = new Map((values.nodeEntries ?? []) as Array<[string, import('../graph/graph-executor.js').NodeExecutionState]>)
       const failed = [...nodes.values()].find(node => node.status === 'failed')
       const unfinished = !Array.isArray(values.queue) || values.queue.length > 0
       const status = failed ? 'failed' : unfinished

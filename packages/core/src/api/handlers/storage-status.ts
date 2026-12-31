@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { storageClient } from '../../storage-client.js';
+import { storageClient } from '../../storage/storage-client.js';
 
 /**
  * GET /api/storage-status - Get storage paths and status

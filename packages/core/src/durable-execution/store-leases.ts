@@ -3,7 +3,7 @@
 import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import type { Priority } from '../queue/types.js'
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js'
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js'
 import {
   ExecutionBusyError,
   ExecutionCancelledError,

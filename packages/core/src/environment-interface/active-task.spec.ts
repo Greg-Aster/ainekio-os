@@ -14,7 +14,7 @@ process.env.METAHUMAN_ROOT = root
 const nativeFetch = globalThis.fetch
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
 const calls: any[] = []
 const replies: any[] = []
@@ -51,16 +51,16 @@ const { getQueueManager } = await import('../queue/unified-queue-manager.js')
 const { ExecutionEngine } = await import('../queue/execution-engine.js')
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js')
 const { openExecutionStore } = await import('../durable-execution/storage.js')
-const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js')
-const { getProfilePaths } = await import('../path-builder.js')
-const { withUserContext } = await import('../context.js')
-const { createDefaultPersonaFacetConfig } = await import('../persona-facets.js')
+const { validateSvelteFlowGraph } = await import('../graph/cognitive-graph-schema.js')
+const { getProfilePaths } = await import('../storage/path-builder.js')
+const { withUserContext } = await import('../storage/context.js')
+const { createDefaultPersonaFacetConfig } = await import('../persona/persona-facets.js')
 const { validateEnvironmentSelectorOutput } = await import('./task-selection.js')
 const { identifyActiveTaskImage, normalizeLocomotionGoal, evaluateLocomotionGoal, trackLocomotionProgress } = await import('./active-task.js')
 const manager = getQueueManager()
 const engine = new ExecutionEngine({}, manager)
 const username = 'active-task-fixture'
-const { createUser } = await import('../users.js')
+const { createUser } = await import('../auth/users.js')
 createUser(username, 'fixture-only-password', 'owner')
 const profile = getProfilePaths(username)
 fs.mkdirSync(profile.etc, { recursive: true })
@@ -108,7 +108,7 @@ globalThis.fetch = async (url, options) => {
   }
   return nativeFetch(url, options)
 }
-const { saveRemoteServerCredentials } = await import('../llm-config.js')
+const { saveRemoteServerCredentials } = await import('../models/llm-config.js')
 saveRemoteServerCredentials(username, serverUrl, 'fixture-session')
 const remoteProvider = provider.callProvider
 const roles = { psychotherapist: 'fixture', planner: 'fixture', autonomy: 'fixture', orchestrator: 'fixture', environmentActionSelector: 'fixture', persona: 'fixture', environmentVision: 'remote-vision' }
@@ -286,7 +286,7 @@ test('simple chat completes in one direct model call without physical work and r
       assert.equal(completed.status, 'completed', completed.error?.stack)
       assert.equal(f.received.length, 0)
       assert.equal(calls.length, before + 1, 'Only reasoning-model executes directly for simple chat')
-      const { loadBufferForUser } = await import('../conversation-buffer.js')
+      const { loadBufferForUser } = await import('../buffers/conversation-buffer.js')
       const delivered = () => loadBufferForUser(username, 'conversation').messages.filter(item => item.role === 'assistant' && item.content === 'Hello there!')
       assert.equal(delivered().length, 1)
       await f.run(completed.executionId)
@@ -346,7 +346,7 @@ test('turn then dance executes via native control_posture_or_expression tool cal
       f.complete(dance)
       assert.equal((await f.run(started.executionId)).status, 'completed')
       assert.equal(calls.length, before + 2)
-      const { loadRobotStatus } = await import('../robot-status.js')
+      const { loadRobotStatus } = await import('../robot/robot-status.js')
       const status = loadRobotStatus(username)!
       assert.equal(status.lastAction?.actionId, dance.id)
       assert.equal(status.lastAction?.description, 'dance')
@@ -368,7 +368,7 @@ test('direct native reasoning loop handles visual lookup directly without pre-tr
       const finished = await f.run(undefined, { userMessage: 'Look around and find my keys' })
       assert.equal(finished.status, 'completed', finished.error?.stack)
       assert.equal(calls.length, before + 1, 'Direct entry into reasoning-model without fast-triage or fast-one-shot')
-      const { loadBufferForUser } = await import('../conversation-buffer.js')
+      const { loadBufferForUser } = await import('../buffers/conversation-buffer.js')
       assert.ok(loadBufferForUser(username, 'conversation').messages.some(m => m.content === 'Handled directly.'))
     } finally { f.unsubscribe() }
   })
@@ -641,7 +641,7 @@ test('trackLocomotionProgress flags zero-progress stalls cleanly at 3.5s (4 cons
 
 test('Conversation Image Output attaches candidate and confirmed exact-frame observations, serves binary frames, and turns off cleanly when removed from graph', async () => {
   await withUserContext({ username, userId: username, role: 'owner' }, async () => {
-    const { loadBufferForUser, getBufferPathForUser } = await import('../conversation-buffer.js')
+    const { loadBufferForUser, getBufferPathForUser } = await import('../buffers/conversation-buffer.js')
     const { routeRequest } = await import('../api/index.js')
     const f = fixture('image-out-body')
     try {

@@ -44,11 +44,11 @@ import {
   type EnvironmentObservation,
   resolveBodyEventGraph,
 } from '../../environment-interface/index.js';
-import { submitRobotBridgeRecord } from '../../buffer-admission.js';
+import { submitRobotBridgeRecord } from '../../buffers/buffer-admission.js';
 import { isInnerMonologueSpeechAction } from '../../nodes/output/robot-buffer.node.js';
-import { audit } from '../../audit.js';
-import { getCurrentlyActiveUser } from '../../sessions.js';
-import { isAutonomousExecution, isRobotAutonomyWorkItem } from '../../robot-operator.js';
+import { audit } from '../../system/audit.js';
+import { getCurrentlyActiveUser } from '../../auth/sessions.js';
+import { isAutonomousExecution, isRobotAutonomyWorkItem } from '../../robot/robot-operator.js';
 import { openExecutionStore } from '../../durable-execution/storage.js';
 import { relayExecutionOutbox } from '../../durable-execution/coordinator-outbox.js';
 import { ExecutionConflictError } from '../../durable-execution/types.js';
@@ -61,7 +61,7 @@ import {
 import { getQueueManager } from '../../queue/index.js';
 import { getQueueSystem } from '../../queue/queue-system.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
-import { storageClient } from '../../storage-client.js';
+import { storageClient } from '../../storage/storage-client.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 const STREAM_HEARTBEAT_MS = 15_000;

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
-import { systemPaths } from '../paths.js';
-import { isProfileLockedError } from '../profile-sync.js';
-import { resolvePath } from '../storage-client.js';
+import { systemPaths } from '../storage/paths.js';
+import { isProfileLockedError } from '../profiles/profile-sync.js';
+import { resolvePath } from '../storage/storage-client.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import { ExecutionStore, contentHash } from '../durable-execution/store.js';
 import type { NewExecutionEvent } from '../durable-execution/types.js';

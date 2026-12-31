@@ -6,16 +6,16 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { badRequestResponse, errorResponse, forbiddenResponse, successResponse, unauthorizedResponse } from '../types.js';
-import { withUserContext } from '../../context.js';
-import { CognitiveModeLockedError, applyModeDefaults, listCognitiveModes, loadCognitiveMode, saveCognitiveMode, type CognitiveModeId } from '../../cognitive-mode.js';
-import { getModeDisabledReason, isModeAllowed } from '../../env-config.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
-import { getMappedTrustLevel, loadTrustCoupling } from '../../trust-coupling.js';
-import { setTrustLevel } from '../../identity.js';
-import { checkHttpTrustMutationAllowed } from '../../trust-guard.js';
-import { audit } from '../../audit.js';
-import { startAssignedModelServices } from '../../llm-backend.js';
+import { withUserContext } from '../../storage/context.js';
+import { CognitiveModeLockedError, applyModeDefaults, listCognitiveModes, loadCognitiveMode, saveCognitiveMode, type CognitiveModeId } from '../../graph/cognitive-mode.js';
+import { getModeDisabledReason, isModeAllowed } from '../../settings/env-config.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { storageClient } from '../../storage/storage-client.js';
+import { getMappedTrustLevel, loadTrustCoupling } from '../../security/trust-coupling.js';
+import { setTrustLevel } from '../../auth/identity.js';
+import { checkHttpTrustMutationAllowed } from '../../security/trust-guard.js';
+import { audit } from '../../system/audit.js';
+import { startAssignedModelServices } from '../../models/llm-backend.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 function requireAuthenticatedUsername(req: UnifiedRequest, message: string): string | UnifiedResponse {

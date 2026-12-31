@@ -1,10 +1,10 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { withUserContext } from '../../context.js';
-import { assertProfileMemoryAvailable } from '../../locks.js';
-import { storageClient } from '../../storage-client.js';
+import { withUserContext } from '../../storage/context.js';
+import { assertProfileMemoryAvailable } from '../../system/locks.js';
+import { storageClient } from '../../storage/storage-client.js';
 import { extractPersonaFromTranscript, type ChatMessage } from '../../persona/extractor.js';
 import { applyPersonaDraft } from '../../persona/merger.js';
-import { captureEvent } from '../../memory.js';
+import { captureEvent } from '../../memory/memory.js';
 
 function isValidMessage(value: unknown): value is ChatMessage {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;

@@ -40,13 +40,13 @@ function fixture(respond: (call: Call) => Promise<Response> | Response) {
 test('a single-field UI save reaches the canonical profile owner without rewriting other saved settings', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-chat-settings-'));
   process.env.METAHUMAN_ROOT = root;
-  const { ROOT, registerProfileStorageConfigGetter } = await import('../packages/core/src/path-builder.js');
+  const { ROOT, registerProfileStorageConfigGetter } = await import('../packages/core/src/storage/path-builder.js');
   assert.equal(ROOT, root);
   const { eventBus } = await import('../packages/core/src/infrastructure/event-bus/client.js');
   eventBus.disconnect();
-  const { setAuditEnabled } = await import('../packages/core/src/audit.js');
+  const { setAuditEnabled } = await import('../packages/core/src/system/audit.js');
   setAuditEnabled(false);
-  const { withUserContext } = await import('../packages/core/src/context.js');
+  const { withUserContext } = await import('../packages/core/src/storage/context.js');
   const handlers = await import('../packages/core/src/api/handlers/chat-settings.js');
   const username = 'chat-settings-fixture';
   const profile = path.join(root, 'profiles', username);

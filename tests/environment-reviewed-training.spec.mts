@@ -22,7 +22,7 @@ const {
   refreshEnvironmentTrainingBank,
   reviewEnvironmentTrainingCandidate,
   exportReviewedEnvironmentTraining,
-} = await import('../packages/core/src/environment-training-bank.js')
+} = await import('../packages/core/src/training/environment-training-bank.js')
 const { DEVELOPMENT_CASES, EVALUATION_CASES, buildDevelopmentRecords } = await import('../brain/training/environment-action-selector/generate-training-data.js')
 const { main } = await import('../brain/training/environment-action-selector/train.js')
 

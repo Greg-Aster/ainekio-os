@@ -5,16 +5,16 @@
 
 import fs from 'node:fs';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import type { PersonaCore } from '../../identity.js';
-import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
-import { storageClient } from '../../storage-client.js';
+import type { PersonaCore } from '../../auth/identity.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona/persona-lora-lifecycle.js';
+import { storageClient } from '../../storage/storage-client.js';
 import {
   getActivePersonaGoals,
   getStandingPersonaGoals,
   getPersonaBackground,
   getPersonaTraitDescriptions,
   getPersonaValueDescriptions,
-} from '../../persona-summary.js';
+} from '../../persona/persona-summary.js';
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null;

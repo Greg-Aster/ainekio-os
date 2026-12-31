@@ -1,4 +1,4 @@
-import { getUserContext } from '../../context.js'
+import { getUserContext } from '../../storage/context.js'
 import { graphContextSnapshot } from '../../durable-execution/graph-contract.js'
 import {
   systemCodeReviewAuthorization,
@@ -6,8 +6,8 @@ import {
   withDisposableCodeReviewWorktree,
   type CodeReviewVerificationGate,
 } from '../../help-tickets/code-review.js'
-import { ROOT } from '../../path-builder.js'
-import { getUserByUsername, listUsers } from '../../users.js'
+import { ROOT } from '../../storage/path-builder.js'
+import { getUserByUsername, listUsers } from '../../auth/users.js'
 import { defineNode } from '../types.js'
 import { executeBigBrotherTool } from '../../terminal/client.js'
 import { bigBrotherToolRequestSchema, bigBrotherToolExecutionSchema } from './big-brother-tools.schema.js'
@@ -111,7 +111,7 @@ export const bigBrotherToolRequestNode = defineNode({
     if (!context.graphExecution) {
       throw new Error('Big Brother tool request requires durable graph execution context')
     }
-    const { loadGraphForMode } = await import('../../graph-streaming.js')
+    const { loadGraphForMode } = await import('../../graph/graph-streaming.js')
     const loaded = await loadGraphForMode('big-brother-tool', username)
     context.abortSignal?.throwIfAborted()
     const requestedAt = new Date().toISOString()

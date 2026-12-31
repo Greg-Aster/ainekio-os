@@ -14,7 +14,7 @@ import type { NodeDefinition, NodeSchema, NodeExecutor } from './types.js';
 import { extractSchema, isNodeDefinition, materializeNodeProperties } from './types.js';
 import { registerNodeContractResolver } from '../durable-execution/runtime-hooks.js';
 import { registerEnvironmentToolsWorkHandler } from './environment/work-handlers.js';
-import { validateSvelteFlowGraph } from '../cognitive-graph-schema.js';
+import { validateSvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 
 // Re-export types
 export * from './types.js';

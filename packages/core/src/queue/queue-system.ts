@@ -1,4 +1,4 @@
-import { readRecordedCognitiveMode } from '../cognitive-mode.js';
+import { readRecordedCognitiveMode } from '../graph/cognitive-mode.js';
 /**
  * Work coordinator lifecycle facade.
  */
@@ -21,8 +21,8 @@ import type {
   QueuedTask,
   TaskInput,
 } from './types.js';
-import { systemPaths } from '../path-builder.js';
-import { audit } from '../audit.js';
+import { systemPaths } from '../storage/path-builder.js';
+import { audit } from '../system/audit.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
 import {
   auditRecovery,
@@ -43,15 +43,15 @@ import {
   relayExecutionOutbox,
 } from '../durable-execution/coordinator-outbox.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
-import { resolvePath } from '../storage-client.js';
-import { getAuthenticatedRuntimeId, getCurrentlyActiveUser } from '../sessions.js';
+import { resolvePath } from '../storage/storage-client.js';
+import { getAuthenticatedRuntimeId, getCurrentlyActiveUser } from '../auth/sessions.js';
 import { agentHandlerId, agentTaskType } from './agent-work-catalog.js';
 import {
   readSleepRuntimeState,
   reconcileSleepRuntime,
   wakeSleepSession,
-} from '../sleep-runtime.js';
-import { isAutonomousExecution, isRobotAutonomyWorkItem } from '../robot-operator.js';
+} from '../settings/sleep-runtime.js';
+import { isAutonomousExecution, isRobotAutonomyWorkItem } from '../robot/robot-operator.js';
 
 interface QueueSystemConfig {
   enabled: boolean;

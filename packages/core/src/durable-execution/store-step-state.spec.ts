@@ -480,7 +480,7 @@ test('projectedTasks recognizes execution_kind reasoning_turn alongside embodied
 })
 
 test('supersedeActiveEnvironmentExecutionsInQueue matches direct execution_kind reasoning_turn without legacy nodeVersions', async () => {
-  const { registerProfileStorageConfigGetter } = await import('../path-builder.js')
+  const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js')
   const { openExecutionStore } = await import('./storage.js')
   const { getQueueManager } = await import('../queue/index.js')
   const { supersedeActiveEnvironmentExecutionsInQueue } = await import('../queue/queue-system.js')

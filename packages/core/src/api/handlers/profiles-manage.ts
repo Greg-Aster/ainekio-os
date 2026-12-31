@@ -7,12 +7,12 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { getUserByUsername, createUser, deleteUser, hasOwner, isReservedUsername, listVisibleProfiles } from '../../users.js';
-import { profileExists, copyPersonaToGuest, deleteProfileComplete, initializeProfile, createMutantSuperIntelligence } from '../../profile.js';
-import { generateRecoveryCodes, saveRecoveryCodes } from '../../recovery-codes.js';
-import { audit } from '../../audit.js';
-import { updateSessionMetadata } from '../../sessions.js';
-import { ROOT } from '../../paths.js';
+import { getUserByUsername, createUser, deleteUser, hasOwner, isReservedUsername, listVisibleProfiles } from '../../auth/users.js';
+import { profileExists, copyPersonaToGuest, deleteProfileComplete, initializeProfile, createMutantSuperIntelligence } from '../../profiles/profile.js';
+import { generateRecoveryCodes, saveRecoveryCodes } from '../../security/recovery-codes.js';
+import { audit } from '../../system/audit.js';
+import { updateSessionMetadata } from '../../auth/sessions.js';
+import { ROOT } from '../../storage/paths.js';
 import path from 'node:path';
 import fs from 'fs-extra';
 

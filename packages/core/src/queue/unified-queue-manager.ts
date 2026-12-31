@@ -6,7 +6,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { agentHandlerId } from './agent-work-catalog.js';
-import { assertProfileMemoryAvailable } from '../locks.js';
+import { assertProfileMemoryAvailable } from '../system/locks.js';
 import { canonicalJSON } from '../durable-execution/store.js';
 import { decryptLockedTask, recoveredTaskCancellationReason } from './queue-persister.js';
 import { getTTSQueueState } from '../tts/delivery-queue.js';

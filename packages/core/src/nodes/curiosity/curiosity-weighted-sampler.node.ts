@@ -1,6 +1,6 @@
 /** Curiosity graph adapter for the canonical bounded memory sampler. */
 
-import { sampleCuriosityMemories } from '../../curiosity-memory-sampling.js';
+import { sampleCuriosityMemories } from '../../curiosity/curiosity-memory-sampling.js';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 
 function positiveNumber(value: unknown, fallback: number, label: string, maximum: number): number {

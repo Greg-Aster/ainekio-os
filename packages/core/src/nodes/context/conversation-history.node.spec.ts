@@ -5,10 +5,10 @@ const conversation: Array<Record<string, any>> = [{ role: 'user', content: 'Cont
 const inner = [{ role: 'assistant', content: 'An earlier private reflection.', timestamp: '2026-10-10T01:30:00Z' }]
 const reads: string[] = []
 let failMode: string | null = null
-mock.module(new URL('../../chat-settings.ts', import.meta.url).href, {
+mock.module(new URL('../../settings/chat-settings.ts', import.meta.url).href, {
   namedExports: { loadChatSettingsForUser: () => ({ unifiedConsciousness: true }) },
 })
-mock.module(new URL('../../conversation-buffer.ts', import.meta.url).href, {
+mock.module(new URL('../../buffers/conversation-buffer.ts', import.meta.url).href, {
   namedExports: { loadBufferForUser: (_username: string, mode: string) => {
     reads.push(mode)
     if (failMode === mode) {
@@ -191,7 +191,7 @@ test('conversation mode excludes direct terminal entries and replies while retai
       { role: 'assistant', content: 'Doing great!', timestamp: '2' },
       {
         role: 'user',
-        content: 'Audit packages/core/src/graph-executor.ts for bugs',
+        content: 'Audit packages/core/src/graph/graph-executor.ts for bugs',
         timestamp: '3',
         meta: {
           source: 'big-brother-tools',

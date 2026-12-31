@@ -44,11 +44,11 @@ fs.writeFileSync(path.join(root, 'etc', 'tool-executor.json'), JSON.stringify({
   },
 }))
 
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
-const { createUser } = await import('../users.js')
-const { loadDecisionRules, setTrustLevel } = await import('../identity.js')
-const { loadTrustCoupling, saveTrustCoupling } = await import('../trust-coupling.js')
+const { createUser } = await import('../auth/users.js')
+const { loadDecisionRules, setTrustLevel } = await import('../auth/identity.js')
+const { loadTrustCoupling, saveTrustCoupling } = await import('../security/trust-coupling.js')
 const { handleGetTrust, handleSetTrust } = await import('../api/handlers/trust.js')
 const { handleSetTrustCoupling } = await import('../api/handlers/trust-coupling.js')
 const { handleTerminalMessage } = await import('../api/handlers/terminal.js')

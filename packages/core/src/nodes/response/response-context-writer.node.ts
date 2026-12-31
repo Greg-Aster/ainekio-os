@@ -24,7 +24,7 @@ import { defineNode, type NodeDefinition } from '../types.js';
 import {
   appendExchangeToResponseBuffer,
   type ResponseBuffer,
-} from '../../response-buffer.js';
+} from '../../buffers/response-buffer.js';
 
 export const ResponseContextWriterNode: NodeDefinition = defineNode({
   id: 'response_context_writer',

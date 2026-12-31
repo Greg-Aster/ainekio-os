@@ -6,9 +6,9 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { audit } from '../../audit.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { loadRunpodConfig } from '../../runpod-config.js';
+import { audit } from '../../system/audit.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { loadRunpodConfig } from '../../training/runpod-config.js';
 import {
   hasPrototypePollutionKeys,
   isPlainObject,

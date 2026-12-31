@@ -94,12 +94,12 @@ test('upgrading old question waits retains evidence and does not retire outstand
 
 
 test('durable graph cleanup detaches queue ownership and closes storage after release failures', async () => {
-  const { registerProfileStorageConfigGetter } = await import('../path-builder.js')
-  const { DEFAULT_GRAPH_SCHEDULER } = await import('../cognitive-graph-schema.js')
+  const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js')
+  const { DEFAULT_GRAPH_SCHEDULER } = await import('../graph/cognitive-graph-schema.js')
   const { withGraphWork, runDurableGraph } = await import('./runtime.js')
   const { UnifiedQueueManager } = await import('../queue/unified-queue-manager.js')
   const { eventBus } = await import('../infrastructure/event-bus/client.js')
-  const { setAuditEnabled } = await import('../audit.js')
+  const { setAuditEnabled } = await import('../system/audit.js')
   eventBus.disconnect(); setAuditEnabled(false)
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-finalize-'))
   registerProfileStorageConfigGetter(username => {

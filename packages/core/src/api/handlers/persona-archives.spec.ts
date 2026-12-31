@@ -4,11 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { setAuditEnabled } from '../../audit.js'
-import { initializeEncryption, lockProfile } from '../../encryption.js'
-import { archivePersonaCore, getDefaultPersonaCore, savePersonaCore } from '../../identity.js'
-import { registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js'
-import { getProfileStorageConfig } from '../../users.js'
+import { setAuditEnabled } from '../../system/audit.js'
+import { initializeEncryption, lockProfile } from '../../security/encryption.js'
+import { archivePersonaCore, getDefaultPersonaCore, savePersonaCore } from '../../auth/identity.js'
+import { registerProfileStorageConfigGetter, systemPaths } from '../../storage/path-builder.js'
+import { getProfileStorageConfig } from '../../auth/users.js'
 import {
   handleListPersonaArchives,
   handlePersonaArchiveAction,

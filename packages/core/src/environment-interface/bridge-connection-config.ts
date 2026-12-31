@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { withLock } from '../locks.js';
-import { systemPaths } from '../paths.js';
+import { withLock } from '../system/locks.js';
+import { systemPaths } from '../storage/paths.js';
 
 export const DEFAULT_LOCAL_BRIDGE_ADAPTER_URL = 'ws://127.0.0.1:8790/environment';
 export const DEFAULT_BRIDGE_MDNS_SERVICE = '_ainekio._tcp';

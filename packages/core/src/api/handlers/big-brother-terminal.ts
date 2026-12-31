@@ -1,8 +1,8 @@
 import { getBigBrotherSessionState, stopBigBrotherSession } from '../../terminal/client.js'
-import { loadFreshOperatorConfig } from '../../config.js'
-import { storageClient } from '../../storage-client.js'
+import { loadFreshOperatorConfig } from '../../settings/config.js'
+import { storageClient } from '../../storage/storage-client.js'
 import type { UnifiedHandler } from '../types.js'
-import { audit } from '../../audit.js'
+import { audit } from '../../system/audit.js'
 
 export const handleBigBrotherStatus: UnifiedHandler = async req => {
   if (!req?.user?.isAuthenticated) {

@@ -1,19 +1,19 @@
-import { audit } from '../audit.js';
+import { audit } from '../system/audit.js';
 import {
   submitInnerReflection,
   submitSystemEvent,
-} from '../buffer-admission.js';
+} from '../buffers/buffer-admission.js';
 import {
   cognitiveGraphPath,
   loadGraphFile,
   requireGraphNodeOutput,
   runGraph,
-} from '../graph-runtime.js';
+} from '../graph/graph-runtime.js';
 import {
   validateDesireCheckinEvaluation,
   type DesireCheckinEvaluation,
 } from '../nodes/agency/desire-checkin-evaluator.node.js';
-import { getUserContext } from '../context.js';
+import { getUserContext } from '../storage/context.js';
 import { assertAgencyOwner } from './config.js';
 import {
   advanceDesireMilestone,

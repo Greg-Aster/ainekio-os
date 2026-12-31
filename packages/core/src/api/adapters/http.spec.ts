@@ -7,10 +7,10 @@ import { after, test } from 'node:test'
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-http-adapter-'))
 process.env.METAHUMAN_ROOT = root
 
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
-const { createUser, updateUserMetadata } = await import('../../users.js')
-const { initializeEncryption, lockProfile } = await import('../../encryption.js')
+const { createUser, updateUserMetadata } = await import('../../auth/users.js')
+const { initializeEncryption, lockProfile } = await import('../../security/encryption.js')
 const { buildUnifiedRequest, handleHttpRequest } = await import('./http.js')
 
 setAuditEnabled(false)
@@ -84,7 +84,7 @@ test('http adapter preserves response.error alongside plain-object response.data
 })
 
 test('http adapter forwards binaryStream responses without buffering into body', async () => {
-  const { systemPaths } = await import('../../path-builder.js')
+  const { systemPaths } = await import('../../storage/path-builder.js')
   const originalReleases = systemPaths.mobileReleases
   const releaseDir = path.join(root, 'out', 'releases', 'mobile')
   fs.mkdirSync(releaseDir, { recursive: true })

@@ -1,7 +1,7 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { readLoggingConfig, updateLoggingConfig, type LoggingConfig } from '../../logger.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { readLoggingConfig, updateLoggingConfig, type LoggingConfig } from '../../system/logger.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 type LogLevel = LoggingConfig['level'];

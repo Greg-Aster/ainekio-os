@@ -47,7 +47,7 @@ export function compiledAgents(repoRoot) {
           return `import.meta.ROLLUP_FILE_URL_${entries.get(source)}`;
         };
         const urls = new Map();
-        urls.set('$bootstrap', emit(path.join(repoRoot, 'packages/core/src/agent-bootstrap.ts'), 'bootstrap'));
+        urls.set('$bootstrap', emit(path.join(repoRoot, 'packages/core/src/agents/agent-bootstrap.ts'), 'bootstrap'));
         for (const [id, definition] of Object.entries(AGENT_CATALOG_DEFINITIONS)) {
           const source = resolveAgentExecutablePath(id);
           if (!source) continue;
@@ -58,13 +58,13 @@ export function compiledAgents(repoRoot) {
         executables = `{${[...urls].map(([id, url]) => `${JSON.stringify(id)}:${url}`).join(',')}}`;
       },
       transform(code, id) {
-        if (!serverBuild || id !== path.join(repoRoot, 'packages/core/src/agent-executable-resolver.ts')) return;
+        if (!serverBuild || id !== path.join(repoRoot, 'packages/core/src/agents/agent-executable-resolver.ts')) return;
         return { code: code.replaceAll('__METAHUMAN_AGENT_EXECUTABLES__', executables), map: null };
       },
       generateBundle(_options, bundle) {
         if (!serverBuild) return;
         const agentsRoot = `${path.join(repoRoot, 'brain/agents')}${path.sep}`;
-        const bootstrapSource = path.join(repoRoot, 'packages/core/src/agent-bootstrap.ts');
+        const bootstrapSource = path.join(repoRoot, 'packages/core/src/agents/agent-bootstrap.ts');
         const isAgentModuleId = (rawId) => {
           const cleanId = rawId.split('?', 1)[0];
           const resolvedId = path.isAbsolute(cleanId) ? cleanId : path.resolve(repoRoot, cleanId);

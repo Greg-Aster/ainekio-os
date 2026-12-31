@@ -44,18 +44,18 @@ fs.writeFileSync(
   defaultControllerGraph,
 );
 
-const { ROOT, registerProfileStorageConfigGetter } = await import('../../path-builder.js');
+const { ROOT, registerProfileStorageConfigGetter } = await import('../../storage/path-builder.js');
 assert.equal(ROOT, root);
 registerProfileStorageConfigGetter(username => ({ path: path.join(root, 'profiles', username), type: 'internal' }));
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
 const { claimWorkCoordinatorOwnership } = await import('../../queue/work-submission.js');
 claimWorkCoordinatorOwnership();
 
-const registry = await import('../../agent-monitor-registry.js');
-const runner = await import('../../agent-process-runner.js');
+const registry = await import('../../agents/agent-monitor-registry.js');
+const runner = await import('../../agents/agent-process-runner.js');
 
 let running = false;
 const startCalls: Array<{ agent: string; options: unknown }> = [];
@@ -66,14 +66,14 @@ let startResult: Awaited<ReturnType<typeof runner.startAgentProcess>> = {
   pid: 424242,
 };
 
-const registryMock = mock.module('../../agent-monitor-registry.js', {
+const registryMock = mock.module('../../agents/agent-monitor-registry.js', {
   namedExports: {
     ...registry,
     isAgentRunning: (name: string) => name === 'robot-operator' && running,
   },
 });
 
-const runnerMock = mock.module('../../agent-process-runner.js', {
+const runnerMock = mock.module('../../agents/agent-process-runner.js', {
   namedExports: {
     ...runner,
     startAgentProcess: async (agent: string, options: unknown) => {

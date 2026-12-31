@@ -3,20 +3,20 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test, { after, mock } from 'node:test'
-import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js'
+import type { SvelteFlowGraph } from '../../graph/cognitive-graph-schema.js'
 
 const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'environment-request-routing-'))
 process.env.METAHUMAN_ROOT = isolatedRoot
 globalThis.fetch = async () => { throw new Error('Network access is forbidden in routing tests') }
 
-const router = await import('../../model-router.js')
+const router = await import('../../models/model-router.js')
 const calls: any[] = []
 let triageResult: Record<string, any> = { route: 'simple_chat', needsMemory: false, needsToolUse: false }
 let oneShotResult: any = { program: null, taskDecision: null }
 let reasoningTurns: Array<Record<string, any>> = []
 let reasoningIndex = 0
 
-mock.module('../../model-router.js', {
+mock.module('../../models/model-router.js', {
   namedExports: {
     ...router,
     callLLM: async (options: any) => {
@@ -46,7 +46,7 @@ mock.module('../../model-router.js', {
 })
 
 const { OrchestratorLLMNode, SLIM_TRIAGE_SYSTEM_HEADER, SLIM_TRIAGE_JSON_SCHEMA } = await import('../../nodes/llm/orchestrator-llm.node.js')
-const { executeGraph } = await import('../../graph-executor.js')
+const { executeGraph } = await import('../../graph/graph-executor.js')
 const { nodeExecutors } = await import('../../nodes/index.js')
 const { ExecutionStore } = await import('../../durable-execution/store.js')
 const { executionDefinition } = await import('../../durable-execution/graph-contract.js')

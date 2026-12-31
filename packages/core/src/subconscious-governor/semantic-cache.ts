@@ -6,7 +6,7 @@
  * embeddings through the canonical `callEmbeddings` router (`../model-router.js`).
  */
 
-import { callEmbeddings } from '../model-router.js';
+import { callEmbeddings } from '../models/model-router.js';
 import { hashSemanticText1024, SEMANTIC_EMBED_DIM } from './types.js';
 
 export type SemanticEmbeddingSource = 'embedder' | 'hash_fallback';

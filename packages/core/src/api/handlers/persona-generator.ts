@@ -1,8 +1,8 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { storageClient } from '../../storage-client.js';
-import { audit } from '../../audit.js';
-import { assertProfileMemoryAvailable } from '../../locks.js';
-import { captureEvent } from '../../memory.js';
+import { storageClient } from '../../storage/storage-client.js';
+import { audit } from '../../system/audit.js';
+import { assertProfileMemoryAvailable } from '../../system/locks.js';
+import { captureEvent } from '../../memory/memory.js';
 import {
   startSession,
   addQuestion,
@@ -41,7 +41,7 @@ import {
   getDefaultPersonaCore,
   loadPersonaCore,
   savePersonaCore,
-} from '../../identity.js';
+} from '../../auth/identity.js';
 import { isPlainObject } from '../request-boundary.js';
 
 const MERGE_STRATEGIES = new Set<MergeStrategy>(['replace', 'merge', 'append']);

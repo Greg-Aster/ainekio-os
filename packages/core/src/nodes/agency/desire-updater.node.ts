@@ -31,7 +31,7 @@ import {
   savePlanToFolder,
   addScratchpadEntryToFolder,
 } from '../../agency/storage.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import { applyDesireOutcomeReview } from '../../agency/desire-outcome-transition.js';
 
 const execute: NodeExecutor = async (inputs, context, properties) => {

@@ -14,7 +14,7 @@ import {
   type TTSAffectScalars,
   type TTSDialogueMode,
   type TTSProvider,
-} from '../../tts.js';
+} from '../../tts/tts.js';
 import { summarizeEnvironmentBridgeState } from '../../environment-interface/store.js';
 import { parseOptionalKiolecOverrides } from '../../tts/interface.js';
 import { readForegroundMindState } from '../../subconscious-governor/foreground-mind.js';

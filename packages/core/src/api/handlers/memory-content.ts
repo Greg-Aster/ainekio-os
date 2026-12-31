@@ -21,12 +21,12 @@ import {
   successResponse,
   unauthorizedResponse,
 } from '../types.js';
-import { auditDataChange } from '../../audit.js';
-import { ENCRYPTED_EXTENSION, isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
-import { assertProfileMemoryAvailable } from '../../locks.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient, type FileCategory } from '../../storage-client.js';
-import { upsertEventInIndex } from '../../vector-index.js';
+import { auditDataChange } from '../../system/audit.js';
+import { ENCRYPTED_EXTENSION, isProfileEncrypted, isProfileUnlocked } from '../../security/encryption.js';
+import { assertProfileMemoryAvailable } from '../../system/locks.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { storageClient, type FileCategory } from '../../storage/storage-client.js';
+import { upsertEventInIndex } from '../../memory/vector-index.js';
 
 interface EditableTarget {
   category: FileCategory;

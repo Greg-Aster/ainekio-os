@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getProfilePaths, systemPaths } from '../path-builder.js';
-import { assertProfileMemoryAvailable } from '../locks.js';
-import { storageClient } from '../storage-client.js';
+import { getProfilePaths, systemPaths } from '../storage/path-builder.js';
+import { assertProfileMemoryAvailable } from '../system/locks.js';
+import { storageClient } from '../storage/storage-client.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
 import { clearLocalTTSPlaybackOnInterruption } from './local-playback-state.js';
 import type { TTSProvider } from './interface.js';

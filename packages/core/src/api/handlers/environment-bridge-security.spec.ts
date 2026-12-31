@@ -10,22 +10,22 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-bridge-security-')
 process.env.METAHUMAN_ROOT = root;
 globalThis.fetch = async () => { throw new Error('Network access is forbidden in security tests'); };
 
-const { ROOT, systemPaths } = await import('../../path-builder.js');
+const { ROOT, systemPaths } = await import('../../storage/path-builder.js');
 assert.equal(ROOT, root);
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
 
-const { createUser, updateUserMetadata } = await import('../../users.js');
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js');
+const { createUser, updateUserMetadata } = await import('../../auth/users.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js');
 const {
   beginAuthenticatedRuntime,
   createSession,
   deleteSession,
   selectAuthenticatedSession,
-} = await import('../../sessions.js');
-const { storageClient } = await import('../../storage-client.js');
+} = await import('../../auth/sessions.js');
+const { storageClient } = await import('../../storage/storage-client.js');
 const { openExecutionStore } = await import('../../durable-execution/storage.js');
 const { routeRequest } = await import('../router.js');
 const {

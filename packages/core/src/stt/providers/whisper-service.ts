@@ -8,14 +8,14 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ROOT } from '../../path-builder.js';
-import { audit } from '../../audit.js';
+import { ROOT } from '../../storage/path-builder.js';
+import { audit } from '../../system/audit.js';
 import { eventBus, EventTypes, generateRequestId } from '../../infrastructure/event-bus/index.js';
 import {
   ensureVoiceServiceRunning,
   getVoiceServiceUrl,
   stopVoiceService,
-} from '../../voice-service-manager.js';
+} from '../../tts/voice-service-manager.js';
 
 export type AudioFormat = 'wav' | 'webm' | 'mp3';
 

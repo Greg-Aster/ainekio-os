@@ -16,12 +16,12 @@ import { badRequestResponse, errorResponse, forbiddenResponse, notFoundResponse,
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, promises as fs, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { systemPaths } from '../../paths.js';
-import { audit } from '../../audit.js';
-import { clearGraphCache } from '../../graph-streaming.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { systemPaths } from '../../storage/paths.js';
+import { audit } from '../../system/audit.js';
+import { clearGraphCache } from '../../graph/graph-streaming.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getNode, materializeNodeProperties } from '../../nodes/index.js';
-import { DEFAULT_GRAPH_SCHEDULER, validateSvelteFlowGraph } from '../../cognitive-graph-schema.js';
+import { DEFAULT_GRAPH_SCHEDULER, validateSvelteFlowGraph } from '../../graph/cognitive-graph-schema.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 const GRAPHS_DIR = path.join(systemPaths.etc, 'cognitive-graphs');

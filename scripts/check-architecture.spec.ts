@@ -49,7 +49,7 @@ test('canonical-doc-broken-path catches missing repo & Ainekio paths while ignor
   const fixture = makeTempFixture();
   try {
     writeFixtureFile(fixture.rootDir, 'etc/cognitive-graphs/environment-mode.json', '{}');
-    writeFixtureFile(fixture.rootDir, 'packages/core/src/model-roles.ts', 'export const ROLES = [];');
+    writeFixtureFile(fixture.rootDir, 'packages/core/src/models/model-roles.ts', 'export const ROLES = [];');
     writeFixtureFile(fixture.ainekioDir, 'tests/test_action_receipts.py', '');
 
     writeFixtureFile(
@@ -58,7 +58,7 @@ test('canonical-doc-broken-path catches missing repo & Ainekio paths while ignor
       [
         '# Companion',
         '- Valid link: [Env](../../etc/cognitive-graphs/environment-mode.json#L1-L5)',
-        '- Valid code: `packages/core/src/model-roles.ts`',
+        '- Valid code: `packages/core/src/models/model-roles.ts`',
         '- Valid Ainekio link: [Receipts](../../../Ainekio/tests/test_action_receipts.py)',
         '- Ignored wildcard: `etc/cognitive-graphs/*.json`',
         '- Ignored placeholder: `profiles/<profile>/etc/voice.json`',

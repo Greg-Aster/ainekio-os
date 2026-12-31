@@ -5,7 +5,7 @@
  * Zero LangGraph `Pregel`, zero `ExecutionCheckpointer`, zero `__pregel_scratchpad`.
  */
 
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 import { withDurableExecutionSession } from '../durable-execution/runtime.js';
 import type { ExecutionStore } from '../durable-execution/store.js';
 import {
@@ -13,10 +13,10 @@ import {
   type ExecutionLease,
   type StepCursorPhase,
 } from '../durable-execution/types.js';
-import type { ExecutionEventHandler, GraphExecutionState, NodeExecutionState } from '../graph-executor.js';
-import type { GraphRunParams } from '../graph-runtime.js';
+import type { ExecutionEventHandler, GraphExecutionState, NodeExecutionState } from '../graph/graph-executor.js';
+import type { GraphRunParams } from '../graph/graph-runtime.js';
 import { eventBus, EventTypes, generateRequestId } from '../infrastructure/event-bus/index.js';
-import { callLLM, type ModelRole, type RouterCallOptions, type RouterResponse } from '../model-router.js';
+import { callLLM, type ModelRole, type RouterCallOptions, type RouterResponse } from '../models/model-router.js';
 import { parseThinkingBlocks } from '../nodes/output/thinking-stripper.node.js';
 import type { ProviderToolCall } from '../providers/types.js';
 import { writeGraphTrace } from './graph-trace-writer.js';

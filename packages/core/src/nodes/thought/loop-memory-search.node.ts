@@ -5,7 +5,7 @@
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { queryIndexWithReconciliation, type MemoryIndexQueryOptions, type VectorIndexItem } from '../../vector-index.js';
+import { queryIndexWithReconciliation, type MemoryIndexQueryOptions, type VectorIndexItem } from '../../memory/vector-index.js';
 
 const GENERATED_INNER_TYPES = new Set([
   'curiosity_question',

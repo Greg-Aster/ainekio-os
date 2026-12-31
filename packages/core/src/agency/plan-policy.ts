@@ -7,7 +7,7 @@ import type {
   DesireReview,
   DesireRisk,
 } from './types.js';
-import type { TrustLevel } from '../skills.js';
+import type { TrustLevel } from '../tools/skills.js';
 
 
 const RISK_ORDER: Record<DesireRisk, number> = {
@@ -204,7 +204,7 @@ export async function validateDesirePlan(inputs: Record<string, unknown>, proper
   }
 
   if (checkSkillAvailability) {
-    const { getCatalogEntries } = await import('../tool-catalog.js')
+    const { getCatalogEntries } = await import('../tools/tool-catalog.js')
     const availableSkills = new Set(getCatalogEntries().map(entry => entry.skill));
     const claimedSkills = new Set([
       ...(Array.isArray(plan.requiredSkills) ? plan.requiredSkills : []),
@@ -218,8 +218,8 @@ export async function validateDesirePlan(inputs: Record<string, unknown>, proper
   }
 
   if (checkTrustLevel && TRUST_LEVELS.has(plan.requiredTrustLevel)) {
-    const { loadTrustLevel } = await import('../skills.js')
-    const { meetsMinimumTrust } = await import('../policy.js')
+    const { loadTrustLevel } = await import('../tools/skills.js')
+    const { meetsMinimumTrust } = await import('../security/policy.js')
     const currentTrust = loadTrustLevel({ strict: true });
     if (!meetsMinimumTrust(currentTrust, plan.requiredTrustLevel)) {
       warnings.push(

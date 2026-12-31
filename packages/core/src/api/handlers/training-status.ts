@@ -1,5 +1,5 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { readTrainingOperations } from '../../training-process.js';
+import { readTrainingOperations } from '../../training/training-process.js';
 import {
   mapTrainingHandlerError,
   requireOwnerTrainingAccess,

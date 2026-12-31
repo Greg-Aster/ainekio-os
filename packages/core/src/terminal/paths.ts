@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { systemPaths } from '../path-builder.js'
+import { systemPaths } from '../storage/path-builder.js'
 
 export const terminalDirectory = path.join(systemPaths.run, 'terminal')
 export const terminalSocket = path.join(terminalDirectory, 'service.sock')

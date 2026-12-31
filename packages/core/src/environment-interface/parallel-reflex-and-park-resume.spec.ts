@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test, { after, beforeEach, mock } from 'node:test';
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 import {
   BODY_COMPUTE_SCALAR_DIM,
   GOAL_OBJECTIVE_SCALAR_DIM,
@@ -41,8 +41,8 @@ let lightweightReply = 'Hey Greg! Still checking by the desk for your keys.';
 let reasoningTurns: Array<Record<string, unknown>> = [];
 let reasoningIndex = 0;
 
-const modelRouter = await import('../model-router.js');
-mock.module('../model-router.js', {
+const modelRouter = await import('../models/model-router.js');
+mock.module('../models/model-router.js', {
   namedExports: {
     ...modelRouter,
     callLLM: async (request: any) => {
@@ -85,18 +85,18 @@ fs.writeFileSync(path.join(testRoot, 'logs/run/queue/service-token'), 'fixture-p
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 
-const { createUser } = await import('../users.js');
-const { getProfilePaths } = await import('../paths.js');
-const { withUserContext } = await import('../context.js');
+const { createUser } = await import('../auth/users.js');
+const { getProfilePaths } = await import('../storage/paths.js');
+const { withUserContext } = await import('../storage/context.js');
 const { ExecutionEngine } = await import('../queue/execution-engine.js');
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js');
 const { openExecutionStore } = await import('../durable-execution/storage.js');
-const { loadBufferForUser } = await import('../conversation-buffer.js');
+const { loadBufferForUser } = await import('../buffers/conversation-buffer.js');
 const { peekTTSQueue } = await import('../tts/delivery-queue.js');
-const { loadRobotStatus, saveRobotStatus } = await import('../robot-status.js');
+const { loadRobotStatus, saveRobotStatus } = await import('../robot/robot-status.js');
 const {
   recordEnvironmentObservation,
   setEnvironmentBridgeEnabled,

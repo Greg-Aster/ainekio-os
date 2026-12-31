@@ -14,12 +14,12 @@ fs.mkdirSync(path.join(root, 'logs', 'audit'), { recursive: true });
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
-const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
-const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../users.js');
+const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
+const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../auth/users.js');
 registerProfileStorageConfigGetter(getProfileStorageConfig);
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../encryption.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../security/encryption.js');
 const {
   createHelpTicket,
   getTicket,

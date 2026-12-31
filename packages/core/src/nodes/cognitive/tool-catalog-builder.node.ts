@@ -4,7 +4,7 @@
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { buildToolCatalog, getCatalogEntries } from '../../tool-catalog.js';
+import { buildToolCatalog, getCatalogEntries } from '../../tools/tool-catalog.js';
 
 const execute: NodeExecutor = async (_inputs, _context, _properties) => {
   const catalog = buildToolCatalog();

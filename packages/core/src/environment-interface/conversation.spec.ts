@@ -8,8 +8,8 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'environment-conversation-wor
 process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('No network or physical dispatch in conversation work tests') }
 let generate = async () => 'Original response.'
-const router = await import('../model-router.js')
-mock.module('../model-router.js', { namedExports: { ...router, callLLM: async () => ({ content: await generate() }) } })
+const router = await import('../models/model-router.js')
+mock.module('../models/model-router.js', { namedExports: { ...router, callLLM: async () => ({ content: await generate() }) } })
 const voice = await import('../tts/robot-speech.js')
 let outputTarget = 'local'
 mock.module('../tts/robot-speech.js', { namedExports: { ...voice,
@@ -17,21 +17,21 @@ mock.module('../tts/robot-speech.js', { namedExports: { ...voice,
   getRobotSpeakerSession: () => 'speech-fixture-body' } })
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
-const { createUser } = await import('../users.js')
-const { withUserContext } = await import('../context.js')
+const { createUser } = await import('../auth/users.js')
+const { withUserContext } = await import('../storage/context.js')
 const { getQueueManager } = await import('../queue/unified-queue-manager.js')
 const { ExecutionEngine } = await import('../queue/execution-engine.js')
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js')
 const { openExecutionStore } = await import('../durable-execution/storage.js')
-const { loadBufferForUser } = await import('../conversation-buffer.js')
+const { loadBufferForUser } = await import('../buffers/conversation-buffer.js')
 const { getTTSQueueState } = await import('../tts/delivery-queue.js')
 const { environmentConversationResultNode } = await import('../nodes/environment/conversation.node.js')
 const { workResultWaitNode } = await import('../nodes/utility/work-result-wait.node.js')
 const { defineNode, nodeRegistry, nodeExecutors, nodeSchemas, extractSchema } = await import('../nodes/index.js')
 const { graphContextSnapshot } = await import('../durable-execution/graph-contract.js')
-const { loadGraphForMode } = await import('../graph-streaming.js')
+const { loadGraphForMode } = await import('../graph/graph-streaming.js')
 
 const dispatchFixtureId = 'test_conversation_dispatch_fixture'
 const dispatchFixtureNode = defineNode({
@@ -101,7 +101,7 @@ for (const n of [dispatchFixtureNode, joinFixtureNode]) {
 }
 const username = 'conversation-work-fixture'
 createUser(username, 'fixture-only-password', 'owner')
-const { getProfilePaths } = await import('../path-builder.js')
+const { getProfilePaths } = await import('../storage/path-builder.js')
 const voiceConfig = getProfilePaths(username).voiceConfig
 fs.mkdirSync(path.dirname(voiceConfig), { recursive: true })
 fs.writeFileSync(voiceConfig, JSON.stringify({ tts: { provider: 'kokoro', kokoro: {

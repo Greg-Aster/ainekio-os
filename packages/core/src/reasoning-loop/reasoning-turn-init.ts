@@ -3,9 +3,9 @@
  * for direct `capability-loop` reasoning turns.
  */
 
-import type { SvelteFlowGraph, SvelteFlowNode } from '../cognitive-graph-schema.js';
-import type { ConversationMessage } from '../conversation-buffer.js';
-import type { ExecutionEventHandler, NodeExecutionState } from '../graph-executor.js';
+import type { SvelteFlowGraph, SvelteFlowNode } from '../graph/cognitive-graph-schema.js';
+import type { ConversationMessage } from '../buffers/conversation-buffer.js';
+import type { ExecutionEventHandler, NodeExecutionState } from '../graph/graph-executor.js';
 import { ConversationHistoryNode } from '../nodes/context/conversation-history.node.js';
 import { environmentBridgeInputNode } from '../nodes/environment/bridge-input.node.js';
 import { environmentEventRequestNode } from '../nodes/environment/body-event.node.js';

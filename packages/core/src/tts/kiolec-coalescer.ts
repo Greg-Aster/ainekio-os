@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ROOT } from '../path-builder.js';
+import { ROOT } from '../storage/path-builder.js';
 import { validateKiolec, type KiolecSyllable } from './kiolec-codec.js';
 
 interface Binding {

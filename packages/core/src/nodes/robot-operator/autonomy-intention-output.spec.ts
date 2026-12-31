@@ -18,13 +18,13 @@ globalThis.fetch = async (url) => {
 }
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 setAuditEnabled(false)
-const { withUserContext } = await import('../../context.js')
-const { loadBufferForUser } = await import('../../conversation-buffer.js')
+const { withUserContext } = await import('../../storage/context.js')
+const { loadBufferForUser } = await import('../../buffers/conversation-buffer.js')
 const { runDurableGraph } = await import('../../durable-execution/runtime.js')
-const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
-const { getProfilePaths } = await import('../../path-builder.js')
+const { validateSvelteFlowGraph } = await import('../../graph/cognitive-graph-schema.js')
+const { getProfilePaths } = await import('../../storage/path-builder.js')
 const { defineNode, nodeExecutors, nodeRegistry } = await import('../index.js')
 
 const testAutonomyJsonParser = defineNode({
@@ -171,7 +171,7 @@ test('an empty controller dispatch produces neither a system entry nor an inner 
 })
 
 test('live controller writes dispatches only to system buffer while autonomous environment.observation coordinator handlers persist spoken observations to Persona Memory', async () => {
-  const { createUser } = await import('../../users.js')
+  const { createUser } = await import('../../auth/users.js')
   const { UnifiedQueueManager } = await import('../../queue/unified-queue-manager.js')
   const { ExecutionEngine } = await import('../../queue/execution-engine.js')
   const { registerDomainWorkHandlers } = await import('../../coordinator/register-domain-handlers.js')

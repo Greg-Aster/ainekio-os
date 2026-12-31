@@ -9,10 +9,10 @@ process.env.METAHUMAN_ROOT = tempRoot;
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
-const { setAuditEnabled } = await import('../audit.js');
-const { createUser } = await import('../users.js');
-const { recordSystemActivity } = await import('../system-activity.js');
+const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
+const { setAuditEnabled } = await import('../system/audit.js');
+const { createUser } = await import('../auth/users.js');
+const { recordSystemActivity } = await import('../system/system-activity.js');
 const { TriggerManager } = await import('./trigger-manager.js');
 const { TriggerConfigService } = await import('./trigger-config-service.js');
 type TriggerManagerConfig = import('./trigger-config-service.js').TriggerManagerConfig;

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { CacheConfig, KokoroConfig } from '../interface.js';
-import { setAuditEnabled } from '../../audit.js';
+import { setAuditEnabled } from '../../system/audit.js';
 import { KokoroService, resetKokoroServerReadinessCache } from './kokoro-service.js';
 import { getCacheKey } from '../cache.js';
 import { splitSpeechText } from '../speech-chunks.js';

@@ -28,10 +28,10 @@
  */
 
 import { defineNode, type NodeDefinition } from '../types.js';
-import { getUserContext } from '../../context.js';
-import { getUser, getUserByUsername } from '../../users.js';
+import { getUserContext } from '../../storage/context.js';
+import { getUser, getUserByUsername } from '../../auth/users.js';
 import { saveDesireManifest, addScratchpadEntryToFolder } from '../../agency/storage.js';
-import { curiosityQuestionStore } from '../../curiosity-questions.js';
+import { curiosityQuestionStore } from '../../curiosity/curiosity-questions.js';
 import { approveDesireForExecution } from '../../agency/user-approval-transition.js';
 import { archiveCurrentDesireCycle } from '../../agency/desire-outcome-transition.js';
 import {
@@ -41,7 +41,7 @@ import {
   type DesireStatus,
   type ClarifyingAnswer,
 } from '../../agency/types.js';
-import type { ResponseBuffer } from '../../response-buffer.js';
+import type { ResponseBuffer } from '../../buffers/response-buffer.js';
 
 const ACTIONS_BY_CARD_TYPE: Readonly<Record<string, ReadonlySet<string>>> = {
   desire_rejection: new Set(['update_critique', 'maintain_rejection', 'request_clarification']),

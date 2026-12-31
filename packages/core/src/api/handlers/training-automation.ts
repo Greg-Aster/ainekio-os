@@ -1,15 +1,15 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { audit } from '../../audit.js';
-import { harvestVerifiedCodingTrajectories } from '../../coding-training-bank.js';
-import { extractVerifiedToolLoopTrajectories } from '../../environment-training-bank.js';
+import { audit } from '../../system/audit.js';
+import { harvestVerifiedCodingTrajectories } from '../../training/coding-training-bank.js';
+import { extractVerifiedToolLoopTrajectories } from '../../training/environment-training-bank.js';
 import {
   evaluateLoraTrainingOverview,
   resolveTrainingApproval,
   type LoraTrainingSlot,
-} from '../../lora-training-orchestrator.js';
+} from '../../training/lora-training-orchestrator.js';
 import { submitCoordinatorWork } from '../../queue/work-submission.js';
-import { saveProfileS3Config } from '../../s3-upload.js';
-import { getAutomaticTrainingStatus, saveAutomaticTrainingConfig } from '../../training-automation.js';
+import { saveProfileS3Config } from '../../storage/s3-upload.js';
+import { getAutomaticTrainingStatus, saveAutomaticTrainingConfig } from '../../training/training-automation.js';
 import {
   hasPrototypePollutionKeys,
   isPlainObject,

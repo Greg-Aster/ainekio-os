@@ -3,13 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { audit } from '../audit.js';
-import { ENCRYPTED_EXTENSION } from '../encryption.js';
-import { getProfilePaths } from '../path-builder.js';
-import { storageClient } from '../storage-client.js';
-import { loadTrustLevel } from '../skills.js';
+import { audit } from '../system/audit.js';
+import { ENCRYPTED_EXTENSION } from '../security/encryption.js';
+import { getProfilePaths } from '../storage/path-builder.js';
+import { storageClient } from '../storage/storage-client.js';
+import { loadTrustLevel } from '../tools/skills.js';
 import { detectTerminalOnlineExposure } from '../terminal/trust-policy.js';
-import { loadBufferForUser, type CanonicalBufferMode } from '../conversation-buffer.js';
+import { loadBufferForUser, type CanonicalBufferMode } from '../buffers/conversation-buffer.js';
 import {
   buildSystemErrorTicketId,
   getPendingTechnicalTickets,

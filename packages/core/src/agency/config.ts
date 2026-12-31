@@ -17,9 +17,9 @@ import type {
 } from './types.js';
 import { DESIRE_SOURCE_WEIGHTS } from './types.js';
 import { loadAgencyConfig as loadUserConfig } from './storage.js';
-import { getUserContext } from '../context.js';
-import { getUserByUsername } from '../users.js';
-import { meetsMinTrustLevel } from '../policy.js';
+import { getUserContext } from '../storage/context.js';
+import { getUserByUsername } from '../auth/users.js';
+import { meetsMinTrustLevel } from '../security/policy.js';
 
 // ============================================================================
 // Path Resolution

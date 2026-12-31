@@ -68,7 +68,7 @@
       "title": "Agent system",
       "description": "Shared coordination code plus separate worker and persistent-service processes",
       "sourcePaths": [
-        "packages/core/src/agent-catalog-definitions.ts",
+        "packages/core/src/agents/agent-catalog-definitions.ts",
         "packages/core/src/queue/",
         "brain/agents/",
         "brain/services/"
@@ -152,7 +152,7 @@
       "description": "Alternative model backends: Codex sessions, Ollama and RunPod.",
       "sourcePaths": [
         "packages/core/src/providers/",
-        "packages/core/src/model-router.ts"
+        "packages/core/src/models/model-router.ts"
       ],
       "details": [
         "Model assignments select the backend for a request. Each provider client sends the request using that backend's protocol and returns its output.",
@@ -186,8 +186,8 @@
         "Profile storage can be local or on configured storage. path-builder.ts and storage-client.ts resolve its location and access."
       ],
       "sourcePaths": [
-        "packages/core/src/path-builder.ts",
-        "packages/core/src/storage-client.ts"
+        "packages/core/src/storage/path-builder.ts",
+        "packages/core/src/storage/storage-client.ts"
       ],
       "parent": "MH"
     },
@@ -203,7 +203,7 @@
       ],
       "sourcePaths": [
         "brain/training/README.md",
-        "packages/core/src/training-launch.ts"
+        "packages/core/src/training/training-launch.ts"
       ],
       "parent": "MH"
     }
@@ -355,9 +355,9 @@
         "Returns graph outputs and execution errors to the caller."
       ],
       "sourcePaths": [
-        "packages/core/src/graph-runtime.ts",
-        "packages/core/src/graph-executor.ts",
-        "packages/core/src/graph-streaming.ts",
+        "packages/core/src/graph/graph-runtime.ts",
+        "packages/core/src/graph/graph-executor.ts",
+        "packages/core/src/graph/graph-streaming.ts",
         "packages/core/src/nodes/input/",
         "packages/core/src/nodes/response/",
         "packages/core/src/nodes/utility/",
@@ -384,8 +384,8 @@
         "Returns the provider's response. Native services handle loading and running model weights."
       ],
       "sourcePaths": [
-        "packages/core/src/model-router.ts",
-        "packages/core/src/model-resolver.ts",
+        "packages/core/src/models/model-router.ts",
+        "packages/core/src/models/model-resolver.ts",
         "packages/core/src/nodes/llm/"
       ],
       "sourceLabels": [
@@ -406,9 +406,9 @@
         "Profile functions load the selected user's settings. File access uses the configured profile paths and storage owners."
       ],
       "sourcePaths": [
-        "packages/core/src/users.ts",
-        "packages/core/src/sessions.ts",
-        "packages/core/src/profile.ts",
+        "packages/core/src/auth/users.ts",
+        "packages/core/src/auth/sessions.ts",
+        "packages/core/src/profiles/profile.ts",
         "packages/core/src/persona/"
       ],
       "sourceLabels": [
@@ -452,8 +452,8 @@
         "Returns matching records to workflows, agents and user searches."
       ],
       "sourcePaths": [
-        "packages/core/src/memory.ts",
-        "packages/core/src/vector-index.ts"
+        "packages/core/src/memory/memory.ts",
+        "packages/core/src/memory/vector-index.ts"
       ],
       "sourceLabels": [
         "memory.ts",
@@ -493,7 +493,7 @@
         "TTS sends text to the configured voice provider and returns audio. Delivery code routes speech to browser playback or the robot connection and records delivery results."
       ],
       "sourcePaths": [
-        "packages/core/src/stt.ts",
+        "packages/core/src/stt/stt.ts",
         "packages/core/src/tts/",
         "packages/core/src/nodes/output/"
       ],
@@ -537,7 +537,7 @@
       ],
       "sourcePaths": [
         "packages/core/src/backends/",
-        "packages/core/src/escalation-backend.ts",
+        "packages/core/src/models/escalation-backend.ts",
         "packages/core/src/terminal/"
       ],
       "sourceLabels": [
@@ -560,9 +560,9 @@
         "Model assignments determine which saved adapter is used for inference."
       ],
       "sourcePaths": [
-        "packages/core/src/training-dataset.ts",
-        "packages/core/src/training-launch.ts",
-        "packages/core/src/adapters.ts"
+        "packages/core/src/training/training-dataset.ts",
+        "packages/core/src/training/training-launch.ts",
+        "packages/core/src/training/adapters.ts"
       ],
       "sourceLabels": [
         "training-dataset.ts",
@@ -584,8 +584,8 @@
         "Registering an agent adds its job settings to Trigger Manager; removing that registration removes those settings."
       ],
       "sourcePaths": [
-        "packages/core/src/agent-catalog.ts",
-        "packages/core/src/agent-catalog-definitions.ts"
+        "packages/core/src/agents/agent-catalog.ts",
+        "packages/core/src/agents/agent-catalog-definitions.ts"
       ],
       "sourceLabels": [
         "agent-catalog.ts",
@@ -626,7 +626,7 @@
         "Shows running, completed and failed work so the user can inspect what happened."
       ],
       "sourcePaths": [
-        "packages/core/src/agent-monitor.ts",
+        "packages/core/src/agents/agent-monitor.ts",
         "packages/core/src/help-tickets/"
       ],
       "sourceLabels": [
@@ -646,8 +646,8 @@
         "Uses the process registry to track running services and their failures. Service settings are kept in etc/services.json."
       ],
       "sourcePaths": [
-        "packages/core/src/agent-process-runner.ts",
-        "packages/core/src/agent-monitor-registry.ts",
+        "packages/core/src/agents/agent-process-runner.ts",
+        "packages/core/src/agents/agent-monitor-registry.ts",
         "etc/services.json"
       ],
       "sourceLabels": [
@@ -832,7 +832,7 @@
       ],
       "sourcePaths": [
         "packages/core/src/queue/sleep-workflow.ts",
-        "packages/core/src/sleep-runtime.ts"
+        "packages/core/src/settings/sleep-runtime.ts"
       ],
       "sourceLabels": [
         "sleep-runtime.ts"
@@ -854,9 +854,9 @@
       "sourcePaths": [
         "packages/core/src/nodes/robot-operator/",
         "packages/core/src/nodes/robot-status/",
-        "packages/core/src/robot-operator.ts",
-        "packages/core/src/robot-status.ts",
-        "packages/core/src/robot-status-live.ts"
+        "packages/core/src/robot/robot-operator.ts",
+        "packages/core/src/robot/robot-status.ts",
+        "packages/core/src/robot/robot-status-live.ts"
       ],
       "sourceLabels": [
         "nodes/robot-operator/"
@@ -1167,7 +1167,7 @@
       ],
       "sourcePaths": [
         "etc/models.json",
-        "packages/core/src/model-resolver.ts"
+        "packages/core/src/models/model-resolver.ts"
       ],
       "sourceLabels": [],
       "class": "model",
@@ -1186,7 +1186,7 @@
       ],
       "sourcePaths": [
         "etc/models.json",
-        "packages/core/src/model-router.ts",
+        "packages/core/src/models/model-router.ts",
         "packages/core/src/nodes/environment/"
       ],
       "sourceLabels": [],
@@ -1206,7 +1206,7 @@
       ],
       "sourcePaths": [
         "etc/models.json",
-        "packages/core/src/model-router.ts",
+        "packages/core/src/models/model-router.ts",
         "packages/core/src/nodes/environment/"
       ],
       "sourceLabels": [],
@@ -1242,8 +1242,8 @@
         "The installed preset runs on the CPU with last-token pooling. Memory indexing and queries must use matching embedding settings."
       ],
       "sourcePaths": [
-        "packages/core/src/embeddings.ts",
-        "packages/core/src/vector-index.ts",
+        "packages/core/src/models/embeddings.ts",
+        "packages/core/src/memory/vector-index.ts",
         "etc/embeddings.json"
       ],
       "sourceLabels": [],
@@ -1262,7 +1262,7 @@
       ],
       "sourcePaths": [
         "packages/core/src/providers/llama-cpp.ts",
-        "packages/core/src/vector-index.ts"
+        "packages/core/src/memory/vector-index.ts"
       ],
       "sourceLabels": [],
       "class": "model",
@@ -1298,7 +1298,7 @@
         "Ollama owns its model files, loading and inference process. Model assignments determine whether this backend is used."
       ],
       "sourcePaths": [
-        "packages/core/src/ollama.ts",
+        "packages/core/src/models/ollama.ts",
         "packages/core/src/providers/"
       ],
       "sourceLabels": [],
@@ -1419,8 +1419,8 @@
       "description": "Stores each user's persona, conversations, memories and search indexes.",
       "group": "STATE",
       "sourcePaths": [
-        "packages/core/src/path-builder.ts",
-        "packages/core/src/storage-client.ts"
+        "packages/core/src/storage/path-builder.ts",
+        "packages/core/src/storage/storage-client.ts"
       ],
       "details": [
         "Profile functions, memory code and vector indexing read and write these records.",
@@ -1459,7 +1459,7 @@
       "sourcePaths": [
         "etc/",
         "etc/cognitive-graphs/",
-        "packages/core/src/model-resolver.ts"
+        "packages/core/src/models/model-resolver.ts"
       ],
       "details": [
         "Resolvers and service owners read system and profile settings to select models, configure agents and find service endpoints.",
@@ -1477,8 +1477,8 @@
       "description": "Stores training datasets, evaluation reports and candidate model or adapter files.",
       "group": "STATE",
       "sourcePaths": [
-        "packages/core/src/training-dataset.ts",
-        "packages/core/src/adapters.ts",
+        "packages/core/src/training/training-dataset.ts",
+        "packages/core/src/training/adapters.ts",
         "brain/training/README.md"
       ],
       "details": [
@@ -1498,7 +1498,7 @@
       "group": "TRAINING",
       "sourcePaths": [
         "brain/training/personalization/",
-        "packages/core/src/training-launch.ts"
+        "packages/core/src/training/training-launch.ts"
       ],
       "details": [
         "Reads reviewed examples from the Curator store and prepares the selected user's dataset.",

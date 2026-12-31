@@ -9,14 +9,14 @@ import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse, badRequestResponse } from '../types.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { storageClient } from '../../storage-client.js';
+import { storageClient } from '../../storage/storage-client.js';
 import {
   getOnboardingState,
   updateOnboardingState,
   skipOnboarding,
   completeOnboarding,
   type OnboardingState,
-} from '../../onboarding.js';
+} from '../../auth/onboarding.js';
 import { isPlainObject } from '../request-boundary.js';
 
 const MAX_INBOX_FILENAME_LENGTH = 200;

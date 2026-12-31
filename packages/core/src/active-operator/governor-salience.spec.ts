@@ -33,14 +33,14 @@ if (fs.existsSync(path.join(repoRoot, 'out/subconscious-governor'))) {
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
-const { createUser } = await import('../users.js')
-const { getBufferPathForUser, loadBufferForUser } = await import('../conversation-buffer.js')
+const { createUser } = await import('../auth/users.js')
+const { getBufferPathForUser, loadBufferForUser } = await import('../buffers/conversation-buffer.js')
 const { getQueueManager } = await import('../queue/unified-queue-manager.js')
 const { activeOperatorDispatchNode } = await import('../nodes/robot-operator/activation-dispatch.node.js')
 const { robotAutonomyTaskCatalogNode } = await import('../nodes/robot-operator/task-catalog.node.js')
-const { getAgentCatalogSnapshot } = await import('../agent-catalog.js')
+const { getAgentCatalogSnapshot } = await import('../agents/agent-catalog.js')
 const { loadSubconsciousCoreFromDir } = await import('../subconscious-governor/neural-kernel.js')
 const {
   saveActiveOperatorConfig,
@@ -2364,7 +2364,7 @@ test('Enrichment brief bindings, cross-path activity attribution, homeostatic wo
     resetForegroundMindCache,
     isOperationalStatusSummaryText,
   } = await import('../subconscious-governor/foreground-mind.js')
-  const { DEFAULT_GRAPH_SCHEDULER } = await import('../cognitive-graph-schema.js')
+  const { DEFAULT_GRAPH_SCHEDULER } = await import('../graph/cognitive-graph-schema.js')
 
   // 1. salience-brief.ts binds daydreamer to waking daydream brief and inner-curiosity to approved private inquiry brief
   const daydreamBrief = buildGroundedSalienceBrief({

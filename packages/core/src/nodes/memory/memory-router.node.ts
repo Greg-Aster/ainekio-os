@@ -8,8 +8,8 @@
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { suppliedContextSource, selectedEnvironmentRoutes } from '../environment/context-routing.js';
 import { workResultWaitNode } from '../utility/work-result-wait.node.js';
-import { queryIndexWithReconciliation } from '../../vector-index.js';
-import { readSleepRuntimeState } from '../../sleep-runtime.js';
+import { queryIndexWithReconciliation } from '../../memory/vector-index.js';
+import { readSleepRuntimeState } from '../../settings/sleep-runtime.js';
 
 export function normalizeRequestedMemoryTypes(value: unknown): string[] | undefined {
   const values = Array.isArray(value)

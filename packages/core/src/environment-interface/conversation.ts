@@ -1,4 +1,4 @@
-import { executeNodeByType } from '../graph-executor.js'
+import { executeNodeByType } from '../graph/graph-executor.js'
 
 export interface EnvironmentConversationWork {
   messages: Record<string, any>

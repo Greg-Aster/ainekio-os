@@ -20,17 +20,17 @@ fs.writeFileSync(
   JSON.stringify({ version: '1.0.0', defaults: {}, models: {} }),
 );
 
-const { setAuditEnabled, queryAuditLog } = await import('../../audit.js');
+const { setAuditEnabled, queryAuditLog } = await import('../../system/audit.js');
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
 setAuditEnabled(true);
 
-const { createUser, updateUserMetadata } = await import('../../users.js');
-const { createSession, deleteSession } = await import('../../sessions.js');
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js');
-const { getProfilePaths } = await import('../../path-builder.js');
+const { createUser, updateUserMetadata } = await import('../../auth/users.js');
+const { createSession, deleteSession } = await import('../../auth/sessions.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js');
+const { getProfilePaths } = await import('../../storage/path-builder.js');
 const { openExecutionStore } = await import('../../durable-execution/storage.js');
-const { storageClient } = await import('../../storage-client.js');
+const { storageClient } = await import('../../storage/storage-client.js');
 const { routeRequest, listRoutes } = await import('../router.js');
 const { handleTriggerAgent } = await import('./unified-queue.js');
 

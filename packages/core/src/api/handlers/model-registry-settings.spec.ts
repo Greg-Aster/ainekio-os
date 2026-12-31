@@ -9,7 +9,7 @@ process.env.METAHUMAN_ROOT = root;
 const profile = path.join(root, 'profiles/fixture/etc');
 fs.mkdirSync(profile, { recursive: true });
 const registryPath = path.join(profile, 'models.json');
-const { migrateModelRegistry, parseModelRegistry } = await import('../../model-resolver.js');
+const { migrateModelRegistry, parseModelRegistry } = await import('../../models/model-resolver.js');
 const registry = migrateModelRegistry(parseModelRegistry({
   version: '1.0.0', description: 'Model settings fixture', defaults: { environmentActionSelector: 'task' },
   models: {
@@ -20,7 +20,7 @@ const registry = migrateModelRegistry(parseModelRegistry({
   cognitiveModeMappings: { environment: { environmentActionSelector: 'task' } },
 })).registry;
 fs.writeFileSync(registryPath, JSON.stringify(registry));
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();

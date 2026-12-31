@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import type { TrainingCandidateSummary } from '../training-schema.js';
-import { ENCRYPTED_EXTENSION } from '../encryption.js';
+import type { TrainingCandidateSummary } from '../training/training-schema.js';
+import { ENCRYPTED_EXTENSION } from '../security/encryption.js';
 
 const LIVE_SERVING_APPROVAL_TTL_MS = 60_000;
 const MAX_APPROVED_TRAINING_CACHE_ENTRIES = 64;

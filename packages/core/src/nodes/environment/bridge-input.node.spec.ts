@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test, { afterEach } from 'node:test';
-import { ROOT } from '../../paths.js';
+import { ROOT } from '../../storage/paths.js';
 import {
   recordEnvironmentBridgeTelemetry,
   resetEnvironmentBridgeDiagnosticsForTests,

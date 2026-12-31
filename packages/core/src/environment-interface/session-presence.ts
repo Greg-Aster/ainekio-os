@@ -1,7 +1,7 @@
-import { isBigBrotherModelId, resolveModelForCognitiveMode, type ModelProvider } from '../model-resolver.js';
+import { isBigBrotherModelId, resolveModelForCognitiveMode, type ModelProvider } from '../models/model-resolver.js';
 import { isCloudProvider, isRemoteServerProvider } from '../providers/types.js';
-import { getActiveBackend, type LocalBackendType } from '../llm-backend.js';
-import { storageClient } from '../storage-client.js';
+import { getActiveBackend, type LocalBackendType } from '../models/llm-backend.js';
+import { storageClient } from '../storage/storage-client.js';
 import { enqueueCoordinatorTask } from '../queue/queue-system.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
 import type { ResourceLaneId } from '../queue/types.js';

@@ -8,10 +8,10 @@ const previousRoot = process.env.METAHUMAN_ROOT;
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-desire-questions-'));
 process.env.METAHUMAN_ROOT = tempRoot;
 
-const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 
 const username = 'question-fixture';

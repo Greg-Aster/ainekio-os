@@ -39,25 +39,25 @@ fs.copyFileSync(
   path.join(root, 'etc', 'training.json'),
 );
 
-const { ROOT, registerProfileStorageConfigGetter } = await import('../../path-builder.js');
+const { ROOT, registerProfileStorageConfigGetter } = await import('../../storage/path-builder.js');
 assert.equal(ROOT, root);
 
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
 
-const { setAuditEnabled, queryAuditLog } = await import('../../audit.js');
+const { setAuditEnabled, queryAuditLog } = await import('../../system/audit.js');
 setAuditEnabled(false);
 
-const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../users.js');
+const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../auth/users.js');
 registerProfileStorageConfigGetter(getProfileStorageConfig);
 
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js');
-const { acquireLock } = await import('../../locks.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js');
+const { acquireLock } = await import('../../system/locks.js');
 const {
   closeSessionDatabase,
   createSession,
   deleteSession,
-} = await import('../../sessions.js');
+} = await import('../../auth/sessions.js');
 const {
   claimWorkCoordinatorOwnership,
   getWorkCoordinatorToken,
@@ -66,7 +66,7 @@ claimWorkCoordinatorOwnership();
 
 const { getQueueManager, getQueueSystem } = await import('../../queue/index.js');
 const { getModeController } = await import('../../active-operator/mode-controller.js');
-const { beginSleepSession, wakeSleepSession, updateSleepStage } = await import('../../sleep-runtime.js');
+const { beginSleepSession, wakeSleepSession, updateSleepStage } = await import('../../settings/sleep-runtime.js');
 const { getTTSQueueState } = await import('../../tts/delivery-queue.js');
 
 const { routeRequest } = await import('../router.js');

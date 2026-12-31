@@ -13,7 +13,7 @@ fs.writeFileSync(path.join(root, 'etc/active-operator.json'), JSON.stringify({ a
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 
 const realQueue = await import('../queue/index.js');
@@ -29,7 +29,7 @@ const queueMock = mock.module('../queue/index.js', {
   },
 });
 
-const { isRobotAutonomyWorkItem } = await import('../robot-operator.js');
+const { isRobotAutonomyWorkItem } = await import('../robot/robot-operator.js');
 const { buildDesireAgentTaskInput } = await import('../queue/work-submission.js');
 const { ModeController, loadActiveOperatorConfig } = await import('./index.js');
 
@@ -174,7 +174,7 @@ test('reactive transition cancels Robot Operator assessments and controller-disp
 });
 
 test('reactive downshift cancels active autonomous durable executions and requests cancellation on leased environment commands while preserving user commands', async () => {
-  const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+  const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
   const { openExecutionStore } = await import('../durable-execution/storage.js');
   const { pendingEnvironmentCancellations } = await import('../environment-interface/store.js');
   registerProfileStorageConfigGetter(username => ({ path: path.join(root, 'profiles', username), type: 'internal' }));
@@ -360,7 +360,7 @@ test('H3 & Owner Decision #1: ModeController removes dead start/stop/reset metho
 });
 
 test('C22: background autonomy contemplation executions (Train of Thought / Reflector / Daydreamer) cancel immediately on Reactive downshift and on human Environment Mode turn supersession without cancelling manual or Sleep work', async () => {
-  const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+  const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
   const { openExecutionStore } = await import('../durable-execution/storage.js');
   const { supersedeActiveEnvironmentExecutionsInQueue } = await import('../queue/queue-system.js');
   registerProfileStorageConfigGetter(username => ({ path: path.join(root, 'profiles', username), type: 'internal' }));

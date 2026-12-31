@@ -3,7 +3,7 @@ import { submitCoordinatorWork } from '../queue/work-submission.js'
 import type { QueuedTask, TaskInput } from '../queue/types.js'
 import type { ExecutionStore } from './store.js'
 import { ExecutionBusyError, ExecutionConflictError, ExecutionDeliveryError } from './types.js'
-import { saveRobotStatus, type RobotStatusSituation, type RobotStatusSourceFacts } from '../robot-status.js'
+import { saveRobotStatus, type RobotStatusSituation, type RobotStatusSourceFacts } from '../robot/robot-status.js'
 import type { DispatchRecord } from './types.js'
 import { queueTTS, getTTSQueueState, TTS_DELIVERY_MAX_AGE_MS } from '../tts/delivery-queue.js'
 import { getSpeechOutputSettings } from '../tts/robot-speech.js'
@@ -13,8 +13,8 @@ import {
   type CameraObservationAttachment,
   type CanonicalBufferMode,
   type ConversationMessage,
-} from '../conversation-buffer.js'
-import { getAuthenticatedRuntimeId, getCurrentlyActiveUser } from '../sessions.js'
+} from '../buffers/conversation-buffer.js'
+import { getAuthenticatedRuntimeId, getCurrentlyActiveUser } from '../auth/sessions.js'
 import { eventBus } from '../infrastructure/event-bus/client.js'
 import { getEnvironmentTextStreamSink } from './runtime-hooks.js'
 

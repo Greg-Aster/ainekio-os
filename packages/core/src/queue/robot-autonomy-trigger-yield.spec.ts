@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { mock } from 'node:test';
-import type { GraphExecutionState } from '../graph-executor.js';
+import type { GraphExecutionState } from '../graph/graph-executor.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-controller-yield-'));
 process.env.METAHUMAN_ROOT = root;
@@ -13,18 +13,18 @@ fs.writeFileSync(path.join(root, 'etc', 'agents.json'), JSON.stringify({
 }));
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 const username = 'controller-fixture';
 let capturedContext: any
 let returnedState: GraphExecutionState = { status: 'waiting', nodes: new Map(), startTime: Date.now() };
-const runtime = await import('../graph-runtime.js');
-mock.module('../graph-runtime.js', { namedExports: { ...runtime, runGraph: async (options: any) => { capturedContext = options.context; return returnedState } } });
-const users = await import('../users.js');
-mock.module('../users.js', { namedExports: { ...users,
+const runtime = await import('../graph/graph-runtime.js');
+mock.module('../graph/graph-runtime.js', { namedExports: { ...runtime, runGraph: async (options: any) => { capturedContext = options.context; return returnedState } } });
+const users = await import('../auth/users.js');
+mock.module('../auth/users.js', { namedExports: { ...users,
   getUserByUsername: () => ({ id: username, username, role: 'owner' }) } });
-const streaming = await import('../graph-streaming.js');
-mock.module('../graph-streaming.js', { namedExports: { ...streaming,
+const streaming = await import('../graph/graph-streaming.js');
+mock.module('../graph/graph-streaming.js', { namedExports: { ...streaming,
   loadGraphForMode: async () => ({ graph: {}, source: 'fixture' }) } });
 const { executeRobotAutonomyTriggerWork } = await import('../active-operator/robot-autonomy-trigger-handler.js');
 

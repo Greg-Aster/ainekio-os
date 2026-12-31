@@ -14,7 +14,7 @@ eventBus.disconnect();
 const { deliverTTSOutput, TTSNode } = await import('./tts.node.js');
 const { normalizeRobotSpeechText, prepareRobotSpeechChunks } = await import('../../tts/robot-speech.js');
 const { KokoroService } = await import('../../tts/providers/kokoro-service.js');
-const { getProfilePaths } = await import('../../path-builder.js');
+const { getProfilePaths } = await import('../../storage/path-builder.js');
 const {
   recordEnvironmentObservation,
   resolveEnvironmentSessionId,
@@ -609,7 +609,7 @@ test('durable deliverTTSOutput declines cleanly instead of crashing graph execut
 });
 
 test('TTSNode and prepareRobotSpeechChunks route kiolec robot speech with Layer-3 affect, innerMode, markdown sanitization, and zero disk spool files', async () => {
-  const { decodeKiolec, decodeKiolecBase64, KIOLEC_FLAG_AFFECT_ACTIVE, KIOLEC_FLAG_INNER_MODE } = await import('../../tts.js');
+  const { decodeKiolec, decodeKiolecBase64, KIOLEC_FLAG_AFFECT_ACTIVE, KIOLEC_FLAG_INNER_MODE } = await import('../../tts/tts.js');
   const { prepareEnvironmentCommand } = await import('../../environment-interface/store.js');
 
   setEnvironmentBridgeEnabled(true);
@@ -705,7 +705,7 @@ test('split innerProvider (provider=kokoro, innerProvider=kiolec) and all-kiolec
     decodeKiolecBase64,
     resolveEffectiveTTSProvider,
     ttsSettingsRequireExternalDaemon,
-  } = await import('../../tts.js');
+  } = await import('../../tts/tts.js');
   const { claimRobotSpeech } = await import('../../tts/robot-audio.js');
 
   assert.equal(resolveEffectiveTTSProvider({ provider: 'kokoro', innerProvider: 'kiolec' }, 'conversation'), 'kokoro');

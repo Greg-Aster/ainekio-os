@@ -1,9 +1,9 @@
-import { audit } from '../../audit.js'
+import { audit } from '../../system/audit.js'
 import {
   loadPsychoanalyzerConfig,
   mergePsychoanalyzerConfig,
   savePsychoanalyzerConfig,
-} from '../../psychoanalyzer-config.js'
+} from '../../settings/psychoanalyzer-config.js'
 import type { UnifiedRequest, UnifiedResponse } from '../types.js'
 import {
   agencyFailure,

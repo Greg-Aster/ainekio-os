@@ -16,7 +16,7 @@ let getBackendStatus: any;
 async function ensureLlmFunctions(): Promise<boolean> {
   try {
     const bridge = await import('../../providers/bridge.js');
-    const backend = await import('../../llm-backend.js');
+    const backend = await import('../../models/llm-backend.js');
     callProvider = bridge.callProvider;
     getBackendStatus = backend.getBackendStatus;
     return !!(callProvider && getBackendStatus);

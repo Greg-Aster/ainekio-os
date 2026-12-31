@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { setAuditEnabled } from '../../audit.js'
+import { setAuditEnabled } from '../../system/audit.js'
 import {
   handleGetServerUpdate,
   handlePostServerUpdate,

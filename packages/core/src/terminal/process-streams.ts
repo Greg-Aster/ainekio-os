@@ -6,7 +6,7 @@
 import { execFile, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { ROOT } from '../path-builder.js'
+import { ROOT } from '../storage/path-builder.js'
 import { sanitizeTerminalText } from './presentation.js'
 import {
   TerminalError,

@@ -1,7 +1,7 @@
 /** Persists Organizer episodic memory enrichment through Core's memory owner. */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { updateEpisodicMemoryMetadata } from '../../memory.js';
+import { updateEpisodicMemoryMetadata } from '../../memory/memory.js';
 
 const execute: NodeExecutor = async (inputs, context) => {
   const memory = inputs.memory;

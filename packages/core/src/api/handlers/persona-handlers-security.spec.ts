@@ -5,17 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { setAuditEnabled } from '../../audit.js';
-import { withUserContext } from '../../context.js';
-import { initializeEncryption, lockProfile, unlockProfile } from '../../encryption.js';
-import { getDefaultPersonaCore, loadPersonaCore, savePersonaCore } from '../../identity.js';
+import { setAuditEnabled } from '../../system/audit.js';
+import { withUserContext } from '../../storage/context.js';
+import { initializeEncryption, lockProfile, unlockProfile } from '../../security/encryption.js';
+import { getDefaultPersonaCore, loadPersonaCore, savePersonaCore } from '../../auth/identity.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
-import { acquireLock, profileMemoryResetLockName } from '../../locks.js';
-import { registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js';
+import { acquireLock, profileMemoryResetLockName } from '../../system/locks.js';
+import { registerProfileStorageConfigGetter, systemPaths } from '../../storage/path-builder.js';
 import {
   createDefaultPersonaFacetConfig,
   savePersonaFacetConfig,
-} from '../../persona-facets.js';
+} from '../../persona/persona-facets.js';
 import {
   addQuestion,
   loadSession,
@@ -25,8 +25,8 @@ import {
   writeSessionSummary,
 } from '../../persona/session-manager.js';
 import { getTriggerConfigService } from '../../queue/trigger-config-service.js';
-import { storageClient } from '../../storage-client.js';
-import { getProfileStorageConfig } from '../../users.js';
+import { storageClient } from '../../storage/storage-client.js';
+import { getProfileStorageConfig } from '../../auth/users.js';
 import type { UnifiedRequest, UnifiedUser } from '../types.js';
 import { handleGetMoodSettings, handleUpdateMoodSettings } from './mood-settings.js';
 import {
@@ -699,14 +699,14 @@ test('persona-generator post-LLM locking preserves concurrent edits, rejects dis
       },
     });
 
-    const { setAuditEnabled } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/audit.ts'))});
-    const { withUserContext } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/context.ts'))});
-    const { unlockProfile } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/encryption.ts'))});
-    const { acquireLock, profileMemoryResetLockName } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/locks.ts'))});
-    const { registerProfileStorageConfigGetter, systemPaths } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/path-builder.ts'))});
+    const { setAuditEnabled } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/system/audit.ts'))});
+    const { withUserContext } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/storage/context.ts'))});
+    const { unlockProfile } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/security/encryption.ts'))});
+    const { acquireLock, profileMemoryResetLockName } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/system/locks.ts'))});
+    const { registerProfileStorageConfigGetter, systemPaths } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/storage/path-builder.ts'))});
     const { addQuestion, loadSession, recordAnswer, startSession } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/persona/session-manager.ts'))});
-    const { storageClient } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/storage-client.ts'))});
-    const { getProfileStorageConfig } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/users.ts'))});
+    const { storageClient } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/storage/storage-client.ts'))});
+    const { getProfileStorageConfig } = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/auth/users.ts'))});
     const handlers = await import(${JSON.stringify(path.resolve(process.cwd(), 'packages/core/src/api/handlers/persona-generator.ts'))});
 
     setAuditEnabled(false);
@@ -892,7 +892,7 @@ test('CLI persona command reads encrypted core via loadPersonaCore, blocks guest
 
   const cliEntry = path.resolve(process.cwd(), 'packages/cli/src/commands/persona.ts');
   const coreEntry = path.resolve(process.cwd(), 'packages/core/src/index.ts');
-  const encryptionEntry = path.resolve(process.cwd(), 'packages/core/src/encryption.ts');
+  const encryptionEntry = path.resolve(process.cwd(), 'packages/core/src/security/encryption.ts');
 
   const runCli = (
     user: { userId: string; username: string; role: string },

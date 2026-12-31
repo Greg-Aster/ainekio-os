@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import type { PersonaCore } from '../../identity.js'
-import type { PsychoanalyzerConfig } from '../../psychoanalyzer-config.js'
+import type { PersonaCore } from '../../auth/identity.js'
+import type { PsychoanalyzerConfig } from '../../settings/psychoanalyzer-config.js'
 import {
   executePsychoanalyzerAnalysis,
   PSYCHOANALYZER_PROPOSAL_JSON_SCHEMA,

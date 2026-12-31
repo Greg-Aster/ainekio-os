@@ -11,7 +11,7 @@ import {
   loadPersonaFacetConfig,
   PersonaFacetConfigurationError,
   savePersonaFacetConfig,
-} from '../../persona-facets.js';
+} from '../../persona/persona-facets.js';
 import { isPlainObject } from '../request-boundary.js';
 
 const DEFAULT_FACETS = {

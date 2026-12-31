@@ -3,8 +3,8 @@ import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 
-import type { SvelteFlowGraph } from '../packages/core/src/cognitive-graph-schema.js'
-import { scheduleAcceptedOutput, scheduleLoopIteration } from '../packages/core/src/graph-executor.js'
+import type { SvelteFlowGraph } from '../packages/core/src/graph/cognitive-graph-schema.js'
+import { scheduleAcceptedOutput, scheduleLoopIteration } from '../packages/core/src/graph/graph-executor.js'
 import { eventBus } from '../packages/core/src/infrastructure/event-bus/client.js'
 import {
   getNode,

@@ -10,9 +10,9 @@ process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('Curator graph test must not call a real model') }
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 setAuditEnabled(false)
-const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
+const { validateSvelteFlowGraph } = await import('../../graph/cognitive-graph-schema.js')
 const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js')
 const { executionDefinition } = await import('../../durable-execution/graph-contract.js')
 const { openExecutionStore } = await import('../../durable-execution/storage.js')
@@ -20,8 +20,8 @@ const {
   readEnvironmentTrainingBank,
   readEnvironmentTrainingProposal,
   refreshEnvironmentTrainingBank,
-} = await import('../../environment-training-bank.js')
-const { executeGraph } = await import('../../graph-executor.js')
+} = await import('../../training/environment-training-bank.js')
+const { executeGraph } = await import('../../graph/graph-executor.js')
 const { nodeExecutors } = await import('../index.js')
 const { environmentTrainingReviewSaveNode } = await import('./training-review.node.js')
 const { EXECUTION_OBSERVATION_ENCODING } = await import('../../durable-execution/execution-context-helpers.js')

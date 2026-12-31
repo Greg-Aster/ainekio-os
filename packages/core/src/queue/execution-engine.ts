@@ -10,15 +10,15 @@ import {
   subscribeDefaultWorkHandlers,
 } from './work-handler-registry.js';
 import { type QueueEvent, type QueuedTask } from './types.js';
-import { audit } from '../audit.js';
+import { audit } from '../system/audit.js';
 import {
   advanceSleepWorkflow,
   markSleepStageRunning,
 } from './sleep-workflow.js';
-import { wakeSleepSession } from '../sleep-runtime.js';
-import { AGENT_CATALOG_DEFINITIONS } from '../agent-catalog-definitions.js';
+import { wakeSleepSession } from '../settings/sleep-runtime.js';
+import { AGENT_CATALOG_DEFINITIONS } from '../agents/agent-catalog-definitions.js';
 import { agentHandlerId } from './agent-work-catalog.js';
-import { resolveAgentExecutablePath } from '../agent-executable-resolver.js';
+import { resolveAgentExecutablePath } from '../agents/agent-executable-resolver.js';
 import { AGENT_ID_PATTERN, isServiceAgent, runAgentProcess } from './execution-engine-agent-runner.js';
 import {
   executeCancelOwnedWork,
@@ -153,7 +153,7 @@ export class ExecutionEngine {
     this.registerHandler('environment.cancel-owned-work', (task) => executeCancelOwnedWork(task, this.queueManager));
     this.registerHandler('graph.resume', (task, context) => executeGraphResume(task, context.signal));
     this.registerHandler('vector.index-build', async (task) => {
-      const { refreshMemoryIndex } = await import('../vector-index.js');
+      const { refreshMemoryIndex } = await import('../memory/vector-index.js');
       return withTaskUserContext(task, () => refreshMemoryIndex({
         username: task.username,
         force: task.input.force === true,
@@ -173,17 +173,17 @@ export class ExecutionEngine {
     this.registerHandler('environment.observation', (task, context) => executeEnvironmentObservation(task, context.signal, this.queueManager, this.options.supersedeActiveEnvironmentExecutions));
 
     this.registerHandler('training.personalization', async (task, context) => {
-      const { runAutomaticTrainingForSleep } = await import('../training-automation.js');
+      const { runAutomaticTrainingForSleep } = await import('../training/training-automation.js');
       return runAutomaticTrainingForSleep(task.username, String(task.input.sleepWorkflow?.sessionId ?? ''), context.signal);
     });
 
     this.registerHandler('training.tool-loop', async (task, context) => {
-      const { runAutomaticToolLoopConsolidationForSleep } = await import('../training-automation.js');
+      const { runAutomaticToolLoopConsolidationForSleep } = await import('../training/training-automation.js');
       return runAutomaticToolLoopConsolidationForSleep(task.username, String(task.input.sleepWorkflow?.sessionId ?? ''), context.signal);
     });
 
     this.registerHandler('training.coding-lora', async (task, context) => {
-      const { runAutomaticCodingConsolidationForSleep } = await import('../training-automation.js');
+      const { runAutomaticCodingConsolidationForSleep } = await import('../training/training-automation.js');
       return runAutomaticCodingConsolidationForSleep(task.username, String(task.input.sleepWorkflow?.sessionId ?? ''), context.signal);
     });
 

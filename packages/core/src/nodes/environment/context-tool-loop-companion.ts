@@ -1,6 +1,6 @@
 import { isRecord } from './context-builder-helpers.js';
-import { getActiveFacet, loadPersonaCore, type PersonaCore } from '../../identity.js';
-import { storageClient } from '../../storage-client.js';
+import { getActiveFacet, loadPersonaCore, type PersonaCore } from '../../auth/identity.js';
+import { storageClient } from '../../storage/storage-client.js';
 import {
   buildSubconsciousCompanionContext,
   DEFAULT_HOMEOSTATIC_AFFECT,

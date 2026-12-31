@@ -1,5 +1,5 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 /**
  * Desire Outcome Reviewer Node
  *
@@ -18,8 +18,8 @@ import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { generateOutcomeReviewId, type Desire, type DesireExecution, type DesireOutcomeReview, type OutcomeVerdict, type FailureCategory } from '../../agency/types.js';
-import { callLLM, normalizeModelRole, type ModelRole, type RouterMessage } from '../../model-router.js';
-import { audit } from '../../audit.js';
+import { callLLM, normalizeModelRole, type ModelRole, type RouterMessage } from '../../models/model-router.js';
+import { audit } from '../../system/audit.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
 interface DesireOutcomeReviewOutput {

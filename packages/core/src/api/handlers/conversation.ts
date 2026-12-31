@@ -16,9 +16,9 @@ import {
   clearBufferForUser,
   loadBufferForUser,
   type CanonicalBufferMode,
-} from '../../conversation-buffer.js';
-import { assertProfileMemoryAvailable } from '../../locks.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+} from '../../buffers/conversation-buffer.js';
+import { assertProfileMemoryAvailable } from '../../system/locks.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 
 function isBufferMode(value: unknown): value is CanonicalBufferMode {
   return value === 'conversation' || value === 'inner' || value === 'system' || value === 'robot' || value === 'terminal';

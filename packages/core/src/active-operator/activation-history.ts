@@ -2,7 +2,7 @@ import { openExecutionStore } from '../durable-execution/storage.js'
 import type { ExecutionStore } from '../durable-execution/store.js'
 import { ExecutionCheckpointer } from '../durable-execution/checkpointer.js'
 import type { ExecutionRecord } from '../durable-execution/types.js'
-import type { NodeExecutionState } from '../graph-executor.js'
+import type { NodeExecutionState } from '../graph/graph-executor.js'
 import type { ActivationAssessment } from './activation.js'
 
 const TERMINAL_STATUSES = new Set<ExecutionRecord['status']>(['completed', 'failed', 'cancelled'])

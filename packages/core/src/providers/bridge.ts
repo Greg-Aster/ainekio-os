@@ -18,21 +18,21 @@ import {
   buildOllamaChatMessages,
   normalizeOllamaChatResponse,
   resolveOllamaThinkingMode,
-} from '../ollama.js';
+} from '../models/ollama.js';
 import { callLlamaCpp } from './llama-cpp.js';
-import { loadBackendConfig, getBackendStatus } from '../llm-backend.js';
-import { loadDeploymentConfig } from '../deployment.js';
+import { loadBackendConfig, getBackendStatus } from '../models/llm-backend.js';
+import { loadDeploymentConfig } from '../system/deployment.js';
 import { callCloudProvider } from './cloud.js';
 import {
   callRemoteProvider as callDirectRemoteProvider,
   type RemoteProviderCredentials,
   type RemoteProviderName,
 } from './remote.js';
-import { getUserContext } from '../context.js';
-import { loadProviderPolicy, resolveProviderCredentials } from '../llm-config.js';
-import { loadFreshOperatorConfig } from '../config.js';
-import { assertResolvedRemoteHostSafe, isValidRemoteSessionId } from '../network-url-guard.js';
-import { getUserByUsername } from '../users.js';
+import { getUserContext } from '../storage/context.js';
+import { loadProviderPolicy, resolveProviderCredentials } from '../models/llm-config.js';
+import { loadFreshOperatorConfig } from '../settings/config.js';
+import { assertResolvedRemoteHostSafe, isValidRemoteSessionId } from '../security/network-url-guard.js';
+import { getUserByUsername } from '../auth/users.js';
 
 // Track if we've already logged the active backend
 let backendLoggedOnce = false;
@@ -218,7 +218,7 @@ export async function callProvider(
       escalate,
       getActiveBackend,
       getBackend,
-    } = await import('../escalation-backend.js');
+    } = await import('../models/escalation-backend.js');
 
     // Get configured backend from operator.json or explicit role metadata
     const preferredBackend = options.cliProvider || operatorConfig?.bigBrotherMode?.provider;
@@ -511,7 +511,7 @@ async function callLlamaCppProvider(
     contextWindow: options.contextWindow ?? backend.llamaCpp.contextWindow,
     capabilities: (options.modelCapabilities?.length ? options.modelCapabilities : backend.llamaCpp.capabilities) as Array<'text' | 'image'>,
   };
-  const { assertTrainingModelApproved } = await import('../adapters.js');
+  const { assertTrainingModelApproved } = await import('../training/adapters.js');
   await assertTrainingModelApproved(username, 'llama-cpp', config.model, { ...options, endpoint: config.endpoint });
   return callLlamaCpp(config, messages, options, onProgress);
 }
@@ -534,7 +534,7 @@ async function callOllamaProvider(
   const backendConfig = loadBackendConfig();
   const ollamaConfig = backendConfig.ollama;
   const model = options.model || ollamaConfig.defaultModel;
-  const { assertTrainingModelApproved } = await import('../adapters.js');
+  const { assertTrainingModelApproved } = await import('../training/adapters.js');
   await assertTrainingModelApproved(username, 'ollama', model);
   ollama.setEndpoint(ollamaConfig.endpoint);
   const imagePolicy = providerImagePolicyFromOptions(options)

@@ -43,7 +43,7 @@ import {
   type DesireStatusGroup,
   type DesireSource,
 } from '../../agency/index.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import { submitDesireAgent } from '../../queue/index.js';
 import {
   agencyFailure,

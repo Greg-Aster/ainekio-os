@@ -11,7 +11,7 @@ process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('State tests prohibit network') }
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
 await import('../index.js')
 const { recordEnvironmentObservation, subscribeEnvironmentActions, setEnvironmentBridgeEnabled } = await import('./store.js')
@@ -926,7 +926,7 @@ for (const outcome of ['resume', 'unknown', 'manual', 'reconnect', 'expired', 's
     const { getQueueSystem } = await import('../queue/queue-system.js')
     const { handleHttpRequest } = await import('../api/adapters/http.js')
     const { handleConfirmQueueCandidate } = await import('../api/handlers/unified-queue.js')
-    const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../sessions.js')
+    const { beginAuthenticatedRuntime, getAuthenticatedRuntimeId } = await import('../auth/sessions.js')
     if (!getAuthenticatedRuntimeId()) beginAuthenticatedRuntime()
     fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
     fs.copyFileSync(new URL('../../../../etc/queue.json', import.meta.url), path.join(root, 'etc/queue.json'))

@@ -5,7 +5,7 @@ import path from 'node:path';
 const root = process.cwd();
 const read = (relative: string) => fs.readFileSync(path.join(root, relative), 'utf8');
 
-const definitions = read('packages/core/src/agent-catalog-definitions.ts');
+const definitions = read('packages/core/src/agents/agent-catalog-definitions.ts');
 const workCatalog = read('packages/core/src/queue/agent-work-catalog.ts');
 const execution = read('packages/core/src/queue/execution-engine.ts');
 assert.ok(definitions.includes('AGENT_CATALOG_DEFINITIONS'), 'built-in metadata must have one canonical owner');

@@ -36,10 +36,10 @@ import type {
 } from '../active-operator/salience-live.js';
 import { loadConfig as loadActiveOperatorConfig } from '../active-operator/state-persister.js';
 import type { Desire } from '../agency/types.js';
-import { getBufferPathForUser } from '../conversation-buffer.js';
+import { getBufferPathForUser } from '../buffers/conversation-buffer.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import type { ExecutionStore } from '../durable-execution/store.js';
-import { ENCRYPTED_EXTENSION } from '../encryption.js';
+import { ENCRYPTED_EXTENSION } from '../security/encryption.js';
 import {
   executeParallelReflexAndModulation,
   resetParallelReflexState,
@@ -49,7 +49,7 @@ import {
 import type { EnvironmentPerception } from '../environment-interface/perception.js';
 import { getLatestEnvironmentObservation } from '../environment-interface/store.js';
 import type { EnvironmentObservation } from '../environment-interface/types.js';
-import type { PersonaCore } from '../identity.js';
+import type { PersonaCore } from '../auth/identity.js';
 import {
   readRobotAutonomyActivity,
   type RobotAutonomyActivityRecord,
@@ -58,8 +58,8 @@ import { DEFAULT_ROBOT_AUTONOMY_TASK_IDS } from '../nodes/robot-operator/autonom
 import { readActiveQueueItems } from '../queue/queue-persister.js';
 import type { AutonomyMode, QueuedTask, TaskInput } from '../queue/types.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
-import { readRobotOperatorBodyConnection } from '../robot-operator.js';
-import { resolvePath } from '../storage-client.js';
+import { readRobotOperatorBodyConnection } from '../robot/robot-operator.js';
+import { resolvePath } from '../storage/storage-client.js';
 import {
   clearForegroundEnvironmentContext,
   consumeAutonomousEpisodeAffect,

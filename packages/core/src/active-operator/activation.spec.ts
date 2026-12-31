@@ -8,7 +8,7 @@ import { selectActivatedOperations, type ActivationUpdate } from './activation.j
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'activation-'))
 process.env.METAHUMAN_ROOT = root
-const { registerProfileStorageConfigGetter } = await import('../path-builder.js')
+const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js')
 registerProfileStorageConfigGetter(username => ({ path: path.join(root, 'profiles', username), type: 'internal' }))
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
@@ -192,7 +192,7 @@ test('Semi admits multiple selected jobs independently; mode changes are applied
 })
 
 test('a disconnected body remains reported while model-selected nonphysical activity proceeds', async () => {
-  const { readRobotOperatorBodyConnection } = await import('../robot-operator.js')
+  const { readRobotOperatorBodyConnection } = await import('../robot/robot-operator.js')
   const { activeOperatorDispatchNode } = await import('../nodes/robot-operator/activation-dispatch.node.js')
   const { robotAutonomyTaskCatalogNode } = await import('../nodes/robot-operator/task-catalog.node.js')
   fs.mkdirSync(path.join(root, 'etc'), { recursive: true })
@@ -552,7 +552,7 @@ test('resolveActivationBaseline enforces 0% Semi baseline across Full carryover,
 })
 
 test('ModeController transitions and boot reset Semi Task Catalog baseline to 0% while preserving within-session accumulation', async () => {
-  const { setAuditEnabled } = await import('../audit.js')
+  const { setAuditEnabled } = await import('../system/audit.js')
   const { claimWorkCoordinatorOwnership } = await import('../queue/work-submission.js')
   const { getQueueSystem } = await import('../queue/queue-system.js')
   const { openExecutionStore } = await import('../durable-execution/storage.js')
@@ -706,8 +706,8 @@ test('ModeController transitions and boot reset Semi Task Catalog baseline to 0%
     await recordAssessment('semi-curiosity', 'semi', new Date().toISOString(), 'curiosity', 35)
     await waitTick()
     await controller.setMode('full', owner)
-    const { saveUserConfig } = await import('../config.js')
-    const { curiosityQuestionStore } = await import('../curiosity-questions.js')
+    const { saveUserConfig } = await import('../settings/config.js')
+    const { curiosityQuestionStore } = await import('../curiosity/curiosity-questions.js')
     saveUserConfig('curiosity.json', {
       maxOpenQuestions: 2,
       researchMode: 'local',

@@ -356,7 +356,7 @@ test('monitor delivers real catalog changes across repeated atomic config replac
   fs.writeFileSync(path.join(etc, 'services.json'), JSON.stringify({ services: {} }));
   fs.mkdirSync(path.join(agents, 'organizer'));
   fs.writeFileSync(path.join(agents, 'organizer/cli.ts'), 'export {};');
-  const { AgentCatalogService } = await import('../../agent-catalog.js');
+  const { AgentCatalogService } = await import('../../agents/agent-catalog.js');
   const { TriggerConfigService } = await import('../../queue/trigger-config-service.js');
   const { eventBus } = await import('../../infrastructure/event-bus/client.js');
   eventBus.disconnect();

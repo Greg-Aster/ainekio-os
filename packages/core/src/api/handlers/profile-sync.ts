@@ -1,15 +1,15 @@
 /** Thin profile-sync transport over the canonical Core owners. */
 
-import { audit } from '../../audit.js'
-import type { EpisodicEvent } from '../../memory.js'
-import { scanEpisodicMemoryRecords } from '../../memory.js'
+import { audit } from '../../system/audit.js'
+import type { EpisodicEvent } from '../../memory/memory.js'
+import { scanEpisodicMemoryRecords } from '../../memory/memory.js'
 import {
   SyncValidationError,
   exportProfileSyncBundle,
   importProfileSyncBundle,
   isProfileLockedError,
-} from '../../profile-sync.js'
-import { getUserByUsername, verifyUserPassword } from '../../users.js'
+} from '../../profiles/profile-sync.js'
+import { getUserByUsername, verifyUserPassword } from '../../auth/users.js'
 import type { UnifiedRequest, UnifiedResponse } from '../types.js'
 import { successResponse } from '../types.js'
 

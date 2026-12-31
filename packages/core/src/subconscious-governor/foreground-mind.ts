@@ -8,14 +8,14 @@
  */
 
 import fs from 'node:fs';
-import { loadBufferForUser } from '../conversation-buffer.js';
-import { ENCRYPTED_EXTENSION } from '../encryption.js';
-import { getActiveFacet } from '../identity.js';
+import { loadBufferForUser } from '../buffers/conversation-buffer.js';
+import { ENCRYPTED_EXTENSION } from '../security/encryption.js';
+import { getActiveFacet } from '../auth/identity.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
-import { scanEpisodicMemoryRecords } from '../memory.js';
-import { getProfilePaths } from '../paths.js';
+import { scanEpisodicMemoryRecords } from '../memory/memory.js';
+import { getProfilePaths } from '../storage/paths.js';
 import { registerForegroundMindHooks } from '../queue/runtime-hooks.js';
-import { storageClient } from '../storage-client.js';
+import { storageClient } from '../storage/storage-client.js';
 import type { ExecutionStore } from '../durable-execution/store.js';
 import type { EnvironmentObservation } from '../environment-interface/types.js';
 import { isImplausibleCompanionAffordanceLabel, sanitizePlausibleSceneSummary } from '../types/environment.js';

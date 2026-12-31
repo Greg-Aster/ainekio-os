@@ -4,9 +4,9 @@
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { getActiveFacet, loadPersonaWithFacet } from '../../identity.js';
+import { getActiveFacet, loadPersonaWithFacet } from '../../auth/identity.js';
 import { PersonaFormatterNode } from '../cognitive/persona-formatter.node.js';
-import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona/persona-lora-lifecycle.js';
 
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const source = inputs.selectedContext?.sources?.persona;

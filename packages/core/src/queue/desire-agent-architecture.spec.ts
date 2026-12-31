@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
-import { ROOT } from '../paths.js'
+import { ROOT } from '../storage/paths.js'
 
 function source(relativePath: string): string {
   return fs.readFileSync(path.join(ROOT, relativePath), 'utf8')
@@ -61,7 +61,7 @@ test('Desire Agent is the sole public trigger and lifecycle admission owner', ()
     assert.doesNotMatch(contents, /submitDesire(?:Planning|Execution|OutcomeReview)/)
   }
 
-  const conversationBuffer = source('packages/core/src/conversation-buffer.ts')
+  const conversationBuffer = source('packages/core/src/buffers/conversation-buffer.ts')
   assert.doesNotMatch(conversationBuffer, /userInitiated|messageId: appendedUserMessage|observedAt: appendedUserMessage/)
   assert.doesNotMatch(source('packages/core/src/queue/trigger-manager.ts'), /userInitiatedEvent/)
 })

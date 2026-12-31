@@ -22058,7 +22058,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/adapters-review.spec.ts",
+      "path": "packages/core/src/training/adapters-review.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22070,7 +22070,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/adapters-training.spec.ts",
+      "path": "packages/core/src/training/adapters-training.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22082,7 +22082,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/adapters.ts",
+      "path": "packages/core/src/training/adapters.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22454,7 +22454,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-bootstrap.ts",
+      "path": "packages/core/src/agents/agent-bootstrap.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22466,7 +22466,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-catalog-api.spec.ts",
+      "path": "packages/core/src/agents/agent-catalog-api.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22478,7 +22478,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-catalog-definitions.ts",
+      "path": "packages/core/src/agents/agent-catalog-definitions.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22490,7 +22490,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-catalog.spec.ts",
+      "path": "packages/core/src/agents/agent-catalog.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22502,7 +22502,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-catalog.ts",
+      "path": "packages/core/src/agents/agent-catalog.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22514,7 +22514,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-executable-resolver.ts",
+      "path": "packages/core/src/agents/agent-executable-resolver.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22526,7 +22526,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-monitor-descriptors.ts",
+      "path": "packages/core/src/agents/agent-monitor-descriptors.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22538,7 +22538,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-monitor-registry.ts",
+      "path": "packages/core/src/agents/agent-monitor-registry.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22550,7 +22550,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-monitor-types.ts",
+      "path": "packages/core/src/agents/agent-monitor-types.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22562,7 +22562,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-monitor.ts",
+      "path": "packages/core/src/agents/agent-monitor.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22574,7 +22574,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-process-runner.spec.ts",
+      "path": "packages/core/src/agents/agent-process-runner.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -22586,7 +22586,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/agent-process-runner.ts",
+      "path": "packages/core/src/agents/agent-process-runner.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -24938,7 +24938,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/audit.ts",
+      "path": "packages/core/src/system/audit.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25058,7 +25058,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/buffer-admission-memory.spec.ts",
+      "path": "packages/core/src/buffers/buffer-admission-memory.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25070,7 +25070,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/buffer-admission.ts",
+      "path": "packages/core/src/buffers/buffer-admission.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25082,7 +25082,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/buffer-locks.ts",
+      "path": "packages/core/src/buffers/buffer-locks.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25094,7 +25094,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/buffer-ownership.spec.ts",
+      "path": "packages/core/src/buffers/buffer-ownership.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25106,7 +25106,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/chat-settings.ts",
+      "path": "packages/core/src/settings/chat-settings.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25130,7 +25130,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/cloudflare-exposure.spec.ts",
+      "path": "packages/core/src/tunnels/cloudflare-exposure.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25142,7 +25142,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/cloudflare-exposure.ts",
+      "path": "packages/core/src/tunnels/cloudflare-exposure.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25154,7 +25154,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/cloudflare-tunnel.ts",
+      "path": "packages/core/src/tunnels/cloudflare-tunnel.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25166,7 +25166,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/cognitive-graph-contract.ts",
+      "path": "packages/core/src/graph/cognitive-graph-contract.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25178,7 +25178,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/cognitive-graph-schema.spec.ts",
+      "path": "packages/core/src/graph/cognitive-graph-schema.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25190,7 +25190,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/cognitive-graph-schema.ts",
+      "path": "packages/core/src/graph/cognitive-graph-schema.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25202,7 +25202,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/cognitive-mode.ts",
+      "path": "packages/core/src/graph/cognitive-mode.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25214,7 +25214,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/config.ts",
+      "path": "packages/core/src/settings/config.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25310,7 +25310,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/context-serialization.spec.ts",
+      "path": "packages/core/src/storage/context-serialization.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25322,7 +25322,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/context-serialization.ts",
+      "path": "packages/core/src/storage/context-serialization.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25334,7 +25334,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/context.ts",
+      "path": "packages/core/src/storage/context.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25346,7 +25346,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/conversation-buffer.spec.ts",
+      "path": "packages/core/src/buffers/conversation-buffer.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25358,7 +25358,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/conversation-buffer.ts",
+      "path": "packages/core/src/buffers/conversation-buffer.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25370,7 +25370,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/conversation-capture-failure.spec.ts",
+      "path": "packages/core/src/buffers/conversation-capture-failure.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25382,7 +25382,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/conversation-memory-idempotency.spec.ts",
+      "path": "packages/core/src/buffers/conversation-memory-idempotency.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25394,7 +25394,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/curiosity-memory-sampling.spec.ts",
+      "path": "packages/core/src/curiosity/curiosity-memory-sampling.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25406,7 +25406,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/curiosity-memory-sampling.ts",
+      "path": "packages/core/src/curiosity/curiosity-memory-sampling.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25418,7 +25418,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/curiosity-questions.spec.ts",
+      "path": "packages/core/src/curiosity/curiosity-questions.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25430,7 +25430,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/curiosity-questions.ts",
+      "path": "packages/core/src/curiosity/curiosity-questions.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25442,7 +25442,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/deployment.ts",
+      "path": "packages/core/src/system/deployment.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25454,7 +25454,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/dream-memory-indexing.spec.ts",
+      "path": "packages/core/src/memory/dream-memory-indexing.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25466,7 +25466,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/embeddings.ts",
+      "path": "packages/core/src/models/embeddings.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25478,7 +25478,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/encryption-manager.spec.ts",
+      "path": "packages/core/src/security/encryption-manager.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25490,7 +25490,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/encryption-manager.ts",
+      "path": "packages/core/src/security/encryption-manager.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25502,7 +25502,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/encryption.ts",
+      "path": "packages/core/src/security/encryption.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25514,7 +25514,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/env-config.ts",
+      "path": "packages/core/src/settings/env-config.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25526,7 +25526,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/environment-bridge-owner.spec.ts",
+      "path": "packages/core/src/robot/environment-bridge-owner.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25538,7 +25538,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/environment-conversation-memory.spec.ts",
+      "path": "packages/core/src/memory/environment-conversation-memory.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25550,7 +25550,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/environment-training-bank.spec.ts",
+      "path": "packages/core/src/training/environment-training-bank.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25562,7 +25562,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/environment-training-bank.ts",
+      "path": "packages/core/src/training/environment-training-bank.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25574,7 +25574,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/environment-training-promotion.ts",
+      "path": "packages/core/src/training/environment-training-promotion.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25598,7 +25598,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/escalation-backend.spec.ts",
+      "path": "packages/core/src/models/escalation-backend.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25610,7 +25610,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/escalation-backend.ts",
+      "path": "packages/core/src/models/escalation-backend.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25622,7 +25622,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/escalation-constants.ts",
+      "path": "packages/core/src/models/escalation-constants.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25634,7 +25634,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/external-storage.spec.ts",
+      "path": "packages/core/src/storage/external-storage.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25646,7 +25646,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/external-storage.ts",
+      "path": "packages/core/src/storage/external-storage.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25682,7 +25682,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/graph-executor.spec.ts",
+      "path": "packages/core/src/graph/graph-executor.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25694,7 +25694,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/graph-executor.ts",
+      "path": "packages/core/src/graph/graph-executor.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25706,7 +25706,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/graph-loading.spec.ts",
+      "path": "packages/core/src/graph/graph-loading.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25718,7 +25718,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/graph-runtime.spec.ts",
+      "path": "packages/core/src/graph/graph-runtime.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25730,7 +25730,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/graph-runtime.ts",
+      "path": "packages/core/src/graph/graph-runtime.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25742,7 +25742,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/graph-streaming.ts",
+      "path": "packages/core/src/graph/graph-streaming.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25778,7 +25778,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/identity.ts",
+      "path": "packages/core/src/auth/identity.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25862,7 +25862,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/inner-dialogue-idempotency.spec.ts",
+      "path": "packages/core/src/buffers/inner-dialogue-idempotency.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25874,7 +25874,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/llama-cpp.spec.ts",
+      "path": "packages/core/src/models/llama-cpp.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25886,7 +25886,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/llm-backend.ts",
+      "path": "packages/core/src/models/llm-backend.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25898,7 +25898,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/llm-config.ts",
+      "path": "packages/core/src/models/llm-config.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25922,7 +25922,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/locks.spec.ts",
+      "path": "packages/core/src/system/locks.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25934,7 +25934,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/locks.ts",
+      "path": "packages/core/src/system/locks.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25946,7 +25946,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/logger.ts",
+      "path": "packages/core/src/system/logger.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25958,7 +25958,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/logging.ts",
+      "path": "packages/core/src/system/logging.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25970,7 +25970,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/luks.ts",
+      "path": "packages/core/src/security/luks.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25982,7 +25982,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/memory-content-filter.ts",
+      "path": "packages/core/src/memory/memory-content-filter.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -25994,7 +25994,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/memory-enrichment.spec.ts",
+      "path": "packages/core/src/memory/memory-enrichment.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26006,7 +26006,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/memory-idempotency.spec.ts",
+      "path": "packages/core/src/memory/memory-idempotency.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26018,7 +26018,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/memory-index-attribution.spec.ts",
+      "path": "packages/core/src/memory/memory-index-attribution.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26030,7 +26030,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/memory-metrics-cache.ts",
+      "path": "packages/core/src/memory/memory-metrics-cache.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26042,7 +26042,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/memory-policy.ts",
+      "path": "packages/core/src/memory/memory-policy.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26054,7 +26054,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/memory-tool-parameters.spec.ts",
+      "path": "packages/core/src/memory/memory-tool-parameters.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26066,7 +26066,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/memory-validation.ts",
+      "path": "packages/core/src/memory/memory-validation.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26078,7 +26078,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/memory.ts",
+      "path": "packages/core/src/memory/memory.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26126,7 +26126,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/mobile-release.ts",
+      "path": "packages/core/src/system/mobile-release.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26138,7 +26138,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/model-artifacts.spec.ts",
+      "path": "packages/core/src/models/model-artifacts.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26150,7 +26150,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/model-artifacts.ts",
+      "path": "packages/core/src/models/model-artifacts.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26162,7 +26162,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/model-defaults.ts",
+      "path": "packages/core/src/models/model-defaults.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26174,7 +26174,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/model-resolver-role.spec.ts",
+      "path": "packages/core/src/models/model-resolver-role.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26186,7 +26186,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/model-resolver.ts",
+      "path": "packages/core/src/models/model-resolver.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26198,7 +26198,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/model-roles.ts",
+      "path": "packages/core/src/models/model-roles.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26210,7 +26210,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/model-router-embeddings.spec.ts",
+      "path": "packages/core/src/models/model-router-embeddings.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26222,7 +26222,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/model-router.ts",
+      "path": "packages/core/src/models/model-router.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26234,7 +26234,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/mood-settings.ts",
+      "path": "packages/core/src/settings/mood-settings.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -26246,7 +26246,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/mood.spec.ts",
+      "path": "packages/core/src/settings/mood.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29150,7 +29150,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/ollama-lora.spec.ts",
+      "path": "packages/core/src/models/ollama-lora.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29162,7 +29162,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/ollama-lora.ts",
+      "path": "packages/core/src/models/ollama-lora.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29174,7 +29174,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/ollama.ts",
+      "path": "packages/core/src/models/ollama.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29186,7 +29186,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/onboarding.ts",
+      "path": "packages/core/src/auth/onboarding.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29210,7 +29210,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/path-builder-encryption.spec.ts",
+      "path": "packages/core/src/security/path-builder-encryption.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29222,7 +29222,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/path-builder.ts",
+      "path": "packages/core/src/storage/path-builder.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29246,7 +29246,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/path-security.ts",
+      "path": "packages/core/src/security/path-security.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29258,7 +29258,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/paths.ts",
+      "path": "packages/core/src/storage/paths.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29270,7 +29270,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/persona-facets.spec.ts",
+      "path": "packages/core/src/persona/persona-facets.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29282,7 +29282,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/persona-facets.ts",
+      "path": "packages/core/src/persona/persona-facets.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29294,7 +29294,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/persona-insights.spec.ts",
+      "path": "packages/core/src/persona/persona-insights.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29306,7 +29306,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/persona-insights.ts",
+      "path": "packages/core/src/persona/persona-insights.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29318,7 +29318,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/persona-learning.spec.ts",
+      "path": "packages/core/src/persona/persona-learning.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29330,7 +29330,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/persona-learning.ts",
+      "path": "packages/core/src/persona/persona-learning.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29342,7 +29342,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/persona-summary.spec.ts",
+      "path": "packages/core/src/persona/persona-summary.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29354,7 +29354,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/persona-summary.ts",
+      "path": "packages/core/src/persona/persona-summary.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29462,7 +29462,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/policy.ts",
+      "path": "packages/core/src/security/policy.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29474,7 +29474,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/profile-migration.ts",
+      "path": "packages/core/src/profiles/profile-migration.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29486,7 +29486,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/profile-sync-buffer.spec.ts",
+      "path": "packages/core/src/profiles/profile-sync-buffer.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29498,7 +29498,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/profile-sync.spec.ts",
+      "path": "packages/core/src/profiles/profile-sync.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29510,7 +29510,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/profile-sync.ts",
+      "path": "packages/core/src/profiles/profile-sync.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29522,7 +29522,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/profile.ts",
+      "path": "packages/core/src/profiles/profile.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29534,7 +29534,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/progress-tracker.ts",
+      "path": "packages/core/src/system/progress-tracker.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29714,7 +29714,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/psychoanalyzer-config.spec.ts",
+      "path": "packages/core/src/settings/psychoanalyzer-config.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29726,7 +29726,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/psychoanalyzer-config.ts",
+      "path": "packages/core/src/settings/psychoanalyzer-config.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29738,7 +29738,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/recovery-codes.ts",
+      "path": "packages/core/src/security/recovery-codes.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29750,7 +29750,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/response-buffer.spec.ts",
+      "path": "packages/core/src/buffers/response-buffer.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29762,7 +29762,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/response-buffer.ts",
+      "path": "packages/core/src/buffers/response-buffer.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29774,7 +29774,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/robot-operator.spec.ts",
+      "path": "packages/core/src/robot/robot-operator.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29786,7 +29786,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/robot-operator.ts",
+      "path": "packages/core/src/robot/robot-operator.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29798,7 +29798,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/robot-status-live.spec.ts",
+      "path": "packages/core/src/robot/robot-status-live.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29810,7 +29810,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/robot-status-live.ts",
+      "path": "packages/core/src/robot/robot-status-live.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29822,7 +29822,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/robot-status.spec.ts",
+      "path": "packages/core/src/robot/robot-status.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29834,7 +29834,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/robot-status.ts",
+      "path": "packages/core/src/robot/robot-status.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29846,7 +29846,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/runpod-config.ts",
+      "path": "packages/core/src/training/runpod-config.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29858,7 +29858,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/runtime-mode.ts",
+      "path": "packages/core/src/system/runtime-mode.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29870,7 +29870,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/s3-upload.ts",
+      "path": "packages/core/src/storage/s3-upload.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29882,7 +29882,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/safe-file.spec.ts",
+      "path": "packages/core/src/storage/safe-file.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29894,7 +29894,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/safe-file.ts",
+      "path": "packages/core/src/storage/safe-file.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29906,7 +29906,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/security-policy.spec.ts",
+      "path": "packages/core/src/security/security-policy.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29918,7 +29918,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/security-policy.ts",
+      "path": "packages/core/src/security/security-policy.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29942,7 +29942,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/sessions.spec.ts",
+      "path": "packages/core/src/auth/sessions.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29954,7 +29954,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/sessions.ts",
+      "path": "packages/core/src/auth/sessions.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29966,7 +29966,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/skills.ts",
+      "path": "packages/core/src/tools/skills.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29978,7 +29978,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/sleep-config.spec.ts",
+      "path": "packages/core/src/settings/sleep-config.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -29990,7 +29990,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/sleep-config.ts",
+      "path": "packages/core/src/settings/sleep-config.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30002,7 +30002,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/sleep-runtime.ts",
+      "path": "packages/core/src/settings/sleep-runtime.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30014,7 +30014,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/storage-client.spec.ts",
+      "path": "packages/core/src/storage/storage-client.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30026,7 +30026,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/storage-client.ts",
+      "path": "packages/core/src/storage/storage-client.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30038,7 +30038,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/stt.spec.ts",
+      "path": "packages/core/src/stt/stt.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30050,7 +30050,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/stt.ts",
+      "path": "packages/core/src/stt/stt.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30074,7 +30074,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/system-activity.ts",
+      "path": "packages/core/src/system/system-activity.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30410,7 +30410,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/tool-catalog.ts",
+      "path": "packages/core/src/tools/tool-catalog.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30422,7 +30422,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/tool-executor-config.ts",
+      "path": "packages/core/src/tools/tool-executor-config.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30434,7 +30434,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-automation.spec.ts",
+      "path": "packages/core/src/training/training-automation.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30446,7 +30446,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-automation.ts",
+      "path": "packages/core/src/training/training-automation.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30458,7 +30458,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-config.ts",
+      "path": "packages/core/src/training/training-config.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30470,7 +30470,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-dataset-history.spec.ts",
+      "path": "packages/core/src/training/training-dataset-history.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30482,7 +30482,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-dataset.spec.ts",
+      "path": "packages/core/src/training/training-dataset.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30494,7 +30494,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-dataset.ts",
+      "path": "packages/core/src/training/training-dataset.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30506,7 +30506,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-launch.spec.ts",
+      "path": "packages/core/src/training/training-launch.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30518,7 +30518,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-launch.ts",
+      "path": "packages/core/src/training/training-launch.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30530,7 +30530,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-lifecycle.spec.ts",
+      "path": "packages/core/src/training/training-lifecycle.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30542,7 +30542,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-mode-objectives.spec.ts",
+      "path": "packages/core/src/training/training-mode-objectives.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30554,7 +30554,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-process.spec.ts",
+      "path": "packages/core/src/training/training-process.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30566,7 +30566,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-process.ts",
+      "path": "packages/core/src/training/training-process.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30578,7 +30578,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/training-schema.ts",
+      "path": "packages/core/src/training/training-schema.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30590,7 +30590,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/trust-coupling.ts",
+      "path": "packages/core/src/security/trust-coupling.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30602,7 +30602,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/tts-config.spec.ts",
+      "path": "packages/core/src/tts/tts-config.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30614,7 +30614,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/tts-node-ownership.spec.ts",
+      "path": "packages/core/src/tts/tts-node-ownership.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30626,7 +30626,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/tts-synthesis-ownership.spec.ts",
+      "path": "packages/core/src/tts/tts-synthesis-ownership.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30638,7 +30638,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/tts.ts",
+      "path": "packages/core/src/tts/tts.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30830,7 +30830,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/update-ownership.spec.ts",
+      "path": "packages/core/src/system/update-ownership.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30842,7 +30842,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/user-resolver.ts",
+      "path": "packages/core/src/auth/user-resolver.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30854,7 +30854,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/users.ts",
+      "path": "packages/core/src/auth/users.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30866,7 +30866,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/uuid.ts",
+      "path": "packages/core/src/system/uuid.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30878,7 +30878,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/vector-index.spec.ts",
+      "path": "packages/core/src/memory/vector-index.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30890,7 +30890,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/vector-index.ts",
+      "path": "packages/core/src/memory/vector-index.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30902,7 +30902,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/veracrypt.ts",
+      "path": "packages/core/src/security/veracrypt.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30914,7 +30914,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/visual-observation.ts",
+      "path": "packages/core/src/robot/visual-observation.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30926,7 +30926,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/voice-service-manager.spec.ts",
+      "path": "packages/core/src/tts/voice-service-manager.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30938,7 +30938,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/voice-service-manager.ts",
+      "path": "packages/core/src/tts/voice-service-manager.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30950,7 +30950,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/voice-service-ownership.spec.ts",
+      "path": "packages/core/src/tts/voice-service-ownership.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],
@@ -30962,7 +30962,7 @@
     },
     {
       "repo": "metahuman",
-      "path": "packages/core/src/voice-service-readiness.spec.ts",
+      "path": "packages/core/src/tts/voice-service-readiness.spec.ts",
       "status": "remaining",
       "reviewedSha256": null,
       "reviewedRanges": [],

@@ -7,8 +7,8 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { loadCognitiveMode, type CognitiveModeId } from '../../cognitive-mode.js';
-import { computeSecurityPolicy, type SessionInfo } from '../../security-policy.js';
+import { loadCognitiveMode, type CognitiveModeId } from '../../graph/cognitive-mode.js';
+import { computeSecurityPolicy, type SessionInfo } from '../../security/security-policy.js';
 
 /**
  * GET /api/security/policy - Get current security policy for the UI

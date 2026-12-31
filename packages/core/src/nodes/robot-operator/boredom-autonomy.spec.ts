@@ -18,7 +18,7 @@ fs.symlinkSync(path.join(ROOT, 'brain/agents'), path.join(testRoot, 'brain/agent
 globalThis.fetch = async () => { throw new Error('Network access is forbidden in the autonomy contract fixture'); };
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
 after(() => {
   fs.rmSync(testRoot, { recursive: true, force: true });

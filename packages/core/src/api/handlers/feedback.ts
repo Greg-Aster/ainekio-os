@@ -1,8 +1,8 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { audit } from '../../audit.js';
-import { captureEvent } from '../../memory.js';
+import { audit } from '../../system/audit.js';
+import { captureEvent } from '../../memory/memory.js';
 import { createHelpTicket } from '../../help-tickets/index.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 const validTargetTypes = ['conversation', 'task', 'memory'] as const;

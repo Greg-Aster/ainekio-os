@@ -1,11 +1,11 @@
 import { compactEnvironmentPayload, isRecord, resolveProfileUsername } from './context-builder-helpers.js';
 import type { NodeExecutionContext } from '../types.js';
-import { projectRobotStatusContext } from '../../robot-status.js';
-import type { readRobotStatusLive } from '../../robot-status-live.js';
-import { serializeContext } from '../../context-serialization.js';
+import { projectRobotStatusContext } from '../../robot/robot-status.js';
+import type { readRobotStatusLive } from '../../robot/robot-status-live.js';
+import { serializeContext } from '../../storage/context-serialization.js';
 import { compactLocomotionMeasurement, filterExecutionLoopChurn } from '../../durable-execution/execution-context-helpers.js';
-import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
-import { storageClient } from '../../storage-client.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona/persona-lora-lifecycle.js';
+import { storageClient } from '../../storage/storage-client.js';
 import type { EnvironmentObservation, EnvironmentVisualFrame } from '../../environment-interface/index.js';
 import { buildEnvironmentSelectorEnvelope } from '../../environment-interface/task-selection.js';
 

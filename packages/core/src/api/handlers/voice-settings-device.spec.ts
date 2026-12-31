@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { getVoiceServiceConfig } from '../../voice-service-manager.js'
+import { getVoiceServiceConfig } from '../../tts/voice-service-manager.js'
 import { handleSaveVoiceSettings } from './voice-settings.js'
 
 const request = (role: 'owner' | 'standard' | 'guest', body: unknown) => ({

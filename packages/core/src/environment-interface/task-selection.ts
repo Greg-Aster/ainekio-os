@@ -1,4 +1,4 @@
-import { projectRobotStatusContext } from '../robot-status.js'
+import { projectRobotStatusContext } from '../robot/robot-status.js'
 import { projectSelectorState } from '../infrastructure/environment-projection.js'
 import { normalizeLocomotionGoal } from './active-task.js'
 import { normalizeEnvironmentTargetBox } from './visual-approach.js'
@@ -245,7 +245,7 @@ export function projectEnvironmentHistory(value: unknown) {
 export interface EnvironmentSelectorEnvelopeInput {
   /** Frames selected alongside the attached images, in the same order. */
   visualFrames?: EnvironmentVisualFrame[];
-  observationHistory?: import('../visual-observation.js').VisualObservationRecord[];
+  observationHistory?: import('../robot/visual-observation.js').VisualObservationRecord[];
   execution?: unknown;
   activeExecutions?: EnvironmentExecutionTarget[];
   instruction: string;

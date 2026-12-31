@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DesireQuestionTransitionNode } from '../nodes/agency/desire-question-transition.node.js'
-import { storageClient } from '../storage-client.js'
+import { storageClient } from '../storage/storage-client.js'
 import {
   addScratchpadEntryToFolder,
   advanceDesireMilestone,
@@ -25,7 +25,7 @@ import {
   saveDesireReviewToFolder,
 } from './storage.js'
 import { DEFAULT_AGENCY_CONFIG } from './config.js'
-import { systemPaths } from '../path-builder.js'
+import { systemPaths } from '../storage/path-builder.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { archiveDesireWork } from './desire-outcome-service.js'

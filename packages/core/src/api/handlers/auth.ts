@@ -8,18 +8,18 @@
 import { randomUUID } from 'node:crypto';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { getUser, getUserByUsername, authenticateUser, listUsers, createUser, hasOwner, isReservedUsername, updateUserMetadata, getProfileStorageConfig, deleteUser, updatePassword, verifyUserPassword, updateUsername } from '../../users.js';
-import type { ProfileStorageConfig } from '../../users.js';
-import { createSession, deleteSession, deleteUserSessions, selectAuthenticatedSession, clearAuthenticatedUser } from '../../sessions.js';
+import { getUser, getUserByUsername, authenticateUser, listUsers, createUser, hasOwner, isReservedUsername, updateUserMetadata, getProfileStorageConfig, deleteUser, updatePassword, verifyUserPassword, updateUsername } from '../../auth/users.js';
+import type { ProfileStorageConfig } from '../../auth/users.js';
+import { createSession, deleteSession, deleteUserSessions, selectAuthenticatedSession, clearAuthenticatedUser } from '../../auth/sessions.js';
 import { isWorkCoordinatorOwner } from '../../queue/work-coordinator-ownership.js';
-import { initializeProfile } from '../../profile.js';
-import { unlockProfile, lockProfile, getEncryptionStatus } from '../../encryption-manager.js';
-import { audit } from '../../audit.js';
-import { createLogger } from '../../logger.js';
-import { getSession } from '../../sessions.js';
-import { generateRecoveryCodes, saveRecoveryCodes, verifyRecoveryCode } from '../../recovery-codes.js';
-import { getProfilePaths } from '../../paths.js';
-import { importProfileSyncBundle, saveProfileSyncConfig, validateProfileSyncBundle, validateProfileSyncConfig } from '../../profile-sync.js';
+import { initializeProfile } from '../../profiles/profile.js';
+import { unlockProfile, lockProfile, getEncryptionStatus } from '../../security/encryption-manager.js';
+import { audit } from '../../system/audit.js';
+import { createLogger } from '../../system/logger.js';
+import { getSession } from '../../auth/sessions.js';
+import { generateRecoveryCodes, saveRecoveryCodes, verifyRecoveryCode } from '../../security/recovery-codes.js';
+import { getProfilePaths } from '../../storage/paths.js';
+import { importProfileSyncBundle, saveProfileSyncConfig, validateProfileSyncBundle, validateProfileSyncConfig } from '../../profiles/profile-sync.js';
 
 const profileSyncLogger = createLogger('profile-sync');
 // RFC 6265bis persistent cookie ceiling (400 days) so browser cookies survive restarts until explicit logout.

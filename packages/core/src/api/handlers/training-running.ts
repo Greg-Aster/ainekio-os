@@ -6,7 +6,7 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { listTrainingProcesses } from '../../training-process.js';
+import { listTrainingProcesses } from '../../training/training-process.js';
 import {
   mapTrainingHandlerError,
   requireOwnerTrainingAccess,

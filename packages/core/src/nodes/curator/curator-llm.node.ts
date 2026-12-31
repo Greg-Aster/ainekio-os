@@ -1,5 +1,5 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { isModelRole, MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { isModelRole, MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 /**
  * Curator LLM Node
  * Generates conversational exchanges from raw memories
@@ -7,8 +7,8 @@ import { isModelRole, MODEL_ROLE_OPTIONS } from '../../model-roles.js';
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { createHash } from 'node:crypto';
-import { episodicSourceHash } from '../../memory.js';
-import { callLLM } from '../../model-router.js';
+import { episodicSourceHash } from '../../memory/memory.js';
+import { callLLM } from '../../models/model-router.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import {
   CURATOR_POLICY_VERSION,

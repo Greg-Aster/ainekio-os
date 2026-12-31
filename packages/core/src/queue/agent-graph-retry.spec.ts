@@ -12,20 +12,20 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-agent-graph-retry-
 process.env.METAHUMAN_ROOT = root
 const core = path.resolve(import.meta.dirname, '..')
 const fixture = path.join(root, 'agent.mts')
-const resolver = await import('../agent-executable-resolver.js')
-mock.module('../agent-executable-resolver.js', { namedExports: { ...resolver,
+const resolver = await import('../agents/agent-executable-resolver.js')
+mock.module('../agents/agent-executable-resolver.js', { namedExports: { ...resolver,
   resolveAgentExecutablePath: () => fixture,
   resolveAgentRunner: () => path.resolve(core, '../../../node_modules/.bin/tsx'),
 } })
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
-const { createUser } = await import('../users.js')
-const { getProfilePaths } = await import('../path-builder.js')
+const { createUser } = await import('../auth/users.js')
+const { getProfilePaths } = await import('../storage/path-builder.js')
 const { getQueueManager } = await import('./unified-queue-manager.js')
 const { TriggerManager } = await import('./trigger-manager.js')
 const { ExecutionEngine } = await import('./execution-engine.js')
 const { openExecutionStore } = await import('../durable-execution/storage.js')
-const { scanEpisodicMemoryRecords } = await import('../memory.js')
+const { scanEpisodicMemoryRecords } = await import('../memory/memory.js')
 const username = 'graph-retry-fixture'
 createUser(username, 'fixture-only-password', 'owner')
 const profile = getProfilePaths(username)

@@ -1,7 +1,7 @@
 import {
   readEnvironmentTrainingBank,
   readEnvironmentTrainingEvidenceForProfile, saveEnvironmentTrainingProposal,
-} from '../../environment-training-bank.js'
+} from '../../training/environment-training-bank.js'
 import { defineNode } from '../types.js'
 import { environmentTrainingReviewInputSchema, environmentTrainingReviewSaveSchema } from './training-review.schemas.js'
 

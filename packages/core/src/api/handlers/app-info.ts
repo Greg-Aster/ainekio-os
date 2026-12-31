@@ -6,7 +6,7 @@ import type { UnifiedRequest, UnifiedResponse } from '../types.js'
 import { successResponse } from '../types.js'
 import fs from 'node:fs'
 import path from 'node:path'
-import { systemPaths } from '../../path-builder.js'
+import { systemPaths } from '../../storage/path-builder.js'
 
 export async function handleAppInfo(_req: UnifiedRequest): Promise<UnifiedResponse> {
   const mobile = process.env.METAHUMAN_MOBILE === 'true'

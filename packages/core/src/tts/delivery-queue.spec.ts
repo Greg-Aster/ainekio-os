@@ -16,9 +16,9 @@ import {
   queueTTS,
   updateTTSDelivery,
 } from './delivery-queue.js';
-import { initializeEncryption, lockProfile, unlockProfile } from '../encryption.js';
-import { registerProfileStorageConfigGetter, systemPaths } from '../path-builder.js';
-import { getProfileStorageConfig } from '../users.js';
+import { initializeEncryption, lockProfile, unlockProfile } from '../security/encryption.js';
+import { registerProfileStorageConfigGetter, systemPaths } from '../storage/path-builder.js';
+import { getProfileStorageConfig } from '../auth/users.js';
 
 function createTestStore() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-tts-delivery-'));

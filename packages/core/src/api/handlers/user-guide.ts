@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse, notFoundResponse, errorResponse } from '../types.js';
-import { systemPaths } from '../../paths.js';
+import { systemPaths } from '../../storage/paths.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 

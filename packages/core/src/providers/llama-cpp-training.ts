@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
-import { loadBackendConfig } from '../llm-backend.js'
+import { loadBackendConfig } from '../models/llm-backend.js'
 
 const execFileAsync = promisify(execFile)
 

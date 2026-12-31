@@ -30,14 +30,14 @@ import {
   getActiveBackend,
   getBackend,
   ensureBackendsInitialized,
-} from '../../escalation-backend.js';
+} from '../../models/escalation-backend.js';
 import { executeBigBrotherTool } from '../../terminal/client.js';
 import type { TerminalAccess, TerminalProvider } from '../../terminal/types.js';
 import { detectTerminalOnlineExposure } from '../../terminal/trust-policy.js';
-import { resolveBigBrotherDelegationModel } from '../../model-resolver.js';
-import { callLLM } from '../../model-router.js';
+import { resolveBigBrotherDelegationModel } from '../../models/model-resolver.js';
+import { callLLM } from '../../models/model-router.js';
 import { assertAgencyOwner, loadConfig as loadAgencyConfig } from '../../agency/config.js';
-import { loadTrustLevel, type TrustLevel } from '../../skills.js';
+import { loadTrustLevel, type TrustLevel } from '../../tools/skills.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { throwIfSignalAborted } from '../execution-helpers.js';
 

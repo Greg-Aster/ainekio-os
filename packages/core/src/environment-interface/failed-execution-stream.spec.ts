@@ -12,7 +12,7 @@ process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'fixture-token';
 globalThis.fetch = async () => { throw new Error('Network is forbidden in this fixture'); };
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 const bridge = await import('./index.js');
 const { getQueueManager } = await import('../queue/unified-queue-manager.js');

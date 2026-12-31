@@ -19,9 +19,9 @@
 
 import { getExposureMode, isLoopbackHost, parseOriginHost } from '../api/request-boundary.js'
 import type { UnifiedRequest } from '../api/types.js'
-import type { TrustLevel } from '../skills.js'
-import { storageClient } from '../storage-client.js'
-import { listUsers } from '../users.js'
+import type { TrustLevel } from '../tools/skills.js'
+import { storageClient } from '../storage/storage-client.js'
+import { listUsers } from '../auth/users.js'
 import type {
   TerminalAccess,
   TerminalPolicyTier,

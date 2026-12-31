@@ -19,7 +19,7 @@ import {
 } from '../durable-execution/runtime-hooks.js';
 import { getNode, materializeNodeProperties } from '../nodes/index.js';
 import { registerEnvironmentToolsWorkHandler } from '../nodes/environment/work-handlers.js';
-import { validateSvelteFlowGraph } from '../cognitive-graph-schema.js';
+import { validateSvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 import {
   queueEnvironmentBridgeText,
   reconcileEnvironmentDepthDemands,

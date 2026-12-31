@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import type { RouterCallOptions } from '../../model-router.js'
+import type { RouterCallOptions } from '../../models/model-router.js'
 import {
   executePersonaProfileExtractor,
   parsePersonaDraft,

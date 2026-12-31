@@ -22,12 +22,12 @@ import {
   successResponse,
   unauthorizedResponse,
 } from '../types.js';
-import { auditDataChange } from '../../audit.js';
-import { ENCRYPTED_EXTENSION } from '../../encryption.js';
-import { deleteEpisodicMemoryFile } from '../../memory.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
-import { removeEventFromIndex } from '../../vector-index.js';
+import { auditDataChange } from '../../system/audit.js';
+import { ENCRYPTED_EXTENSION } from '../../security/encryption.js';
+import { deleteEpisodicMemoryFile } from '../../memory/memory.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { storageClient } from '../../storage/storage-client.js';
+import { removeEventFromIndex } from '../../memory/vector-index.js';
 
 class EpisodicPathError extends Error {
   constructor(

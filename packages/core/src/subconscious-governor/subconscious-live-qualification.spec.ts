@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test, { after, beforeEach, mock } from 'node:test';
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 
 const previousRoot = process.env.METAHUMAN_ROOT;
 const previousCoordinatorUrl = process.env.MH_WORK_COORDINATOR_URL;
@@ -74,8 +74,8 @@ let lightweightReply = "Hey Greg! Still checking around the desk for your keys."
 let reasoningTurns: Array<Record<string, unknown>> = [];
 let reasoningIndex = 0;
 
-const modelRouter = await import('../model-router.js');
-mock.module('../model-router.js', {
+const modelRouter = await import('../models/model-router.js');
+mock.module('../models/model-router.js', {
   namedExports: {
     ...modelRouter,
     callLLM: async (request: {
@@ -142,21 +142,21 @@ fs.writeFileSync(path.join(testRoot, 'logs/run/queue/service-token'), 'fixture-s
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 
-const { createUser, getProfileStorageConfig } = await import('../users.js');
-const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+const { createUser, getProfileStorageConfig } = await import('../auth/users.js');
+const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
 registerProfileStorageConfigGetter(getProfileStorageConfig);
-const { getProfilePaths } = await import('../paths.js');
-const { withUserContext } = await import('../context.js');
-const { storageClient } = await import('../storage-client.js');
+const { getProfilePaths } = await import('../storage/paths.js');
+const { withUserContext } = await import('../storage/context.js');
+const { storageClient } = await import('../storage/storage-client.js');
 const { saveDesire, deleteDesire } = await import('../agency/storage.js');
 const { initializeDesireMetrics } = await import('../agency/types.js');
 const { ExecutionEngine } = await import('../queue/execution-engine.js');
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js');
 const { openExecutionStore } = await import('../durable-execution/storage.js');
-const { getBufferPathForUser, loadBufferForUser } = await import('../conversation-buffer.js');
+const { getBufferPathForUser, loadBufferForUser } = await import('../buffers/conversation-buffer.js');
 const { peekTTSQueue, interruptTTSQueue } = await import('../tts/delivery-queue.js');
 const {
   recordEnvironmentObservation,

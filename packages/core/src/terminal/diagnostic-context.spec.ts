@@ -3,7 +3,7 @@ import test, { after } from 'node:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js'
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js'
 import type { DiagnosticRequest } from './types.js'
 
 const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-diagnostic-context-'))
@@ -12,10 +12,10 @@ globalThis.fetch = async () => { throw new Error('No network in diagnostic conte
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
 after(() => eventBus.disconnect())
-const { executeGraph } = await import('../graph-executor.js')
+const { executeGraph } = await import('../graph/graph-executor.js')
 const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js')
 const { defineNode } = await import('../nodes/types.js')
-const { ROOT, systemPaths } = await import('../path-builder.js')
+const { ROOT, systemPaths } = await import('../storage/path-builder.js')
 
 test('diagnostic packet maps numeric node IDs to named sources and preserves distinct empty inputs', async () => {
   let packet: DiagnosticRequest | undefined

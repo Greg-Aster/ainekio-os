@@ -1,4 +1,4 @@
-import { parseRobotObserverCycle } from '../../robot-operator.js';
+import { parseRobotObserverCycle } from '../../robot/robot-operator.js';
 import { defineNode } from '../types.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {

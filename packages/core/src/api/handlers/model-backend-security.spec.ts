@@ -24,7 +24,7 @@ fs.writeFileSync(
   { mode: 0o755 },
 );
 
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 setAuditEnabled(false);
 eventBus.disconnect();
@@ -52,12 +52,12 @@ mock.module(new URL('../../terminal/client.ts', import.meta.url).href, {
   },
 });
 
-const { createUser, updateUserMetadata } = await import('../../users.js');
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js');
-const { getProfilePaths } = await import('../../paths.js');
-const { saveUserCredentials } = await import('../../llm-config.js');
-const { migrateModelRegistry, parseModelRegistry } = await import('../../model-resolver.js');
-const { loadBackendConfig, saveBackendConfig } = await import('../../llm-backend.js');
+const { createUser, updateUserMetadata } = await import('../../auth/users.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js');
+const { getProfilePaths } = await import('../../storage/paths.js');
+const { saveUserCredentials } = await import('../../models/llm-config.js');
+const { migrateModelRegistry, parseModelRegistry } = await import('../../models/model-resolver.js');
+const { loadBackendConfig, saveBackendConfig } = await import('../../models/llm-backend.js');
 const { routeRequest } = await import('../router.js');
 const { handleLlmChat } = await import('./llm-proxy.js');
 const {

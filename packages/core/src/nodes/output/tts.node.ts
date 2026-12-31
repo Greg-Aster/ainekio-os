@@ -11,7 +11,7 @@
  */
 
 import { defineNode, type NodeDefinition } from '../types.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import { queueTTS, getTTSQueueState, type TTSQueueItem } from '../../tts/delivery-queue.js';
 import { registerLocalTTSUtteranceCorrelation } from '../../tts/local-playback-state.js';
 import { getSpeechOutputSettings, getRobotSpeakerSession, isInnerDialogueSpeechEnabled, normalizeRobotSpeechText, renderRobotSpeech, type RobotSpeechDelivery, type SpeechOutputSettings, type TTSBeatDeliveryReceipt, type TTSOutputDelivery } from '../../tts/robot-speech.js';

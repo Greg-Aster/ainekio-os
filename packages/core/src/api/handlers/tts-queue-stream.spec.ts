@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js';
+import type { SvelteFlowGraph } from '../../graph/cognitive-graph-schema.js';
 import type { UnifiedRequest } from '../types.js';
 
 // The real graph/outbox, profile queue and acknowledgement handler run together.
@@ -11,13 +11,13 @@ import type { UnifiedRequest } from '../types.js';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-tts-api-'));
 process.env.METAHUMAN_ROOT = root;
 globalThis.fetch = async () => { throw new Error('TTS delivery tests prohibit external transport'); };
-const { ROOT, getProfilePaths } = await import('../../path-builder.js');
+const { ROOT, getProfilePaths } = await import('../../storage/path-builder.js');
 assert.equal(ROOT, root);
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
-const { runGraph } = await import('../../graph-runtime.js');
+const { runGraph } = await import('../../graph/graph-runtime.js');
 const {
   handleTtsQueueDelivery,
   handleTtsQueueInterrupt,
@@ -243,9 +243,9 @@ test('handleTtsQueueInterrupt advances generation for speech-disabled, manual-st
 });
 
 test('expired/revoked sessions and locked encrypted profiles are denied on stream and claims', { timeout: 5000 }, async () => {
-  const { createUser, updateUserMetadata } = await import('../../users.js');
-  const { createSession, deleteSession } = await import('../../sessions.js');
-  const { initializeEncryption, lockProfile } = await import('../../encryption.js');
+  const { createUser, updateUserMetadata } = await import('../../auth/users.js');
+  const { createSession, deleteSession } = await import('../../auth/sessions.js');
+  const { initializeEncryption, lockProfile } = await import('../../security/encryption.js');
 
   const account = createUser('tts-session-lock-user', 'fixture-password', 'standard');
   const session = createSession(account.id, 'standard');

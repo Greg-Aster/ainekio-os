@@ -1,5 +1,5 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { listTrainingBaseModels } from '../../training-launch.js';
+import { listTrainingBaseModels } from '../../training/training-launch.js';
 import {
   mapTrainingHandlerError,
   requireOwnerTrainingAccess,

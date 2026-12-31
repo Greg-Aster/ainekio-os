@@ -13,10 +13,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AGENT_CATALOG_DEFINITIONS } from '../../agent-catalog-definitions.js';
-import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js';
-import { findMissingExecutors } from '../../graph-runtime.js';
-import { ROOT } from '../../paths.js';
+import { AGENT_CATALOG_DEFINITIONS } from '../../agents/agent-catalog-definitions.js';
+import type { SvelteFlowGraph } from '../../graph/cognitive-graph-schema.js';
+import { findMissingExecutors } from '../../graph/graph-runtime.js';
+import { ROOT } from '../../storage/paths.js';
 import { errorResponse, successResponse, type UnifiedHandler, type UnifiedRequest, type UnifiedResponse } from '../types.js';
 
 const MODULE_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..');

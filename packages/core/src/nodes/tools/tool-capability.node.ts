@@ -5,7 +5,7 @@
  * `tools` port on the Svelte Flow canvas.
  */
 
-import { CANONICAL_EMBODIED_TOOL_NAMES } from '../../cognitive-graph-contract.js';
+import { CANONICAL_EMBODIED_TOOL_NAMES } from '../../graph/cognitive-graph-contract.js';
 import { defineNode, type NodeDefinition } from '../types.js';
 
 const TOOL_NAME_OPTIONS = [

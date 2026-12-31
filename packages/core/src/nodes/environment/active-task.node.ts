@@ -10,7 +10,7 @@ import type { EnvironmentAction, EnvironmentObservation, EnvironmentVisualFrame,
 import type { EnvironmentTaskDecision } from '../../environment-interface/task-selection.js'
 import { environmentSendActionNode } from './send-action.node.js'
 import { environmentFaceExpressionNode } from './expression.node.js'
-import { resolveModelForCognitiveMode, type ModelProvider } from '../../model-resolver.js'
+import { resolveModelForCognitiveMode, type ModelProvider } from '../../models/model-resolver.js'
 
 const LOCAL_VISION_PROVIDERS = new Set<ModelProvider>(['llama-cpp', 'ollama'])
 

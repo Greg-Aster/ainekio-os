@@ -1,4 +1,4 @@
-import { AGENT_CATALOG_DEFINITIONS } from '../../agent-catalog-definitions.js'
+import { AGENT_CATALOG_DEFINITIONS } from '../../agents/agent-catalog-definitions.js'
 
 export const ROBOT_AUTONOMY_EXECUTOR_TASK_ID = 'robot-autonomy-executor'
 export const ROBOT_AUTONOMY_LIFECYCLE_TASK_IDS = new Set([

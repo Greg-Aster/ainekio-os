@@ -1,4 +1,4 @@
-import { getUserContext } from '../../context.js';
+import { getUserContext } from '../../storage/context.js';
 import { getEnvironmentPerception } from '../../environment-interface/store.js';
 import {
   compactSpatialCuriosity,
@@ -8,7 +8,7 @@ import {
 } from '../../environment-interface/tool-loop.js';
 import { applyInspectedTracksToSpatialCuriosity } from '../../environment-interface/perception.js';
 import type { EnvironmentObservation } from '../../environment-interface/types.js';
-import { getUserByUsername, listUsers } from '../../users.js';
+import { getUserByUsername, listUsers } from '../../auth/users.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);

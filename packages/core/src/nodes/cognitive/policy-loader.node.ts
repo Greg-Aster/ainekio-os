@@ -4,7 +4,7 @@
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { loadDecisionRules } from '../../identity.js';
+import { loadDecisionRules } from '../../auth/identity.js';
 
 const execute: NodeExecutor = async (_inputs, context, properties) => {
   const include = properties?.include ?? ['decision-rules', 'hard-rules'];

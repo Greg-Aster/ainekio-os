@@ -7,19 +7,19 @@ import type { QueuedTask } from './types.js';
 import { getTriggerConfigService } from './trigger-config-service.js';
 import { beginSleepWorkflow } from './sleep-workflow.js';
 import { withTaskUserContext } from './task-user-context.js';
-import { readSystemActivityTimestamp } from '../system-activity.js';
-import { isWithinSleepWindow, loadSleepConfig } from '../sleep-config.js';
+import { readSystemActivityTimestamp } from '../system/system-activity.js';
+import { isWithinSleepWindow, loadSleepConfig } from '../settings/sleep-config.js';
 import {
   beginEnvironmentPerceptionCycle,
   loadRobotOperatorConfig,
   parseRobotObserverCycle,
-} from '../robot-operator.js';
-import { getUserByUsername } from '../users.js';
-import { withUserContext } from '../context.js';
-import { canWriteMemory } from '../cognitive-mode.js';
-import { audit } from '../audit.js';
+} from '../robot/robot-operator.js';
+import { getUserByUsername } from '../auth/users.js';
+import { withUserContext } from '../storage/context.js';
+import { canWriteMemory } from '../graph/cognitive-mode.js';
+import { audit } from '../system/audit.js';
 import { inspectEnvironmentObservationStimulus } from './queue-persister.js';
-import type { GraphExecutionState } from '../graph-executor.js';
+import type { GraphExecutionState } from '../graph/graph-executor.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -158,7 +158,7 @@ export async function executeGraphResume(
   signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const { openExecutionStore } = await import('../durable-execution/storage.js');
-  const { runGraph } = await import('../graph-runtime.js');
+  const { runGraph } = await import('../graph/graph-runtime.js');
   const { emitConversationLoopActivity } = await import('../infrastructure/conversation-activity.js');
   const executionId = String(task.input.executionId || '');
   const store = openExecutionStore(task.username);
@@ -203,7 +203,7 @@ export async function executeVectorAppendEvent(task: QueuedTask): Promise<Record
     appendEventToIndex,
     MemoryIndexIncompatibleError,
     MemoryIndexUnavailableError,
-  } = await import('../vector-index.js');
+  } = await import('../memory/vector-index.js');
   try {
     const indexed = await withTaskUserContext(task, () => appendEventToIndex({
       id: task.input.id,
@@ -239,7 +239,7 @@ export async function executeVectorAppendEvent(task: QueuedTask): Promise<Record
 }
 
 export async function executeVectorSemanticSearch(task: QueuedTask): Promise<any> {
-  const { queryIndexWithReconciliation } = await import('../vector-index.js');
+  const { queryIndexWithReconciliation } = await import('../memory/vector-index.js');
   if (task.input.memorySleepCycle === 'latest' && !task.input.sleepSessionId) return [];
   return withTaskUserContext(task, () => queryIndexWithReconciliation(
     task.input.query,
@@ -330,8 +330,8 @@ export async function executeEnvironmentObservation(
     isPhysicalDisruptionBodyEventTask,
     supersedeActiveEnvironmentExecutionsInQueue,
   }] = await Promise.all([
-    import('../graph-streaming.js'),
-    import('../graph-runtime.js'),
+    import('../graph/graph-streaming.js'),
+    import('../graph/graph-runtime.js'),
     import('./queue-system.js'),
   ]);
   const user = getUserByUsername(task.username);

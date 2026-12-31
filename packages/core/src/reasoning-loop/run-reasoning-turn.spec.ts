@@ -4,9 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
 
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
-import type { ExecutionEvent } from '../graph-executor.js';
-import type { RouterCallOptions, RouterResponse } from '../model-router.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
+import type { ExecutionEvent } from '../graph/graph-executor.js';
+import type { RouterCallOptions, RouterResponse } from '../models/model-router.js';
 import type { ReasoningToolExecutor } from './reasoning-turn-types.js';
 
 const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-reasoning-turn-'));
@@ -32,8 +32,8 @@ eventBus.disconnect();
 // Ensure node registry hooks are registered before durable execution.
 await import('../nodes/index.js');
 
-const { CANONICAL_EMBODIED_TOOL_NAMES } = await import('../cognitive-graph-contract.js');
-const { loadBufferForUser } = await import('../conversation-buffer.js');
+const { CANONICAL_EMBODIED_TOOL_NAMES } = await import('../graph/cognitive-graph-contract.js');
+const { loadBufferForUser } = await import('../buffers/conversation-buffer.js');
 const { openExecutionStore } = await import('../durable-execution/storage.js');
 const { ExecutionConflictError } = await import('../durable-execution/types.js');
 const {
@@ -41,10 +41,10 @@ const {
   extractQueuedTTSOutput,
   findResponseEntryReference,
   runGraph,
-} = await import('../graph-runtime.js');
+} = await import('../graph/graph-runtime.js');
 const { resolveAgentCapabilities } = await import('./resolve-agent-capabilities.js');
 const { claimNextTTS } = await import('../tts/delivery-queue.js');
-const { withUserContext } = await import('../context.js');
+const { withUserContext } = await import('../storage/context.js');
 
 after(() => {
   eventBus.disconnect();

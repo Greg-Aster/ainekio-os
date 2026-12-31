@@ -1,6 +1,6 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
-import { callLLM } from '../../model-router.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
+import { callLLM } from '../../models/model-router.js';
 import { parseThinkingBlocks } from '../output/thinking-stripper.node.js';
 import { defineNode, type NodeDefinition } from '../types.js';
 

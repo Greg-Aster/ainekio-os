@@ -1,5 +1,5 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 /**
  * Desire Question Generator Node
  *
@@ -27,8 +27,8 @@ import {
   needsClarifyingQuestions,
   parseDesireQuestionsResponse,
 } from '../../agency/desire-questions.js';
-import { callLLM, normalizeModelRole } from '../../model-router.js';
-import { audit } from '../../audit.js';
+import { callLLM, normalizeModelRole } from '../../models/model-router.js';
+import { audit } from '../../system/audit.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
 export const CLARIFYING_QUESTIONS_JSON_SCHEMA = {

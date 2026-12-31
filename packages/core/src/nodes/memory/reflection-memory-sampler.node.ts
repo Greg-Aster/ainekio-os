@@ -6,8 +6,8 @@
  * dreams or reflections as factual history.
  */
 
-import { loadMemoryContentMode } from '../../memory-content-filter.js'
-import { scanEpisodicMemoryRecords } from '../../memory.js'
+import { loadMemoryContentMode } from '../../memory/memory-content-filter.js'
+import { scanEpisodicMemoryRecords } from '../../memory/memory.js'
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js'
 import { resolveTargetUsername, throwIfSignalAborted } from '../execution-helpers.js'
 

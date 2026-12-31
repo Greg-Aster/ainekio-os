@@ -11,7 +11,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
-import { systemPaths } from '../../paths.js'
+import { systemPaths } from '../../storage/paths.js'
 import type { UnifiedRequest, UnifiedResponse } from '../types.js'
 import { successResponse } from '../types.js'
 
@@ -22,7 +22,7 @@ const MAX_ERROR_OUTPUT_BYTES = 4096
 const COMMIT_HASH_PATTERN = /^[0-9a-f]{40}$/
 const KILL_GRACE_MS = 2000
 
-let audit: typeof import('../../audit.js').audit | null = null
+let audit: typeof import('../../system/audit.js').audit | null = null
 let updateInProgress = false
 let restartInProgress = false
 let restartCooldownTimer: ReturnType<typeof setTimeout> | null = null
@@ -31,7 +31,7 @@ let pendingInstallRetry = false
 
 async function ensureAudit(): Promise<void> {
   if (!audit) {
-    const module = await import('../../audit.js')
+    const module = await import('../../system/audit.js')
     audit = module.audit
   }
 }

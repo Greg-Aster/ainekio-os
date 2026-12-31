@@ -10,7 +10,7 @@ import {
   wakeSleepSession,
   type SleepSessionRuntime,
   type SleepStageDefinition,
-} from '../sleep-runtime.js'
+} from '../settings/sleep-runtime.js'
 
 export interface SleepWorkflowStage extends SleepStageDefinition {
   type: TaskType

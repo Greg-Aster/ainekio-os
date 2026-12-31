@@ -1,6 +1,6 @@
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { loadPersonaCore, loadPersonaWithFacet } from '../../identity.js';
-import { buildPersonaSummary } from '../../persona-summary.js';
+import { loadPersonaCore, loadPersonaWithFacet } from '../../auth/identity.js';
+import { buildPersonaSummary } from '../../persona/persona-summary.js';
 
 const execute: NodeExecutor = async (_inputs, context, _properties) => {
   const rawUsername = context.username || context.userId;

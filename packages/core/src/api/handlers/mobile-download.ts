@@ -7,16 +7,16 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { MobileReleaseError, openMobileReleaseApkStream } from '../../mobile-release.js';
+import { MobileReleaseError, openMobileReleaseApkStream } from '../../system/mobile-release.js';
 
 const MAX_AUDIT_USER_AGENT_LENGTH = 256;
 
 // Dynamic import for audit
-let audit: typeof import('../../audit.js').audit | null = null;
+let audit: typeof import('../../system/audit.js').audit | null = null;
 
 async function ensureAudit(): Promise<void> {
   if (!audit) {
-    const module = await import('../../audit.js');
+    const module = await import('../../system/audit.js');
     audit = module.audit;
   }
 }

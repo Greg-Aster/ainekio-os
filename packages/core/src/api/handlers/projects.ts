@@ -20,8 +20,8 @@ import {
   getBlockingDependencies,
   getActionableTasks,
   getBlockedTasks,
-} from '../../memory.js';
-import { audit } from '../../audit.js';
+} from '../../memory/memory.js';
+import { audit } from '../../system/audit.js';
 
 /**
  * POST /api/projects

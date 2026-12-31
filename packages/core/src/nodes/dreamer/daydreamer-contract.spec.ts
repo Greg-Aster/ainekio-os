@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import { ROOT } from '../../path-builder.js';
+import { ROOT } from '../../storage/path-builder.js';
 import { getNode } from '../index.js';
 import { buildDreamerMessages } from './dreamer-dream-generator.node.js';
 import { resolveDreamSourceIds } from './dreamer-dream-saver.node.js';

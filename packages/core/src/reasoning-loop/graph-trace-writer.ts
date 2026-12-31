@@ -9,7 +9,7 @@
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { systemPaths } from '../path-builder.js';
+import { systemPaths } from '../storage/path-builder.js';
 
 const TRACE_MAX_BYTES = 2 * 1024 * 1024;
 

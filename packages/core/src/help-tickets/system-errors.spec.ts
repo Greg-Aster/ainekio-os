@@ -8,7 +8,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-system-errors-'));
 process.env.METAHUMAN_ROOT = root;
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
+const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
 registerProfileStorageConfigGetter(username => ({ path: path.join(root, 'profiles', username), type: 'internal' }));
 const { createHelpTicket, recordSystemError, getPendingTechnicalTickets, updateTicket, getTicket } = await import('./index.js');
 after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }); });

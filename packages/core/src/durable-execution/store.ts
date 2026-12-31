@@ -1,8 +1,8 @@
 import type { Priority } from '../queue/types.js'
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js'
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js'
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
-import { type ObservationHistoryQuery, type VisualObservationRecord } from '../visual-observation.js'
+import { type ObservationHistoryQuery, type VisualObservationRecord } from '../robot/visual-observation.js'
 import type { EnvironmentVisualFrame } from '../types/environment.js'
 import {
   ExecutionConflictError,

@@ -1,18 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import { canWriteMemory } from '../cognitive-mode.js';
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
-import { loadBufferForUser } from '../conversation-buffer.js';
+import { canWriteMemory } from '../graph/cognitive-mode.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
+import { loadBufferForUser } from '../buffers/conversation-buffer.js';
 import { relayExecutionOutbox } from '../durable-execution/coordinator-outbox.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import { contentHash, ExecutionStore } from '../durable-execution/store.js';
 import type { ExecutionDefinition, ExecutionObjective } from '../durable-execution/types.js';
-import { ROOT } from '../path-builder.js';
+import { ROOT } from '../storage/path-builder.js';
 import { UnifiedQueueManager } from '../queue/unified-queue-manager.js';
 import type { QueuedTask, TaskInput } from '../queue/types.js';
 import { submitCoordinatorWork } from '../queue/work-submission.js';
-import { resolvePath } from '../storage-client.js';
-import { getUserByUsername } from '../users.js';
+import { resolvePath } from '../storage/storage-client.js';
+import { getUserByUsername } from '../auth/users.js';
 import {
   getLatestEnvironmentObservation,
   prepareEnvironmentCommand,
@@ -257,7 +257,7 @@ async function getConversationEntryTemplate(username: string): Promise<CachedCon
     return cachedConversationTemplate;
   }
   const [{ loadedGraphSource, loadGraphForMode }, { executionDefinition }] = await Promise.all([
-    import('../graph-streaming.js'),
+    import('../graph/graph-streaming.js'),
     import('../durable-execution/graph-contract.js'),
     import('../nodes/index.js'),
   ]);

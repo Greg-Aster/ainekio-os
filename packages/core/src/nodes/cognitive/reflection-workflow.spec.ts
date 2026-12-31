@@ -4,17 +4,17 @@ import os from 'node:os'
 import path from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import type { ModelRegistry } from '../../model-resolver.js'
+import type { ModelRegistry } from '../../models/model-resolver.js'
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-reflection-workflow-'))
 process.env.METAHUMAN_ROOT = tempRoot
 
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 setAuditEnabled(false)
-const { getProfilePaths } = await import('../../path-builder.js')
-const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js')
+const { getProfilePaths } = await import('../../storage/path-builder.js')
+const { invalidateModelCache, migrateModelRegistry } = await import('../../models/model-resolver.js')
 const { ReflectionPromptNode } = await import('./reflection-prompt.node.js')
 const { ModelRouterNode } = await import('../llm/model-router.node.js')
 const {

@@ -13,12 +13,12 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-execution-recovery
 assert.equal(fs.realpathSync(root), root)
 process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('Network access is forbidden in the recovery fixture') }
-const { ROOT, systemPaths } = await import('../path-builder.js')
+const { ROOT, systemPaths } = await import('../storage/path-builder.js')
 assert.equal(ROOT, root)
 assert.ok(systemPaths.usersDb.startsWith(root + path.sep))
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
 const { openExecutionStore } = await import('./storage.js')
 const { ExecutionStore } = await import('./store.js')
@@ -29,9 +29,9 @@ const { ExecutionEngine } = await import('../queue/execution-engine.js')
 const { WorkOutcomeUnknownError } = await import('../queue/types.js')
 const { executionWorkInput, relayExecutionOutbox } = await import('./coordinator-outbox.js')
 const { deliverDurableWorkReceipt } = await import('./work-results.js')
-const { activeRobotExecutions } = await import('../robot-operator.js')
+const { activeRobotExecutions } = await import('../robot/robot-operator.js')
 const { handleHttpRequest } = await import('../api/adapters/http.js')
-const { beginAuthenticatedRuntime, createSession, selectAuthenticatedSession } = await import('../sessions.js')
+const { beginAuthenticatedRuntime, createSession, selectAuthenticatedSession } = await import('../auth/sessions.js')
 beginAuthenticatedRuntime()
 
 function authenticate(username: string): void {
@@ -824,7 +824,7 @@ test('a changed executable fails the run once while preserving its definition an
 })
 
 test('missing execution storage reports unresolved work without recreating it or changing another profile', async () => {
-  const { resolvePath } = await import('../storage-client.js')
+  const { resolvePath } = await import('../storage/storage-client.js')
   const manager = new UnifiedQueueManager()
   const missing = manager.enqueue({ type: 'generic', handler: 'fixture.missing', username: 'missing-recovery', input: {},
     durable: { executionId: 'missing-execution', effectId: 'missing-effect', recovery: 'resume' } })
@@ -1126,7 +1126,7 @@ test('pre-dispatch cancelled and expired move environment_command receipts unblo
 })
 
 test('terminal execution_event conflict marks outbox rejected/cancelled, unblocks later dispatches, and allows pruning', async () => {
-  const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js')
+  const { validateSvelteFlowGraph } = await import('../graph/cognitive-graph-schema.js')
   const { executionDefinition } = await import('./graph-contract.js')
   const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js')
   const conflictReceiver = defineNode({

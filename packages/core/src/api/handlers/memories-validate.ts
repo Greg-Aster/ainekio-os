@@ -20,10 +20,10 @@ import {
   successResponse,
   unauthorizedResponse,
 } from '../types.js';
-import { auditDataChange } from '../../audit.js';
-import { ENCRYPTED_EXTENSION } from '../../encryption.js';
-import { updateEpisodicValidation } from '../../memory.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { auditDataChange } from '../../system/audit.js';
+import { ENCRYPTED_EXTENSION } from '../../security/encryption.js';
+import { updateEpisodicValidation } from '../../memory/memory.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 
 class EpisodicPathError extends Error {
   constructor(

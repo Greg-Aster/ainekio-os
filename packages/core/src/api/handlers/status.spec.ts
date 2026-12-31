@@ -11,25 +11,25 @@ let provider = 'llama-cpp';
 let operatorConfig: Record<string, unknown> = {};
 const model = () => ({ id: 'fixture', provider, model: 'fixture-model', options: { temperature: 0.6 } });
 const registry = () => ({ version: 'fixture', models: { fixture: model() }, defaults: { persona: 'fixture' } });
-mock.module('../../identity.js', { namedExports: {
+mock.module('../../auth/identity.js', { namedExports: {
   loadPersonaCore: () => ({ identity: { name: 'Fixture' } }), loadDecisionRules: () => ({ trustLevel: 'observe' }),
 } });
-mock.module('../../memory.js', { namedExports: { listActiveTasks: () => [] } });
-mock.module('../../adapters.js', { namedExports: { getActiveAdapter: () => null } });
-mock.module('../../model-resolver.js', { namedExports: { loadModelRegistry: registry, resolveModelForCognitiveMode: model } });
-mock.module('../../cognitive-mode.js', { namedExports: { loadCognitiveMode: () => ({ currentMode: 'dual' }) } });
-mock.module('../../vector-index.js', { namedExports: { getIndexStatus: async () => ({ exists: false }) } });
-mock.module('../../llm-backend.js', { namedExports: {
+mock.module('../../memory/memory.js', { namedExports: { listActiveTasks: () => [] } });
+mock.module('../../training/adapters.js', { namedExports: { getActiveAdapter: () => null } });
+mock.module('../../models/model-resolver.js', { namedExports: { loadModelRegistry: registry, resolveModelForCognitiveMode: model } });
+mock.module('../../graph/cognitive-mode.js', { namedExports: { loadCognitiveMode: () => ({ currentMode: 'dual' }) } });
+mock.module('../../memory/vector-index.js', { namedExports: { getIndexStatus: async () => ({ exists: false }) } });
+mock.module('../../models/llm-backend.js', { namedExports: {
   getBackendStatus: async () => ({ resolvedBackend: 'llama-cpp', health: llamaRunning ? 'healthy' : 'offline' }),
   detectAvailableBackends: async () => ({
     llamaCpp: { configured: true, running: llamaRunning, model: 'fixture-model' },
     ollama: { installed: true, running: true },
   }),
 } });
-mock.module('../../runtime-mode.js', { namedExports: { getRuntimeMode: () => ({ headless: false }) } });
+mock.module('../../system/runtime-mode.js', { namedExports: { getRuntimeMode: () => ({ headless: false }) } });
 mock.module('../../index.js', { namedExports: { systemPaths: { root, logs: root }, getProfilePaths: () => ({ episodic: root, etc: root }) } });
-mock.module('../../config.js', { namedExports: { loadCuriosityConfig: () => ({}), loadOperatorConfig: () => operatorConfig } });
-mock.module('../../memory-metrics-cache.js', { namedExports: { getMemoryMetrics: async () => ({ totalMemories: 0, memoriesByType: {} }) } });
+mock.module('../../settings/config.js', { namedExports: { loadCuriosityConfig: () => ({}), loadOperatorConfig: () => operatorConfig } });
+mock.module('../../memory/memory-metrics-cache.js', { namedExports: { getMemoryMetrics: async () => ({ totalMemories: 0, memoriesByType: {} }) } });
 let remoteFetchCalls: Array<{ serverUrl: string; auth?: { sessionId: string } }> = [];
 let remoteCredsByUser: Record<string, { serverUrl: string; sessionId: string; username?: string } | null> = {};
 let remoteHostSafeError: Error | null = null;
@@ -51,12 +51,12 @@ mock.module('./remote-server.js', { namedExports: {
     if (remoteHostSafeError) throw remoteHostSafeError;
   },
 } });
-mock.module('../../llm-config.js', { namedExports: {
+mock.module('../../models/llm-config.js', { namedExports: {
   loadRemoteServerCredentials: (username: string) => remoteCredsByUser[username] ?? null,
 } });
-mock.module('../../runpod-config.js', { namedExports: { hasRunpodCredentials: () => false } });
-mock.module('../../tts.js', { namedExports: { getTTSStatus: async () => ({ provider: 'kokoro', available: true }) } });
-mock.module('../../paths.js', { namedExports: { getProfilePaths: () => ({ root }) } });
+mock.module('../../training/runpod-config.js', { namedExports: { hasRunpodCredentials: () => false } });
+mock.module('../../tts/tts.js', { namedExports: { getTTSStatus: async () => ({ provider: 'kokoro', available: true }) } });
+mock.module('../../storage/paths.js', { namedExports: { getProfilePaths: () => ({ root }) } });
 const { handleGetStatus } = await import('./status.js');
 const { handleGetVoiceStatus } = await import('./voice-status.js');
 

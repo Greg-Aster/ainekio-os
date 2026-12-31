@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-import * as storage from '../../storage-client.js'
-import { matchesEpisodicSourceHash } from '../../memory.js'
+import * as storage from '../../storage/storage-client.js'
+import { matchesEpisodicSourceHash } from '../../memory/memory.js'
 import {
   CURATOR_POLICY_VERSION,
   detectPersonalizationHygieneRejection,

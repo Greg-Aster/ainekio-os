@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedHandler } from '../types.js';
 import { streamResponse } from '../types.js';
-import { audit } from '../../audit.js';
-import { getProfilePaths } from '../../path-builder.js';
-import { isExternalStoragePath } from '../../path-security.js';
+import { audit } from '../../system/audit.js';
+import { getProfilePaths } from '../../storage/path-builder.js';
+import { isExternalStoragePath } from '../../security/path-security.js';
 import {
   createVerificationFile,
   decryptDirectory,
@@ -19,12 +19,12 @@ import {
   unlockProfile as unlockAesProfile,
   verifyPassword,
   type EncryptionMeta,
-} from '../../encryption.js';
+} from '../../security/encryption.js';
 import {
   getProfileStorageConfig,
   updateProfileStorage,
   verifyUserPassword,
-} from '../../users.js';
+} from '../../auth/users.js';
 
 type Progress = {
   step: string;

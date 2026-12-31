@@ -4,15 +4,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
-import { getUserContext } from '../context.js'
+import { getUserContext } from '../storage/context.js'
 import {
   cognitiveGraphPath,
   loadGraphFile,
   requireGraphNodeOutput,
   runGraph,
-} from '../graph-runtime.js'
-import { systemPaths } from '../path-builder.js'
-import { storageClient } from '../storage-client.js'
+} from '../graph/graph-runtime.js'
+import { systemPaths } from '../storage/path-builder.js'
+import { storageClient } from '../storage/storage-client.js'
 import {
   PERSONA_INTERVIEW_CATEGORIES,
   findPendingPersonaQuestion,

@@ -10,10 +10,10 @@ process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('Network access is forbidden in the remote chat handler fixture') }
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const backend = await import('../../llm-backend.js')
+const backend = await import('../../models/llm-backend.js')
 let backendCalls = 0
 let availableBackend: { resolvedBackend: string | null; model: string | null } = { resolvedBackend: 'ollama', model: 'server-vision' }
-mock.module(new URL('../../llm-backend.ts', import.meta.url).href, { namedExports: { ...backend,
+mock.module(new URL('../../models/llm-backend.ts', import.meta.url).href, { namedExports: { ...backend,
   getBackendStatus: async () => { backendCalls++; return availableBackend },
 } })
 const bridge = await import('../../providers/bridge.js')

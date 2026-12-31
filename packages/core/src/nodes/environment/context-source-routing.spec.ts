@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { parseContext } from '../../context-serialization.js'
+import { parseContext } from '../../storage/context-serialization.js'
 import test, { after, mock } from 'node:test'
 
 const live = {
@@ -7,7 +7,7 @@ const live = {
   recognition: { status: 'disabled', people: [] },
   movement: { commanded: { name: 'stand' }, measuredPhysicalMotion: { available: false } },
 }
-mock.module('../../robot-status-live.js', { namedExports: { readRobotStatusLive: async () => live } })
+mock.module('../../robot/robot-status-live.js', { namedExports: { readRobotStatusLive: async () => live } })
 const { environmentContextBuilderNode } = await import('./context-builder.node.js')
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()

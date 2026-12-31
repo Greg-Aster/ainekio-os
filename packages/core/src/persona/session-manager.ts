@@ -13,10 +13,10 @@ import {
   deleteProfileData,
   storageClient,
   validateProfileDeletion,
-} from '../storage-client.js';
-import { audit } from '../audit.js';
-import { getUserContext } from '../context.js';
-import { acquireLock, type LockHandle } from '../locks.js';
+} from '../storage/storage-client.js';
+import { audit } from '../system/audit.js';
+import { getUserContext } from '../storage/context.js';
+import { acquireLock, type LockHandle } from '../system/locks.js';
 
 /**
  * Interview question with category tagging

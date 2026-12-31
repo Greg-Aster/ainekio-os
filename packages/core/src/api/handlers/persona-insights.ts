@@ -1,5 +1,5 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { readPersonaInsights } from '../../persona-insights.js';
+import { readPersonaInsights } from '../../persona/persona-insights.js';
 
 export async function handleGetPersonaInsights(req: UnifiedRequest): Promise<UnifiedResponse> {
   if (!req.user.isAuthenticated) return { status: 401, error: 'Authentication required' };

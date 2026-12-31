@@ -5,8 +5,8 @@
  * Can be run manually or scheduled via cron.
  */
 
-import { audit } from '../audit.js';
-import { getUserContext } from '../context.js';
+import { audit } from '../system/audit.js';
+import { getUserContext } from '../storage/context.js';
 import {
   listSessions,
   loadSession,

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { audit } from '../audit.js'
+import { audit } from '../system/audit.js'
 import { getOperatorMode } from './mode-controller.js'
-import { canWriteMemory } from '../cognitive-mode.js'
-import { withUserContext } from '../context.js'
+import { canWriteMemory } from '../graph/cognitive-mode.js'
+import { withUserContext } from '../storage/context.js'
 import {
   isRobotOperatorChildEnabled,
   loadRobotOperatorConfig,
@@ -10,11 +10,11 @@ import {
   robotObserverSourceAllowed,
   robotOperatorChildGraph,
   type RobotOperatorStimulusAgent,
-} from '../robot-operator.js'
+} from '../robot/robot-operator.js'
 import type { QueuedTask } from '../queue/types.js'
 import type { WorkHandlerContext } from '../queue/execution-engine.js'
 import { ExecutionConflictError } from '../durable-execution/types.js'
-import { getUserByUsername } from '../users.js'
+import { getUserByUsername } from '../auth/users.js'
 
 function requestedSessionId(task: QueuedTask, configuredSessionId?: string): string | undefined {
   if (typeof task.input.sessionId === 'string' && task.input.sessionId.trim()) return task.input.sessionId.trim()
@@ -42,8 +42,8 @@ async function executeRobotAutonomyControllerGraph(
   signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const [{ GraphConfigurationError, loadGraphForMode }, { collectNodeOutputs, listFailedNodes, runGraph }] = await Promise.all([
-    import('../graph-streaming.js'),
-    import('../graph-runtime.js'),
+    import('../graph/graph-streaming.js'),
+    import('../graph/graph-runtime.js'),
   ])
   const user = getUserByUsername(task.username)
   if (!user) throw new Error(`Robot Autonomy Controller user not found: ${task.username}`)

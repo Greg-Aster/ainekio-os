@@ -1,5 +1,5 @@
-import { readRobotStatusLive } from '../../robot-status-live.js'
-import { compactLiveRobotStatusForModel, loadRobotStatus, projectRobotStatusContext } from '../../robot-status.js'
+import { readRobotStatusLive } from '../../robot/robot-status-live.js'
+import { compactLiveRobotStatusForModel, loadRobotStatus, projectRobotStatusContext } from '../../robot/robot-status.js'
 import { defineNode } from '../types.js'
 
 export const robotStatusNode = defineNode({

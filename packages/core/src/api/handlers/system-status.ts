@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { getSystemStatus } from '../../env-config.js';
+import { getSystemStatus } from '../../settings/env-config.js';
 
 /**
  * GET /api/system-status - Get system configuration status

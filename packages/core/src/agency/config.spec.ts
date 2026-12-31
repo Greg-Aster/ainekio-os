@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
-import { ROOT } from '../path-builder.js'
-import { withUserContext } from '../context.js'
-import { storageClient } from '../storage-client.js'
+import { ROOT } from '../storage/path-builder.js'
+import { withUserContext } from '../storage/context.js'
+import { storageClient } from '../storage/storage-client.js'
 import {
   assertAgencyOwner,
   canAutoApprove,

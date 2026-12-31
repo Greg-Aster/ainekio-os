@@ -11,7 +11,7 @@ import {
   unauthorizedResponse,
   forbiddenResponse,
 } from './types.js';
-import { restoreAuthenticatedSession } from '../sessions.js';
+import { restoreAuthenticatedSession } from '../auth/sessions.js';
 
 // Core is the API registry for every transport.
 import { handleAppInfo } from './handlers/app-info.js';

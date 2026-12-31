@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { defineNode } from '../types.js'
-import { loadGraphForMode } from '../../graph-streaming.js'
-import { collectNodeOutputs, extractGraphOutput, findResponseEntryReference } from '../../graph-runtime.js'
+import { loadGraphForMode } from '../../graph/graph-streaming.js'
+import { collectNodeOutputs, extractGraphOutput, findResponseEntryReference } from '../../graph/graph-runtime.js'
 
 const VALID_WORKFLOW_NAME_RE = /^[a-z0-9_-]+$/i
 const FORBIDDEN_WORKFLOW_NAMES = new Set(['__proto__', 'constructor', 'prototype'])

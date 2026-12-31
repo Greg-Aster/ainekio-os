@@ -5,17 +5,17 @@ import path from 'node:path'
 import test, { after, mock } from 'node:test'
 
 process.env.METAHUMAN_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'unified-user-input-'))
-const buffer = await import('../../conversation-buffer.js')
-const memory = await import('../../memory.js')
+const buffer = await import('../../buffers/conversation-buffer.js')
+const memory = await import('../../memory/memory.js')
 const writes: Array<{ destination: string; content: string; timestamp: unknown; key: string }> = []
 let failMemory = false
-mock.module('../../conversation-buffer.js', { namedExports: { ...buffer,
+mock.module('../../buffers/conversation-buffer.js', { namedExports: { ...buffer,
   admitBufferEntry: async (_username: string, _mode: string, entry: any) => {
     writes.push({ destination: 'buffer', content: entry.content, timestamp: entry.timestamp, key: entry.meta.idempotencyKey })
     return entry
   },
 } })
-mock.module('../../memory.js', { namedExports: { ...memory,
+mock.module('../../memory/memory.js', { namedExports: { ...memory,
   captureEventWithDetails: (content: string, options: any) => {
     if (failMemory) throw new Error('fixture storage failure')
     writes.push({ destination: 'memory', content, timestamp: options.timestamp, key: options.idempotencyKey })

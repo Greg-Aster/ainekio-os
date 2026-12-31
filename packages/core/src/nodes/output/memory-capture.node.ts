@@ -6,8 +6,8 @@
  * `memory_capture` so existing editable graphs keep their public node type.
  */
 
-import type { ConversationMessage } from '../../conversation-buffer.js';
-import { captureEventWithDetails, type CaptureResult } from '../../memory.js';
+import type { ConversationMessage } from '../../buffers/conversation-buffer.js';
+import { captureEventWithDetails, type CaptureResult } from '../../memory/memory.js';
 import { defineNode, type NodeDefinition } from '../types.js';
 import { resolveTargetUsername } from '../execution-helpers.js';
 

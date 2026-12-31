@@ -13,7 +13,7 @@ process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('Network access is forbidden in the speech fixture') }
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 setAuditEnabled(false)
 const voice = await import('../../tts/robot-speech.js')
 mock.module(new URL('../../tts/robot-speech.ts', import.meta.url).href, { namedExports: {
@@ -21,13 +21,13 @@ mock.module(new URL('../../tts/robot-speech.ts', import.meta.url).href, { namedE
   getSpeechOutputSettings: () => ({ provider: 'kokoro', outputTarget: 'robot', speechDisabled: false }),
   getRobotSpeakerSession: () => 'fixture-body',
 } })
-const { createUser } = await import('../../users.js')
-const { getProfilePaths } = await import('../../path-builder.js')
-const { withUserContext } = await import('../../context.js')
+const { createUser } = await import('../../auth/users.js')
+const { getProfilePaths } = await import('../../storage/path-builder.js')
+const { withUserContext } = await import('../../storage/context.js')
 const { getQueueManager } = await import('../../queue/unified-queue-manager.js')
 const { runDurableGraph, withGraphWork } = await import('../../durable-execution/runtime.js')
-const { loadGraphForMode } = await import('../../graph-streaming.js')
-const { loadBufferForUser } = await import('../../conversation-buffer.js')
+const { loadGraphForMode } = await import('../../graph/graph-streaming.js')
+const { loadBufferForUser } = await import('../../buffers/conversation-buffer.js')
 const username = 'task-speech-fixture'
 createUser(username, 'fixture-only-password', 'owner')
 const profile = getProfilePaths(username)

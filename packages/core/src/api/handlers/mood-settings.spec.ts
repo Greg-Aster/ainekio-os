@@ -15,13 +15,13 @@ fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path
 
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 setAuditEnabled(false)
-const { getProfilePaths, registerProfileStorageConfigGetter } = await import('../../path-builder.js')
-const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../users.js')
+const { getProfilePaths, registerProfileStorageConfigGetter } = await import('../../storage/path-builder.js')
+const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../auth/users.js')
 registerProfileStorageConfigGetter(getProfileStorageConfig)
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js')
-const { createSession, deleteSession } = await import('../../sessions.js')
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js')
+const { createSession, deleteSession } = await import('../../auth/sessions.js')
 const { handleGetMoodSettings, handleUpdateMoodSettings } = await import('./mood-settings.js')
 
 after(() => {

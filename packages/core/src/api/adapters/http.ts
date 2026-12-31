@@ -10,9 +10,9 @@
 
 import { routeRequest } from '../router.js';
 import type { UnifiedRequest, UnifiedResponse, UnifiedUser } from '../types.js';
-import { validateSession } from '../../sessions.js';
-import { getUser } from '../../users.js';
-import { withUserContext } from '../../context.js';
+import { validateSession } from '../../auth/sessions.js';
+import { getUser } from '../../auth/users.js';
+import { withUserContext } from '../../storage/context.js';
 
 export interface HttpRequestParams {
   path: string;

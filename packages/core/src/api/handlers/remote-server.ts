@@ -16,7 +16,7 @@ import {
   loadRemoteServerCredentials,
   saveRemoteServerCredentials,
   deleteRemoteServerCredentials,
-} from '../../llm-config.js';
+} from '../../models/llm-config.js';
 import {
   RemoteHostNotAllowedError,
   type RemoteHostLookup,
@@ -24,7 +24,7 @@ import {
   isDisallowedRemoteHost,
   validateRemoteServerUrl,
   assertResolvedRemoteHostSafe,
-} from '../../network-url-guard.js';
+} from '../../security/network-url-guard.js';
 
 export {
   RemoteHostNotAllowedError,

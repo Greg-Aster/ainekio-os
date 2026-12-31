@@ -5,7 +5,7 @@
  */
 
 import { defineNode, type NodeDefinition } from '../types.js';
-import { queryIndexWithReconciliation } from '../../vector-index.js';
+import { queryIndexWithReconciliation } from '../../memory/vector-index.js';
 
 export const SemanticSearchNode: NodeDefinition = defineNode({
   id: 'semantic_search',

@@ -9,9 +9,9 @@ import { once } from 'node:events';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-promotion-'));
 process.env.METAHUMAN_ROOT = root;
-const { migrateModelRegistry, parseModelRegistry } = await import('../../model-resolver.js');
+const { migrateModelRegistry, parseModelRegistry } = await import('../../models/model-resolver.js');
 const { promoteEnvironmentSpecialist } = await import('./model-registry.js');
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 setAuditEnabled(false);
 eventBus.disconnect();

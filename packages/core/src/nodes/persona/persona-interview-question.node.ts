@@ -8,7 +8,7 @@ import {
   type Question,
   type Session,
 } from '../../persona/session-manager.js'
-import { callLLM } from '../../model-router.js'
+import { callLLM } from '../../models/model-router.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext, type NodeExecutor } from '../types.js'
 import { throwIfNodeAborted } from '../execution-helpers.js';
 

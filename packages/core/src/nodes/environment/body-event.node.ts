@@ -2,7 +2,7 @@ import { environmentEventRequestSchema } from './body-event.schemas.js'
 import { defineNode } from '../types.js'
 import { ConversationBufferNode, prepareConversationEntries } from '../output/conversation-buffer.node.js'
 import { MemoryCaptureNode } from '../output/memory-capture.node.js'
-import { parseRobotObserverCycle } from '../../robot-operator.js'
+import { parseRobotObserverCycle } from '../../robot/robot-operator.js'
 import { resolveEnvironmentSessionId } from '../../environment-interface/store.js'
 
 export const environmentEventRequestNode = defineNode({

@@ -5,13 +5,13 @@
 
 import { createHash } from 'node:crypto';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import {
   captureEventWithDetails,
   readCapturedEpisodicEvent,
   type CaptureEventOptions,
   type CaptureResult,
-} from '../../memory.js';
+} from '../../memory/memory.js';
 import { recordDreamInForegroundMind } from '../../subconscious-governor/foreground-mind.js';
 
 interface Memory {

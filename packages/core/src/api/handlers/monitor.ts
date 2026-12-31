@@ -7,8 +7,8 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { getAgentMonitorSnapshot, setAgentVariable } from '../../agent-monitor.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { getAgentMonitorSnapshot, setAgentVariable } from '../../agents/agent-monitor.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getProfileLockReason } from '../profile-lock.js';
 function requireOwnerUnlocked(req: UnifiedRequest): UnifiedResponse | null {
   if (

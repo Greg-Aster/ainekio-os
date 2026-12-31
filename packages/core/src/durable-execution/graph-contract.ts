@@ -1,4 +1,4 @@
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js'
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js'
 import { getNodeContractResolver } from './runtime-hooks.js'
 
 function requireNodeContractResolver() {
@@ -12,7 +12,7 @@ import type { EnvironmentVisualFrame } from '../types/environment.js'
 import { contentHash, type ExecutionStore } from './store.js'
 import type { CheckpointTransition, DispatchIntent, ExecutionDefinition, ExecutionLease } from './types.js'
 import type { CheckpointConfig } from './checkpointer.js'
-import type { GraphExecutionState } from '../graph-executor.js'
+import type { GraphExecutionState } from '../graph/graph-executor.js'
 import { executableHash } from './executable-version.js'
 
 export const GRAPH_RUNTIME_VERSION = 'langgraph-svelteflow-1'
@@ -115,8 +115,8 @@ export interface GraphNodeExecution {
   pendingEvents(): import('./types.js').ExecutionEvent[]
   frame(id: string): EnvironmentVisualFrame | null
   recordFrames(frames: EnvironmentVisualFrame[]): void
-  observationHistory(query: import('../visual-observation.js').ObservationHistoryQuery): import('../visual-observation.js').VisualObservationRecord[]
-  recordObservation(observation: import('../visual-observation.js').VisualObservationRecord): void
+  observationHistory(query: import('../robot/visual-observation.js').ObservationHistoryQuery): import('../robot/visual-observation.js').VisualObservationRecord[]
+  recordObservation(observation: import('../robot/visual-observation.js').VisualObservationRecord): void
 }
 
 /** Runtime callbacks and signals are reattached, not serialized as execution state. */

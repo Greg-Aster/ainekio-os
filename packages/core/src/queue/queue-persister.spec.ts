@@ -393,9 +393,9 @@ test('seamlessly migrates legacy 2-column work-items.sqlite to indexed handler/s
 
 test('AES-256 encrypted profiles encrypt sensitive queue payloads, enforce 0o700/0o600 WAL/SHM permissions, survive locked reload, and decrypt lazily on unlock', async () => {
   clearQueueState();
-  const { systemPaths, registerProfileStorageConfigGetter } = await import('../path-builder.js');
-  const { getProfileStorageConfig } = await import('../users.js');
-  const { initializeEncryption, lockProfile, unlockProfile } = await import('../encryption.js');
+  const { systemPaths, registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
+  const { getProfileStorageConfig } = await import('../auth/users.js');
+  const { initializeEncryption, lockProfile, unlockProfile } = await import('../security/encryption.js');
   const profileDir = fs.mkdtempSync(path.join(root, 'aes-profile-'));
   const username = 'aes-queue-owner';
   const prevUsersDb = systemPaths.usersDb;

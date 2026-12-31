@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { Desire, DesireExecution } from '../../agency/types.js'
-import type { RouterCallOptions, RouterResponse } from '../../model-router.js'
+import type { RouterCallOptions, RouterResponse } from '../../models/model-router.js'
 import {
   parseDesireOutcomeReviewResponse,
   runDesireOutcomeReview,

@@ -13,7 +13,7 @@ import type {
   CameraObservationDepthOverlay,
   CameraObservationDetection,
   ConversationMessage,
-} from '../../conversation-buffer.js';
+} from '../../buffers/conversation-buffer.js';
 import type { EnvironmentVisualFrame } from '../../environment-interface/types.js';
 import { validEnvironmentJpegDataUrl } from '../../environment-interface/visual-correlation.js';
 import { defineNode, type NodeDefinition } from '../types.js';

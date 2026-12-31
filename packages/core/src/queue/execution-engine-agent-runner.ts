@@ -7,15 +7,15 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { WorkOutcomeUnknownError, type QueuedTask } from './types.js';
 import { isPersistentService } from './agent-work-catalog.js';
-import { ROOT } from '../paths.js';
-import { systemPaths } from '../path-builder.js';
-import { canonicalAgentIdForSource } from '../agent-catalog-definitions.js';
+import { ROOT } from '../storage/paths.js';
+import { systemPaths } from '../storage/path-builder.js';
+import { canonicalAgentIdForSource } from '../agents/agent-catalog-definitions.js';
 import {
   buildAgentNodePath,
   resolveAgentExecutablePath,
   resolveAgentRunner,
-} from '../agent-executable-resolver.js';
-import { agentFailureMessage } from '../agent-process-runner.js';
+} from '../agents/agent-executable-resolver.js';
+import { agentFailureMessage } from '../agents/agent-process-runner.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);

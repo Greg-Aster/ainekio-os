@@ -1,4 +1,4 @@
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import {
   loadMoodSettings,
   loadMoodState,
@@ -6,11 +6,11 @@ import {
   saveMoodSettings,
   validateMoodSettingsUpdate,
   type MoodSettings,
-} from '../../mood-settings.js';
+} from '../../settings/mood-settings.js';
 import {
   loadPersonaFacetConfig,
   PersonaFacetConfigurationError,
-} from '../../persona-facets.js';
+} from '../../persona/persona-facets.js';
 import { getTriggerConfigService } from '../../queue/trigger-config-service.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import {

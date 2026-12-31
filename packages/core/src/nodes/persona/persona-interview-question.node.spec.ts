@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import type { PersonaInterviewConfig } from '../../persona/question-generator.js'
 import type { Session } from '../../persona/session-manager.js'
-import type { RouterCallOptions } from '../../model-router.js'
+import type { RouterCallOptions } from '../../models/model-router.js'
 import {
   executePersonaInterviewQuestion,
   parsePersonaInterviewQuestion,

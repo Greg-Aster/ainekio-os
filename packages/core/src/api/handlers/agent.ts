@@ -4,10 +4,10 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { audit, getAgentMonitorSnapshot, startAgentProcess, stopAllAgents } from '../../index.js';
-import { getAgentCatalogService } from '../../agent-catalog.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { getAgentCatalogService } from '../../agents/agent-catalog.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { ensureQueueSystemStarted } from '../../queue/index.js';
-import { clearAgentFailure, isAgentRunning, stopAgent } from '../../agent-monitor-registry.js';
+import { clearAgentFailure, isAgentRunning, stopAgent } from '../../agents/agent-monitor-registry.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 type AgentControlAction = 'restart-core' | 'stop' | 'restart' | 'clear-failure';

@@ -10,8 +10,8 @@ import {
   generateRecoveryCodes,
   getRecoveryCodesStatus,
   saveRecoveryCodes,
-} from '../../recovery-codes.js';
-import { auditSecurity } from '../../audit.js';
+} from '../../security/recovery-codes.js';
+import { auditSecurity } from '../../system/audit.js';
 
 /**
  * GET /api/recovery-codes - View recovery code status/counts (never returns plaintext codes)

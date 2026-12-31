@@ -15,15 +15,15 @@ fs.copyFileSync(
   path.join(root, 'etc', 'training.json'),
 );
 
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
 
-const { createUser, updateUserMetadata } = await import('../users.js');
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../encryption.js');
-const { getProfilePaths } = await import('../path-builder.js');
-const { withUserContext } = await import('../context.js');
+const { createUser, updateUserMetadata } = await import('../auth/users.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../security/encryption.js');
+const { getProfilePaths } = await import('../storage/path-builder.js');
+const { withUserContext } = await import('../storage/context.js');
 const {
   deleteRemoteServerCredentials,
   loadRemoteServerCredentials,
@@ -32,18 +32,18 @@ const {
   resolveProviderCredentials,
   saveRemoteServerCredentials,
   saveUserCredentials,
-} = await import('../llm-config.js');
-const { loadRunpodConfig } = await import('../runpod-config.js');
+} = await import('../models/llm-config.js');
+const { loadRunpodConfig } = await import('../training/runpod-config.js');
 const {
   readProfileTrainingConfig,
   updateProfileTrainingConfig,
-} = await import('../training-config.js');
+} = await import('../training/training-config.js');
 const {
   detectAvailableBackends,
   getBackendStatus,
   loadBackendConfig,
   saveBackendConfig,
-} = await import('../llm-backend.js');
+} = await import('../models/llm-backend.js');
 const { callProvider } = await import('./bridge.js');
 const { callRemoteProvider } = await import('./remote.js');
 const { RunPodServerlessProvider, callRunpodGraphQL } = await import('./runpod.js');
@@ -58,10 +58,10 @@ const {
   validateLlamaCppConfig,
 } = await import('./llama-cpp.js');
 const { ProviderInputError } = await import('./types.js');
-const { OllamaClient, ollama } = await import('../ollama.js');
+const { OllamaClient, ollama } = await import('../models/ollama.js');
 const {
   createOllamaGgufModel,
-} = await import('../ollama-lora.js');
+} = await import('../models/ollama-lora.js');
 
 const REPO_ROOT = new URL('../../../..', import.meta.url).pathname;
 

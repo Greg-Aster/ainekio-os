@@ -11,17 +11,17 @@ assert.equal(fs.realpathSync(root), root);
 process.env.METAHUMAN_ROOT = root;
 process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'isolated-cancellation-fixture';
 globalThis.fetch = async () => { throw new Error('Network access is forbidden in this fixture'); };
-const { ROOT } = await import('../../path-builder.js');
+const { ROOT } = await import('../../storage/path-builder.js');
 assert.equal(ROOT, root, 'No domain owner may load outside the isolated runtime');
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
 const { getQueueManager } = await import('../../queue/unified-queue-manager.js');
 const { persistQueueState, loadQueueState } = await import('../../queue/queue-persister.js');
 const bridge = await import('../../environment-interface/store.js');
 const { handleEnvironmentBridgeStream } = await import('./environment-bridge.js');
-const { beginAuthenticatedRuntime } = await import('../../sessions.js');
+const { beginAuthenticatedRuntime } = await import('../../auth/sessions.js');
 beginAuthenticatedRuntime();
 const { getQueueSystem } = await import('../../queue/queue-system.js');
 const { openExecutionStore } = await import('../../durable-execution/storage.js');
@@ -86,7 +86,7 @@ test('a saved workflow with no queued job remains cancellable and profile scoped
 });
 
 test('saved-only cancellation wakes the activity observer and updates viewers without depending on them', async (t) => {
-  const { ACTIVITY_STATE_FILE } = await import('../../system-activity.js');
+  const { ACTIVITY_STATE_FILE } = await import('../../system/system-activity.js');
   const system = getQueueSystem();
   const readExecutions = system.getExecutions.bind(system);
   for (const brokenViewer of [false, true]) {
@@ -531,7 +531,7 @@ test('interrupted speech settles immediately without parking in waiting while ph
 test('same-millisecond reports without adapter receipt IDs remain distinct in Robot Buffer', async (t) => {
   const { handleEnvironmentBridgeActionResult } = await import('./environment-bridge.js');
   const { RobotBufferNode } = await import('../../nodes/output/robot-buffer.node.js');
-  const { loadBufferForUser } = await import('../../conversation-buffer.js');
+  const { loadBufferForUser } = await import('../../buffers/conversation-buffer.js');
   const username = 'feedback-identity-owner';
   const actionIds = [randomUUID(), randomUUID()];
   const work = actionIds.map(id => manager.enqueue({ type: 'environment_command', handler: 'environment.command', username,

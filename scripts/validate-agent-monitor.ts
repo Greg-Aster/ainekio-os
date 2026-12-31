@@ -496,7 +496,7 @@ async function main() {
     'agent API supports individual stop restart and failure clearing',
     sourceContains(agentHandler, /'clear-failure'/)
       && sourceContains(agentHandler, /stopAgent\(agent\)/)
-      && sourceContains(path.join(SOURCE_ROOT, 'packages/core/src/agent-monitor-registry.ts'), /await waitForProcessExit\(pid/),
+      && sourceContains(path.join(SOURCE_ROOT, 'packages/core/src/agents/agent-monitor-registry.ts'), /await waitForProcessExit\(pid/),
   ));
   checks.push(check(
     'CLI agent startup uses shared process runner',

@@ -4,7 +4,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
 import { terminalServiceToken, terminalSocket } from './paths.js'
 import { TerminalError, type TerminalState, type TerminalProvider, type DiagnosticRequest } from './types.js'
-import type { EscalationOptions } from '../escalation-backend.js'
+import type { EscalationOptions } from '../models/escalation-backend.js'
 import type { BigBrotherSessionResult, ParsedBigBrotherEvent } from './providers/cli.js'
 
 function readTerminalAuthToken(): string | undefined {
@@ -96,7 +96,7 @@ export async function getTerminalState(): Promise<TerminalState> {
 }
 
 export async function startTerminalService(actor?: string): Promise<TerminalState> {
-  const { getLockOwnerPid } = await import('../locks.js')
+  const { getLockOwnerPid } = await import('../system/locks.js')
   let state = await getTerminalState()
   if (state.status === 'running') return state
   if (state.status === 'stopping') {
@@ -110,10 +110,10 @@ export async function startTerminalService(actor?: string): Promise<TerminalStat
       throw new TerminalError('Terminal agent is still stopping; retry shortly', 409)
     }
   }
-  const { getAgentCatalogService } = await import('../agent-catalog.js')
+  const { getAgentCatalogService } = await import('../agents/agent-catalog.js')
   const entry = getAgentCatalogService().getAgent('terminal')
   if (!entry?.canRun) throw new TerminalError('Terminal service must be registered and enabled in Agent Catalog', 409)
-  const { startAgentProcess } = await import('../agent-process-runner.js')
+  const { startAgentProcess } = await import('../agents/agent-process-runner.js')
   let result = await startAgentProcess('terminal', { source: 'terminal', actor, useBootstrap: true, checkLock: true, waitForMs: 5000 })
   if (!result.started && !result.alreadyRunning) throw new TerminalError(result.error || 'Terminal agent failed to start')
   let retriedAfterExit = false
@@ -131,7 +131,7 @@ export async function startTerminalService(actor?: string): Promise<TerminalStat
 }
 
 export async function stopTerminalService(): Promise<void> {
-  const { getLockOwnerPid } = await import('../locks.js')
+  const { getLockOwnerPid } = await import('../system/locks.js')
   for (let round = 0; round < 100; round++) {
     const state = await getTerminalState()
     if (state.status !== 'stopped') {
@@ -215,8 +215,8 @@ export async function executeInBigBrotherSession(provider: TerminalProvider, pro
 export async function executeBigBrotherTool(request: DiagnosticRequest, signal?: AbortSignal): Promise<BigBrotherSessionResult> {
   signal?.throwIfAborted()
   const [{ getUserContext }, { getUserByUsername }] = await Promise.all([
-    import('../context.js'),
-    import('../users.js'),
+    import('../storage/context.js'),
+    import('../auth/users.js'),
   ])
   const alsUser = getUserContext()
   if (alsUser && alsUser.username && alsUser.username !== 'anonymous' && alsUser.role !== 'owner') {

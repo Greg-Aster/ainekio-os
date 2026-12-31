@@ -3,7 +3,7 @@
  * reasoning turns (`runReasoningTurn`).
  */
 
-import type { ConversationMessage } from '../conversation-buffer.js';
+import type { ConversationMessage } from '../buffers/conversation-buffer.js';
 import type { GraphNodeExecution } from '../durable-execution/graph-contract.js';
 import type { StepExecutionSnapshot } from '../durable-execution/types.js';
 import type { ProviderMessage } from '../providers/types.js';

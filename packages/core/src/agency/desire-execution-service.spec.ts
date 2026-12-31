@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
-import { ROOT } from '../path-builder.js'
-import { withUserContext } from '../context.js'
+import { ROOT } from '../storage/path-builder.js'
+import { withUserContext } from '../storage/context.js'
 import { getNode } from '../nodes/index.js'
-import { listUsers } from '../users.js'
+import { listUsers } from '../auth/users.js'
 import { executeDesireExecutionWork } from './desire-execution-handler.js'
 import { executeDesireOutcomeReviewWork } from './desire-outcome-handler.js'
 import { executeDesireCheckinWork } from './desire-checkin-handler.js'
@@ -23,7 +23,7 @@ import {
   evaluateDesireExecutionGraph,
 } from './executor.js'
 import { initializeScratchpadSummary, type Desire, type DesireExecution } from './types.js'
-import type { GraphExecutionState } from '../graph-executor.js'
+import type { GraphExecutionState } from '../graph/graph-executor.js'
 
 registerDomainWorkHandlers()
 

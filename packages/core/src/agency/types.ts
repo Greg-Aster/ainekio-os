@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { TrustLevel } from '../skills.js';
+import type { TrustLevel } from '../tools/skills.js';
 
 // ============================================================================
 // Desire Source Types

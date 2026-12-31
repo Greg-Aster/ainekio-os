@@ -77,19 +77,19 @@ import {
   type EnvironmentTaskProgram,
 } from '../../environment-interface/active-task.js';
 import type { EnvironmentTaskDecision } from '../../environment-interface/task-selection.js';
-import { getAgentCatalogSnapshot } from '../../agent-catalog.js';
+import { getAgentCatalogSnapshot } from '../../agents/agent-catalog.js';
 import { evaluateAutonomyGovernorGate, isAutonomyAgentInFlight } from '../../active-operator/governor.js';
-import { loadCuriosityConfig } from '../../config.js';
-import { curiosityQuestionStore, evaluateQuestionAdmission } from '../../curiosity-questions.js';
+import { loadCuriosityConfig } from '../../settings/config.js';
+import { curiosityQuestionStore, evaluateQuestionAdmission } from '../../curiosity/curiosity-questions.js';
 import { openExecutionStore } from '../../durable-execution/storage.js';
 import { agentTaskType } from '../../queue/agent-work-catalog.js';
 import { readActiveQueueItems } from '../../queue/queue-persister.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
-import { loadGraphForMode } from '../../graph-streaming.js';
+import { loadGraphForMode } from '../../graph/graph-streaming.js';
 import { readRobotAutonomyActivity } from '../robot-operator/autonomy-activity-history.node.js';
 import { buildBigBrotherChildGraphContext } from '../utility/big-brother-tools.node.js';
-import { resolveBigBrotherDelegationModel } from '../../model-resolver.js';
-import { loadTrustLevel } from '../../skills.js';
+import { resolveBigBrotherDelegationModel } from '../../models/model-resolver.js';
+import { loadTrustLevel } from '../../tools/skills.js';
 import type { ProviderMessage, ProviderTimings, ProviderToolCall } from '../../providers/types.js';
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);

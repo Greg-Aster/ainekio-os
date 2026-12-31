@@ -11,7 +11,7 @@ import { Annotation, Command, END, START, StateGraph, interrupt } from '@langcha
 import { canonicalJSON, contentHash, ExecutionStore } from './store.js'
 import { ExecutionCheckpointer, type CheckpointConfig } from './checkpointer.js'
 import { type CheckpointTransition, type ExecutionDefinition } from './types.js'
-import type { VisualObservationRecord } from '../visual-observation.js'
+import type { VisualObservationRecord } from '../robot/visual-observation.js'
 
 const definition: ExecutionDefinition = {
   graphId: 'test-workflow', graphHash: 'graph-v1', runtimeVersion: 'runtime-v1',
@@ -2067,10 +2067,10 @@ test('chunked array storage decodes path projections and full arrays faithfully 
 })
 
 test('AES-256 profileDataCodec.digest deduplicates blobs across checkpoints and idempotent replays write zero orphan blobs', async () => {
-  const { systemPaths, registerProfileStorageConfigGetter } = await import('../path-builder.js')
-  const { getProfileStorageConfig } = await import('../users.js')
-  const { initializeEncryption, lockProfile } = await import('../encryption.js')
-  const { profileDataCodec } = await import('../storage-client.js')
+  const { systemPaths, registerProfileStorageConfigGetter } = await import('../storage/path-builder.js')
+  const { getProfileStorageConfig } = await import('../auth/users.js')
+  const { initializeEncryption, lockProfile } = await import('../security/encryption.js')
+  const { profileDataCodec } = await import('../storage/storage-client.js')
 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-hmac-dedup-'))
   const username = 'aes-hmac-owner'
@@ -2216,11 +2216,11 @@ test('ExecutionStore rejects future schema versions cleanly and requestRecovery 
 })
 
 test('resumed parent waitForEvent followed by nested callGraph preserves event sequence, isolates parent nullResume, and survives child loops', async () => {
-  const { executeGraph } = await import('../graph-executor.js')
+  const { executeGraph } = await import('../graph/graph-executor.js')
   const { nodeRegistry, nodeExecutors } = await import('../nodes/index.js')
   const { defineNode } = await import('../nodes/types.js')
   const { executionDefinition } = await import('./graph-contract.js')
-  type SvelteFlowGraph = import('../cognitive-graph-schema.js').SvelteFlowGraph
+  type SvelteFlowGraph = import('../graph/cognitive-graph-schema.js').SvelteFlowGraph
 
   const registered: string[] = []
   const register = (node: ReturnType<typeof defineNode>) => {

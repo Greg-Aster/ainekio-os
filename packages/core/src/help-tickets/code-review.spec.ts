@@ -9,13 +9,13 @@ process.env.METAHUMAN_ROOT = root;
 globalThis.fetch = async () => { throw new Error('Code review tests prohibit network'); };
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const router = await import('../model-router.js');
+const router = await import('../models/model-router.js');
 let planningCalls = 0;
 let terminalCalls = 0;
 let failTerminal = false;
 let reply = '';
 let terminalPrompt = '';
-const modelMock = mock.module('../model-router.js', { namedExports: { ...router,
+const modelMock = mock.module('../models/model-router.js', { namedExports: { ...router,
   callLLM: async (request: any) => { planningCalls++; assert.equal(request.role, 'coder'); assert.equal(request.options.toolAccess, 'read-only'); return { content: 'Investigate the supplied issue and return the required report.' }; },
 } });
 const terminal = await import('../terminal/client.js');
@@ -28,12 +28,12 @@ const terminalMock = mock.module('../terminal/client.js', { namedExports: { ...t
     return { success: true, output: reply, metadata: { repairAuthorization: { canRepair: false } } };
   },
 } });
-const { createUser } = await import('../users.js');
-const { getProfilePaths } = await import('../path-builder.js');
-const { withUserContext } = await import('../context.js');
-const { runGraph } = await import('../graph-runtime.js');
-const { loadGraphForMode } = await import('../graph-streaming.js');
-const { loadBufferForUser } = await import('../conversation-buffer.js');
+const { createUser } = await import('../auth/users.js');
+const { getProfilePaths } = await import('../storage/path-builder.js');
+const { withUserContext } = await import('../storage/context.js');
+const { runGraph } = await import('../graph/graph-runtime.js');
+const { loadGraphForMode } = await import('../graph/graph-streaming.js');
+const { loadBufferForUser } = await import('../buffers/conversation-buffer.js');
 const { recordSystemError, getTicket, getPendingTechnicalTickets } = await import('./index.js');
 const { systemCodeReviewAuthorization } = await import('./code-review.js');
 const { prepareCodeReviewResult } = await import('../nodes/active-operator/help-ticket-review.node.js');
@@ -257,11 +257,11 @@ test('the terminal receives explicit array field types and its multi-issue repor
 });
 
 test('AES-256 encrypted profiles decrypt trust policy and buffer issues when unlocked and fail closed when locked', async t => {
-  const { registerProfileStorageConfigGetter } = await import('../path-builder.js');
-  const { getProfileStorageConfig, updateProfileStorage } = await import('../users.js');
-  const { initializeEncryption, lockProfile, unlockProfile } = await import('../encryption.js');
-  const { storageClient } = await import('../storage-client.js');
-  const { writeBufferEntry } = await import('../conversation-buffer.js');
+  const { registerProfileStorageConfigGetter } = await import('../storage/path-builder.js');
+  const { getProfileStorageConfig, updateProfileStorage } = await import('../auth/users.js');
+  const { initializeEncryption, lockProfile, unlockProfile } = await import('../security/encryption.js');
+  const { storageClient } = await import('../storage/storage-client.js');
+  const { writeBufferEntry } = await import('../buffers/conversation-buffer.js');
   const { collectSystemReviewIssues } = await import('./code-review.js');
 
   registerProfileStorageConfigGetter(getProfileStorageConfig);

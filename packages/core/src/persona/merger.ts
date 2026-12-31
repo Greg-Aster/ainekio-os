@@ -5,20 +5,20 @@
  * while identity.ts remains the sole owner of persona persistence and archives.
  */
 
-import { getUserContext } from '../context.js';
+import { getUserContext } from '../storage/context.js';
 import {
   archivePersonaCore,
   loadPersonaCore,
   savePersonaCore,
   type GoalEntry,
   type PersonaCore,
-} from '../identity.js';
+} from '../auth/identity.js';
 import {
   validatePersonaDraft,
   type BigFive,
   type PersonaDraft,
 } from '../nodes/persona/persona-profile-extractor.node.js';
-import { reconcilePersonaLearningProvenance } from '../persona-learning.js';
+import { reconcilePersonaLearningProvenance } from './persona-learning.js';
 
 export type MergeStrategy = 'replace' | 'merge' | 'append';
 

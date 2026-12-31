@@ -8,20 +8,20 @@
  * frame emission onto the Work Coordinator task stream.
  */
 
-import type { ResponseEntryReference } from '../../cognitive-graph-contract.js';
-import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js';
-import type { GraphExecutionState } from '../../graph-executor.js';
+import type { ResponseEntryReference } from '../../graph/cognitive-graph-contract.js';
+import type { SvelteFlowGraph } from '../../graph/cognitive-graph-schema.js';
+import type { GraphExecutionState } from '../../graph/graph-executor.js';
 import type { NodeExecutionContext } from '../../nodes/types.js';
 import type { WorkHandlerContext } from '../../queue/execution-engine.js';
 import type { QueuedTask } from '../../queue/types.js';
 import type { UnifiedUser } from '../types.js';
 import { recordDesireClarifyingReplyIfQuestioning } from '../../agency/desire-questions.js';
-import { submitInnerDialogue, submitInnerReflectionWithResult } from '../../buffer-admission.js';
+import { submitInnerDialogue, submitInnerReflectionWithResult } from '../../buffers/buffer-admission.js';
 import {
   canWriteMemory as modeAllowsMemoryWrites,
   loadCognitiveMode,
   type CognitiveModeId,
-} from '../../cognitive-mode.js';
+} from '../../graph/cognitive-mode.js';
 import {
   extractGraphOutput,
   extractQueuedTTSOutput,
@@ -31,14 +31,14 @@ import {
   requireGraphNodeOutput,
   runGraph,
   sseData,
-} from '../../graph-runtime.js';
+} from '../../graph/graph-runtime.js';
 import { getActiveFacet, loadGraphForMode, withUserContext } from '../../index.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getQueueSystem } from '../../queue/queue-system.js';
-import { getAuthenticatedRuntimeId } from '../../sessions.js';
-import { recordSystemActivity } from '../../system-activity.js';
+import { getAuthenticatedRuntimeId } from '../../auth/sessions.js';
+import { recordSystemActivity } from '../../system/system-activity.js';
 import { beginTTSUserTurn } from '../../tts/delivery-queue.js';
-import { getUserByUsername } from '../../users.js';
+import { getUserByUsername } from '../../auth/users.js';
 import { getProfileLockReason, ProfileLockedError } from '../profile-lock.js';
 
 export type ChatTurnKind = 'persona-chat' | 'response-pipeline';

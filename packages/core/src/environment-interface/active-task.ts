@@ -9,7 +9,7 @@ import type {
 } from './types.js'
 import { recognitionImageAssociation, type EnvironmentPerception } from './perception.js'
 import { normalizeEnvironmentTargetBox } from './visual-approach.js'
-import { callLLM } from '../model-router.js'
+import { callLLM } from '../models/model-router.js'
 import type { ImageRelativeTargetSighting, LocomotionStallTracker } from './locomotion-goal.js'
 
 export {

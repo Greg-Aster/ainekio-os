@@ -2,7 +2,7 @@ import {
   isDesireStatus,
   recommendedOperationForStatus,
 } from '../agency/lifecycle-policy.js'
-import { loadBufferForUser } from '../conversation-buffer.js'
+import { loadBufferForUser } from '../buffers/conversation-buffer.js'
 import { openExecutionStore } from '../durable-execution/storage.js'
 import type { ExecutionStore } from '../durable-execution/store.js'
 import type {

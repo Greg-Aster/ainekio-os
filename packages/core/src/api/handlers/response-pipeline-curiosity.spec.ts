@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js';
+import type { SvelteFlowGraph } from '../../graph/cognitive-graph-schema.js';
 import test from 'node:test';
-import type { GraphExecutionState, NodeExecutionState } from '../../graph-executor.js';
+import type { GraphExecutionState, NodeExecutionState } from '../../graph/graph-executor.js';
 import { resolveCuriosityResponse } from '../../nodes/response/response-action-router.node.js';
 import {
   buildResponsePipelineExecutionContext,

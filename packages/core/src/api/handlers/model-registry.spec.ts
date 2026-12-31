@@ -8,10 +8,10 @@ import {
   type AvailableRegistryModel,
   projectWorkflowModels,
 } from './model-registry.js'
-import { migrateModelRegistry, type ModelRegistry } from '../../model-resolver.js'
-import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js'
+import { migrateModelRegistry, type ModelRegistry } from '../../models/model-resolver.js'
+import type { SvelteFlowGraph } from '../../graph/cognitive-graph-schema.js'
 import { getAllSchemas } from '../../nodes/index.js'
-import { MODEL_ROLE_OPTIONS, isModelRole } from '../../model-roles.js'
+import { MODEL_ROLE_OPTIONS, isModelRole } from '../../models/model-roles.js'
 
 test('all configurable model nodes expose the same saved roles as the sidebar', () => {
   const modelNodes = getAllSchemas().filter(schema => isModelRole(schema.properties?.role))

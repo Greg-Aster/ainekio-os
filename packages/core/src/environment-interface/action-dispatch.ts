@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { isProfileLockedError } from '../profile-sync.js';
+import { isProfileLockedError } from '../profiles/profile-sync.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
 import type { QueuedTask, TaskInput } from '../queue/types.js';
 import { openExecutionStore } from '../durable-execution/storage.js';

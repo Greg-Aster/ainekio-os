@@ -9,10 +9,10 @@ process.env.METAHUMAN_ROOT = root;
 globalThis.fetch = async () => { throw new Error('No model services in Model Router node tests'); };
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const router = await import('../../model-router.js');
+const router = await import('../../models/model-router.js');
 const calls: Parameters<typeof router.callLLM>[0][] = [];
 let nextCallResult: Record<string, any> = { content: '{"ok":true}' };
-mock.module(new URL('../../model-router.ts', import.meta.url).href, { namedExports: { ...router,
+mock.module(new URL('../../models/model-router.ts', import.meta.url).href, { namedExports: { ...router,
   callLLM: async (request: Parameters<typeof router.callLLM>[0]) => {
     calls.push(request);
     return nextCallResult;

@@ -6,7 +6,7 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { queryAuditLog, type AuditEntry } from '../../audit.js';
+import { queryAuditLog, type AuditEntry } from '../../system/audit.js';
 import {
   mapTrainingHandlerError,
   requireOwnerTrainingAccess,

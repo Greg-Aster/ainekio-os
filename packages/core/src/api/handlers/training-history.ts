@@ -1,24 +1,24 @@
 /** Thin history transport. Process history belongs to training-process. */
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import {
   readTrainingHistoryForUser,
   listUnconfirmedTrainingCleanup,
   recoverTrainingCleanup,
-} from '../../training-process.js';
+} from '../../training/training-process.js';
 import {
   listTrainingCandidates,
   prepareTrainingCandidate,
   testTrainingCandidate,
   decideTrainingCandidate,
   reopenTrainingCandidateReview,
-} from '../../adapters.js';
+} from '../../training/adapters.js';
 import type {
   TrainingCandidateReview,
   TrainingCandidateSummary,
   TrainingTarget,
-} from '../../training-schema.js';
+} from '../../training/training-schema.js';
 import {
   hasPrototypePollutionKeys,
   isPlainObject,

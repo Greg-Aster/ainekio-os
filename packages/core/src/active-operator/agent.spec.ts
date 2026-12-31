@@ -3,12 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { AgentCatalogService } from '../agent-catalog.js';
-import { AGENT_CATALOG_DEFINITIONS } from '../agent-catalog-definitions.js';
-import { resolveAgentExecutablePath } from '../agent-executable-resolver.js';
-import { buildAgentDescriptor, defaultAgentCatalogEntry } from '../agent-monitor-descriptors.js';
+import { AgentCatalogService } from '../agents/agent-catalog.js';
+import { AGENT_CATALOG_DEFINITIONS } from '../agents/agent-catalog-definitions.js';
+import { resolveAgentExecutablePath } from '../agents/agent-executable-resolver.js';
+import { buildAgentDescriptor, defaultAgentCatalogEntry } from '../agents/agent-monitor-descriptors.js';
 import { TriggerConfigService } from '../queue/trigger-config-service.js';
-import { ROOT } from '../path-builder.js';
+import { ROOT } from '../storage/path-builder.js';
 
 test('Active Operator has one persistent agent identity, with existing child ownership and lifecycle controls', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'active-operator-catalog-'));

@@ -9,12 +9,12 @@ const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-environmen
 assert.equal(fs.realpathSync(isolatedRoot), isolatedRoot);
 process.env.METAHUMAN_ROOT = isolatedRoot;
 globalThis.fetch = async () => { throw new Error('Network is forbidden in this owner fixture'); };
-const { ROOT, systemPaths } = await import('../path-builder.js');
+const { ROOT, systemPaths } = await import('../storage/path-builder.js');
 assert.equal(ROOT, isolatedRoot);
 assert.ok(systemPaths.run.startsWith(isolatedRoot + path.sep));
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 const {
   dispatchEnvironmentActions,
@@ -86,7 +86,7 @@ const manager = getQueueManager();
 const originalWork = manager.exportState();
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js');
 const { openExecutionStore } = await import('../durable-execution/storage.js');
-const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js');
+const { validateSvelteFlowGraph } = await import('../graph/cognitive-graph-schema.js');
 
 async function sendAction(
   inputs: Record<string, unknown>,
@@ -884,8 +884,8 @@ try {
   assert.equal(observationWork?.input.observation.sessionId, 'robot-1');
 
   await test('environment.observation routes to remote-llm when environment orchestrator uses a remote/CLI provider and keeps local-llm by default', async () => {
-    const { getProfilePaths } = await import('../paths.js');
-    const { invalidateModelCache } = await import('../model-resolver.js');
+    const { getProfilePaths } = await import('../storage/paths.js');
+    const { invalidateModelCache } = await import('../models/model-resolver.js');
     const savedQueue = manager.exportState();
     const profileUsername = 'remote-env-profile';
     const profilePaths = getProfilePaths(profileUsername);

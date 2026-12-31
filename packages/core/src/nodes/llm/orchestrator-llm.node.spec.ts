@@ -109,9 +109,9 @@ test('slim triage routes former operator_eligibility keyword traps semantically 
 });
 
 test('slim_triage uses SLIM_TRIAGE_USER_PROMPT_TEMPLATE even when merged graph properties carry DEFAULT_USER_PROMPT_TEMPLATE', async (t) => {
-  const router = await import('../../model-router.js');
+  const router = await import('../../models/model-router.js');
   let capturedRequest: Parameters<typeof router.callLLM>[0] | undefined;
-  const routerMock = t.mock.module(new URL('../../model-router.ts', import.meta.url).href, {
+  const routerMock = t.mock.module(new URL('../../models/model-router.ts', import.meta.url).href, {
     namedExports: {
       ...router,
       callLLM: async (request: Parameters<typeof router.callLLM>[0]) => {

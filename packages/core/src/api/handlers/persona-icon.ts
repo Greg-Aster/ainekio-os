@@ -9,9 +9,9 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { loadPersonaCore } from '../../identity.js';
-import { ENCRYPTED_EXTENSION } from '../../encryption.js';
-import { storageClient } from '../../storage-client.js';
+import { loadPersonaCore } from '../../auth/identity.js';
+import { ENCRYPTED_EXTENSION } from '../../security/encryption.js';
+import { storageClient } from '../../storage/storage-client.js';
 
 const ALLOWED_ICON_CONTENT_TYPES: Record<string, string> = {
   '.png': 'image/png',

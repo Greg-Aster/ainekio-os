@@ -10,7 +10,7 @@ process.env.METAHUMAN_ROOT = root;
 process.env.MH_ENVIRONMENT_BRIDGE_TOKEN = 'fixture-token';
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 const bridge = await import('./index.js');
 let dispatch: (() => void) | undefined;

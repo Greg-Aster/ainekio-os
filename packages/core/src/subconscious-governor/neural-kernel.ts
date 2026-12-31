@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { systemPaths } from '../path-builder.js';
+import { systemPaths } from '../storage/path-builder.js';
 import {
   BODY_COMPUTE_SCALAR_DIM,
   CANONICAL_AUTONOMY_OPERATIONS,

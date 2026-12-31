@@ -10,15 +10,15 @@ import type { UnifiedRequest } from '../types.js'
 const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mh-terminal-handlers-'))
 process.env.METAHUMAN_ROOT = isolatedRoot
 
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 setAuditEnabled(false)
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
 
-const { registerProfileStorageConfigGetter } = await import('../../path-builder.js')
-const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../users.js')
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js')
-const { closeSessionDatabase, createSession, deleteSession } = await import('../../sessions.js')
+const { registerProfileStorageConfigGetter } = await import('../../storage/path-builder.js')
+const { createUser, getProfileStorageConfig, updateProfileStorage } = await import('../../auth/users.js')
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js')
+const { closeSessionDatabase, createSession, deleteSession } = await import('../../auth/sessions.js')
 const { TerminalError } = await import('../../terminal/types.js')
 
 const submittedWork: any[] = []
@@ -83,7 +83,7 @@ const {
   handleTerminalProcessStream,
 } = await import('./terminal.js')
 
-const { loadBufferForUser } = await import('../../conversation-buffer.js')
+const { loadBufferForUser } = await import('../../buffers/conversation-buffer.js')
 const lockedDirs = new Set<string>()
 after(() => {
   workMock.restore()

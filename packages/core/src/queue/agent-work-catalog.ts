@@ -2,7 +2,7 @@ import type { TaskType } from './types.js';
 import {
   getAgentCatalogDefinition,
   type AgentCatalogLifecycle,
-} from '../agent-catalog-definitions.js';
+} from '../agents/agent-catalog-definitions.js';
 
 export type AgentLifecycleClass = AgentCatalogLifecycle;
 export type TriggerStartupPolicy = 'skip' | 'run-once' | 'recover-missed';

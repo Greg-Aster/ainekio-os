@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { getTTSStatus } from '../../tts.js';
+import { getTTSStatus } from '../../tts/tts.js';
 
 function sanitizeTtsStatus(ttsStatus: Record<string, any>) {
   const {

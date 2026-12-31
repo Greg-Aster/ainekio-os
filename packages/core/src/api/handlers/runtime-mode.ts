@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { getRuntimeMode, setRuntimeMode } from '../../runtime-mode.js';
+import { getRuntimeMode, setRuntimeMode } from '../../system/runtime-mode.js';
 
 const MAX_CLAIMED_BY_LENGTH = 256;
 

@@ -1,5 +1,5 @@
-import { registerBackend } from '../escalation-backend.js'
-import { BACKEND_IDS } from '../escalation-constants.js'
+import { registerBackend } from '../models/escalation-backend.js'
+import { BACKEND_IDS } from '../models/escalation-constants.js'
 import { createTerminalSessionBackend } from './terminal-session-backend.js'
 
 export const codexBackend = createTerminalSessionBackend({

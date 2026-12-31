@@ -7,14 +7,14 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import {
   loadPersonaCore,
   savePersonaCore,
   type GoalEntry,
   type GoalTier,
-} from '../../identity.js';
-import { reconcilePersonaLearningProvenance } from '../../persona-learning.js';
+} from '../../auth/identity.js';
+import { reconcilePersonaLearningProvenance } from '../../persona/persona-learning.js';
 import { isPlainObject } from '../request-boundary.js';
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);

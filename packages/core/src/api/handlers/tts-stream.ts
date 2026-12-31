@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedHandler } from '../types.js';
 import { badRequestResponse, errorResponse, streamResponse } from '../types.js';
-import { systemPaths } from '../../path-builder.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
+import { systemPaths } from '../../storage/path-builder.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { storageClient } from '../../storage/storage-client.js';
 import {
   createTTSService,
   isSupportedTTSProvider,
@@ -14,7 +14,7 @@ import {
   type TTSConfig,
   type TTSDialogueMode,
   type TTSStreamChunk,
-} from '../../tts.js';
+} from '../../tts/tts.js';
 import { splitSpeechText } from '../../tts/speech-chunks.js';
 import { activeDisplayFace } from './tts.js';
 import { parseOptionalKiolecOverrides } from '../../tts/interface.js';

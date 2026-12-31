@@ -8,17 +8,17 @@ import type { UnifiedRequest } from '../types.js';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-voice-security-'));
 process.env.METAHUMAN_ROOT = root;
 
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
 
-const { ROOT, getProfilePaths } = await import('../../path-builder.js');
+const { ROOT, getProfilePaths } = await import('../../storage/path-builder.js');
 assert.equal(ROOT, root);
-const { createUser, updateUserMetadata } = await import('../../users.js');
-const { initializeEncryption, lockProfile } = await import('../../encryption.js');
-const { createSession, updateSessionMetadata } = await import('../../sessions.js');
-const { withUserContext } = await import('../../context.js');
+const { createUser, updateUserMetadata } = await import('../../auth/users.js');
+const { initializeEncryption, lockProfile } = await import('../../security/encryption.js');
+const { createSession, updateSessionMetadata } = await import('../../auth/sessions.js');
+const { withUserContext } = await import('../../storage/context.js');
 const { routeRequest } = await import('../router.js');
 const { handleKokoroServer, handleWhisperServer } = await import('./tts-service-routes.js');
 const { handleStt } = await import('./stt.js');

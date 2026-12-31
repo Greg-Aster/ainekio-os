@@ -4,7 +4,7 @@
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { curiosityQuestionStore } from '../../curiosity-questions.js';
+import { curiosityQuestionStore } from '../../curiosity/curiosity-questions.js';
 
 const execute: NodeExecutor = async (inputs, context) => {
   const generatedQuestion = typeof inputs.question === 'string' ? inputs.question.trim() : '';

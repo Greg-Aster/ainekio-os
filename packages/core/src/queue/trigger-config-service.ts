@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { audit } from '../audit.js';
-import { withLock } from '../locks.js';
-import { systemPaths } from '../path-builder.js';
+import { audit } from '../system/audit.js';
+import { withLock } from '../system/locks.js';
+import { systemPaths } from '../storage/path-builder.js';
 import { agentHandlerId, defaultAgentLifecycle, type AgentLifecycleClass, type TriggerStartupPolicy } from './agent-work-catalog.js';
 import type { AutonomyMode, Priority, WorkResource } from './types.js';
 

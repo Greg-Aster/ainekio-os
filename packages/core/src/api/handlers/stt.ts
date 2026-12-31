@@ -30,7 +30,7 @@ async function ensureImports(): Promise<boolean> {
   if (transcribeAudio !== null) return true;
 
   try {
-    const sttModule = await import('../../stt.js');
+    const sttModule = await import('../../stt/stt.js');
     transcribeAudio = sttModule.transcribeAudio as TranscribeAudioFn;
     transcribeConversationalTurn =
       (sttModule.transcribeConversationalTurn as TranscribeConversationalTurnFn | undefined) ?? null;

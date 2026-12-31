@@ -1,7 +1,7 @@
 import type { UnifiedHandler } from '../types.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import { buildSystemErrorTicketId, getTicket, recordSystemError } from '../../help-tickets/index.js';
-import { submitSystemEvent } from '../../buffer-admission.js';
+import { submitSystemEvent } from '../../buffers/buffer-admission.js';
 import {
   agencyFailure,
   agencySuccess,

@@ -204,8 +204,8 @@ test('duplicate wake event_id is suppressed across new observation envelopes and
 })
 
 test('unadmitted speech logs environment_observation_not_admitted while state-only observations do not', async () => {
-  const { systemPaths } = await import('../../path-builder.js')
-  const { setAuditEnabled } = await import('../../audit.js')
+  const { systemPaths } = await import('../../storage/path-builder.js')
+  const { setAuditEnabled } = await import('../../system/audit.js')
   setAuditEnabled(true)
   try {
     const auditLogFile = path.join(systemPaths.logs, 'audit', `${new Date().toISOString().slice(0, 10)}.ndjson`)
@@ -362,7 +362,7 @@ test('bridge.enabled === false mutes inbound text, voice, and body_event cogniti
   const { enqueueEnvironmentAction, setEnvironmentBridgeEnabled } = await import('../../environment-interface/store.js')
   const { handleEnvironmentBridgeActionResult, handleEnvironmentBridgeTelemetry } = await import('./environment-bridge.js')
   const { getTTSQueueState } = await import('../../tts/delivery-queue.js')
-  const { readRobotOperatorBodyConnection } = await import('../../robot-operator.js')
+  const { readRobotOperatorBodyConnection } = await import('../../robot/robot-operator.js')
   const manager = getQueueManager()
   const sessionId = 'muted-sim-session'
 

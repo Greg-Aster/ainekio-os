@@ -2,7 +2,7 @@ import type {
   EscalationBackend,
   EscalationOptions,
   EscalationResult,
-} from '../escalation-backend.js'
+} from '../models/escalation-backend.js'
 import {
   getBigBrotherSessionState,
   getTerminalState,

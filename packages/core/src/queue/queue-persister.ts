@@ -5,11 +5,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { systemPaths } from '../path-builder.js';
-import { audit } from '../audit.js';
-import { profileDataCodec } from '../storage-client.js';
-import { getProfileStorageConfig } from '../users.js';
-import { isProfileLockedError } from '../profile-sync.js';
+import { systemPaths } from '../storage/path-builder.js';
+import { audit } from '../system/audit.js';
+import { profileDataCodec } from '../storage/storage-client.js';
+import { getProfileStorageConfig } from '../auth/users.js';
+import { isProfileLockedError } from '../profiles/profile-sync.js';
 import type { PersistedQueueState, QueueState, QueuedTask, TaskInput } from './types.js';
 import { WorkCommitUncertainError } from './types.js';
 

@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { loadLatestMobileRelease, MobileReleaseError } from '../../mobile-release.js';
+import { loadLatestMobileRelease, MobileReleaseError } from '../../system/mobile-release.js';
 
 const PUBLIC_RELEASE_HEADERS = {
   'Access-Control-Allow-Origin': '*',

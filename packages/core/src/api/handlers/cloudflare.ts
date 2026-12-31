@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { parseTunnelEndpoint } from '../../cloudflare-exposure.js';
+import { parseTunnelEndpoint } from '../../tunnels/cloudflare-exposure.js';
 
 // Dynamic imports for optional cloudflare module
 let tunnelFunctions: {
@@ -34,7 +34,7 @@ function requireOwnerAccess(req: UnifiedRequest): UnifiedResponse | null {
 async function ensureCloudflareModule(): Promise<boolean> {
   if (Object.keys(tunnelFunctions).length > 0) return true;
   try {
-    const cloudflareModule = await import('../../cloudflare-tunnel.js');
+    const cloudflareModule = await import('../../tunnels/cloudflare-tunnel.js');
     tunnelFunctions = {
       getTunnelStatus: cloudflareModule.getTunnelStatus,
       startTunnel: cloudflareModule.startTunnel,

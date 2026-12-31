@@ -7,8 +7,8 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { systemPaths } from '../../paths.js';
-import { validateSession } from '../../sessions.js';
+import { systemPaths } from '../../storage/paths.js';
+import { validateSession } from '../../auth/sessions.js';
 import fs from 'node:fs';
 import path from 'node:path';
 

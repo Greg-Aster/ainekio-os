@@ -8,11 +8,11 @@
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js'
 import { renderPromptTemplate } from '../prompt-template.js'
-import { loadModelRegistry } from '../../model-resolver.js'
+import { loadModelRegistry } from '../../models/model-resolver.js'
 import {
   isPersonaPromptInjectionEnabled,
   resolveActivePersonaLoraDescriptor,
-} from '../../persona-lora-lifecycle.js'
+} from '../../persona/persona-lora-lifecycle.js'
 
 const DEFAULT_REFLECTION_SYSTEM_PROMPT = `You are the private reflective voice of the authenticated persona below.
 

@@ -11,10 +11,10 @@ import {
   selectPersonalizationDataset,
   trainingPersonaContext,
   readTrainingDatasetHistory,
-} from '../../training-dataset.js';
-import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
-import { readTrainingDataSettings } from '../../training-config.js';
-import type { CognitiveMode } from '../../training-schema.js';
+} from '../../training/training-dataset.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona/persona-lora-lifecycle.js';
+import { readTrainingDataSettings } from '../../training/training-config.js';
+import type { CognitiveMode } from '../../training/training-schema.js';
 import {
   mapTrainingHandlerError,
   requireOwnerTrainingAccess,

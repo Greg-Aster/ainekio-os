@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
 import path from 'node:path'
-import { validateSvelteFlowGraph } from '../packages/core/src/cognitive-graph-schema.js'
+import { validateSvelteFlowGraph } from '../packages/core/src/graph/cognitive-graph-schema.js'
 import { openExecutionStore } from '../packages/core/src/durable-execution/storage.js'
 import {
   exportReviewedEnvironmentTraining, readEnvironmentTrainingBank, readEnvironmentTrainingReviews,
   refreshEnvironmentTrainingBank, reviewEnvironmentTrainingCandidate,
-} from '../packages/core/src/environment-training-bank.js'
-import { systemPaths } from '../packages/core/src/path-builder.js'
+} from '../packages/core/src/training/environment-training-bank.js'
+import { systemPaths } from '../packages/core/src/storage/path-builder.js'
 
 function option(name: string): string | undefined {
   const position = process.argv.indexOf(`--${name}`)

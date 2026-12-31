@@ -1,15 +1,15 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { errorResponse, successResponse } from '../types.js';
-import { systemPaths } from '../../path-builder.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
+import { systemPaths } from '../../storage/path-builder.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { storageClient } from '../../storage/storage-client.js';
 import {
   ensureVoiceServiceRunning,
   getVoiceServiceConfig,
   getVoiceServiceStatus,
   isVoiceServiceDeviceEnvironmentControlled,
   updateVoiceServiceDevice,
-} from '../../voice-service-manager.js';
+} from '../../tts/voice-service-manager.js';
 import {
   normalizeTTSFeatureProviders,
   normalizeTTSVolumeConfig,

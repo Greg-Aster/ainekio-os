@@ -1,6 +1,6 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { callLLM, type RouterMessage } from '../../model-router.js';
-import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
+import { callLLM, type RouterMessage } from '../../models/model-router.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona/persona-lora-lifecycle.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js';
 import {

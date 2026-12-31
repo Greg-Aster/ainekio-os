@@ -7,7 +7,7 @@
  * Industry standard pattern based on ComfyUI, Unreal Blueprints, and Node-RED.
  */
 
-import type { ConversationMessage } from '../conversation-buffer.js';
+import type { ConversationMessage } from '../buffers/conversation-buffer.js';
 
 // ============================================================================
 // CATEGORY TYPES

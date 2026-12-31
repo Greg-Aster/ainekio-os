@@ -6,7 +6,7 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { loadRunpodConfig, saveRunpodConfig } from '../../runpod-config.js';
+import { loadRunpodConfig, saveRunpodConfig } from '../../training/runpod-config.js';
 import {
   hasPrototypePollutionKeys,
   isPlainObject,

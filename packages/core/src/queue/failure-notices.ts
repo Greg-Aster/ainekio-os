@@ -1,4 +1,4 @@
-import { submitSystemEvent } from '../buffer-admission.js'
+import { submitSystemEvent } from '../buffers/buffer-admission.js'
 import type { QueuedTask } from './types.js'
 import type { UnifiedQueueManager } from './unified-queue-manager.js'
 import { recordSystemError } from '../help-tickets/index.js'

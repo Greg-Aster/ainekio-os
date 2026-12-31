@@ -7,7 +7,7 @@
  * - Robot (`synthesizeRobotFrames`): yields compact `KLC2` (`format: 'kiolec_v2'`) packets.
  */
 
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import { generateRequestId } from '../../infrastructure/event-bus/index.js';
 import {
   TTS_PROVIDER_CAPABILITIES,

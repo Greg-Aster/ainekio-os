@@ -18,7 +18,7 @@ import type {
   EnvironmentObservation,
   EnvironmentVisualFrame,
 } from '../../environment-interface/types.js'
-import { parseRobotObserverCycle, type RobotObserverCycleMetadata } from '../../robot-operator.js'
+import { parseRobotObserverCycle, type RobotObserverCycleMetadata } from '../../robot/robot-operator.js'
 
 const TELEMETRY_REASON_RE = /^(?:SubconsciousCore\b|Salience Governor\b|Cue-recalled desire\b)|(?:\bconf=\d|\bEVC=\d|\bdrive=[a-z_]+|\bid=desire-|\bstatus=[a-z_]+|\b\d+(?:\.\d+)?%\s*resonance\b)/i
 

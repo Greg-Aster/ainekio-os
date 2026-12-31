@@ -8,12 +8,12 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 import { validateLlamaCppConfig } from '../../providers/llama-cpp.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import {
   validateRemoteServerUrl,
   assertResolvedRemoteHostSafe,
   RemoteHostNotAllowedError,
-} from '../../network-url-guard.js';
+} from '../../security/network-url-guard.js';
 import { isPlainObject } from '../request-boundary.js';
 
 const VALID_BACKENDS = new Set(['ollama', 'llama-cpp', 'remote', 'auto']);

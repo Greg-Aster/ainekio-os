@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
 
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js';
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 import type { NodeDefinition } from '../nodes/types.js';
 
 const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-scope4-proto-'));
@@ -13,11 +13,11 @@ globalThis.fetch = async () => { throw new Error('Network access is forbidden in
 
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { executeGraph } = await import('../graph-executor.js');
+const { executeGraph } = await import('../graph/graph-executor.js');
 const { ExecutionStore } = await import('../durable-execution/store.js');
 const { executionDefinition } = await import('../durable-execution/graph-contract.js');
 const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js');
-const { CANONICAL_TOOL_LOOP_TOOL_NAMES } = await import('../persona-lora-lifecycle.js');
+const { CANONICAL_TOOL_LOOP_TOOL_NAMES } = await import('../persona/persona-lora-lifecycle.js');
 const { resolveAgentCapabilities } = await import('./resolve-agent-capabilities.js');
 
 after(() => {

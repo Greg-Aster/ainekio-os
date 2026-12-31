@@ -10,7 +10,7 @@ process.env.METAHUMAN_ROOT = root;
 globalThis.fetch = async () => { throw new Error('Network forbidden in camera read fixture'); };
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 setAuditEnabled(false);
 const { getQueueManager } = await import('../queue/index.js');
 const manager = getQueueManager();
@@ -24,7 +24,7 @@ const { runDurableGraph, withGraphWork } = await import('../durable-execution/ru
 const { ExecutionEngine } = await import('../queue/execution-engine.js');
 const engine = new ExecutionEngine({}, manager); // Adapter work must deliver receipts without a recovery sweep.
 const { openExecutionStore } = await import('../durable-execution/storage.js');
-const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js');
+const { validateSvelteFlowGraph } = await import('../graph/cognitive-graph-schema.js');
 const { evaluateLocomotionGoal } = await import('./active-task.js');
 const sessionId = 'read-body';
 const username = 'read-fixture';

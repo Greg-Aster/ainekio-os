@@ -1,4 +1,4 @@
-import { readRecordedCognitiveMode } from '../cognitive-mode.js';
+import { readRecordedCognitiveMode } from '../graph/cognitive-mode.js';
 /**
  * Configured proactive work producer.
  *
@@ -7,14 +7,14 @@ import { readRecordedCognitiveMode } from '../cognitive-mode.js';
  */
 
 import { EventEmitter } from 'node:events';
-import { getAgentCatalogDefinition } from '../agent-catalog-definitions.js';
-import { audit } from '../audit.js';
-import { getCurrentlyActiveUser } from '../sessions.js';
+import { getAgentCatalogDefinition } from '../agents/agent-catalog-definitions.js';
+import { audit } from '../system/audit.js';
+import { getCurrentlyActiveUser } from '../auth/sessions.js';
 import {
   readSystemActivityState,
   recordSystemActivity,
-} from '../system-activity.js';
-import { getUser, getUserByUsername } from '../users.js';
+} from '../system/system-activity.js';
+import { getUser, getUserByUsername } from '../auth/users.js';
 import { agentHandlerId, agentTaskType, defaultAgentLifecycle } from './agent-work-catalog.js';
 import {
   isWithinClockWindow,
@@ -26,7 +26,7 @@ import {
 } from './trigger-config-service.js';
 import type { AutonomyMode, QueueEvent, QueuedTask, TaskInput } from './types.js';
 import { UnifiedQueueManager } from './unified-queue-manager.js';
-import { isSleepRuntimeActive } from '../sleep-runtime.js';
+import { isSleepRuntimeActive } from '../settings/sleep-runtime.js';
 
 export type { AgentTriggerConfig, TriggerManagerConfig, TriggerType } from './trigger-config-service.js';
 

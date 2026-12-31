@@ -174,7 +174,7 @@ owner-confirmed and non-negotiable:
      GGUF; `Qwen3.5-9B` supported on single-GPU fallback hosts) and verifies both
      its independent held-out loss gate (`candidateLoss <= baselineLoss`) and a
      mandatory non-empty behavioral tool-loop evaluation suite (`behavioralCases`
-     in [`training-automation.ts`](../../packages/core/src/training-automation.ts);
+     in [`training-automation.ts`](../../packages/core/src/training/training-automation.ts);
      see [Staged Persona LoRA and Sleep evolution](MODELS_AND_LEARNING.md#staged-persona-lora-and-sleep-evolution)).
      Activating it on the `persona` role automatically turns persona prompt
      injection **OFF** (`globalSettings.includePersonaSummary: false`), suppressing
@@ -646,7 +646,7 @@ alongside Body Control episodes:
   the 9-node Salience Governor [`etc/cognitive-graphs/robot-autonomy-controller-mode.json`](../../etc/cognitive-graphs/robot-autonomy-controller-mode.json)
   (`origin: "autonomy"`, `usesLLM: false`) all enter `environment-mode.json` through `Turn Input`.
 - **Environment Training rollouts:** profile `memory/training/environment/`
-  (slim triage, 1-shot task, and tool-loop decision banks projected from durable executions by `packages/core/src/environment-training-bank.ts`).
+  (slim triage, 1-shot task, and tool-loop decision banks projected from durable executions by `packages/core/src/training/environment-training-bank.ts`).
 - **Agency desires and rolling buffers:** profile `state/agency/` (desires, plans,
   reviews, metrics and analyzed generator input tokens) and
   `state/conversation-buffer-{conversation,inner,system,robot}.json` (dialogue,

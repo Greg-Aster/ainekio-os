@@ -9,12 +9,12 @@
  * NEVER fall back to system config for existing users.
  */
 
-import { startAssignedModelServices } from '../../llm-backend.js';
+import { startAssignedModelServices } from '../../models/llm-backend.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { assertTrainingModelApproved } from '../../adapters.js';
-import { syncPersonaPromptInjectionOnRoleChange } from '../../persona-lora-lifecycle.js';
-import { resolveCredentials } from '../../llm-config.js';
+import { assertTrainingModelApproved } from '../../training/adapters.js';
+import { syncPersonaPromptInjectionOnRoleChange } from '../../persona/persona-lora-lifecycle.js';
+import { resolveCredentials } from '../../models/llm-config.js';
 import {
   systemPaths,
   audit,
@@ -37,24 +37,24 @@ import {
   type ModelRegistry,
   type ModelDefinition,
   type ResolvedModel,
-} from '../../model-resolver.js';
+} from '../../models/model-resolver.js';
 import {
   validateRemoteServerUrl,
   assertResolvedRemoteHostSafe,
   RemoteHostNotAllowedError,
-} from '../../network-url-guard.js';
-import type { CognitiveModeId } from '../../cognitive-mode.js';
+} from '../../security/network-url-guard.js';
+import type { CognitiveModeId } from '../../graph/cognitive-mode.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { getLlamaCppAdapters } from '../../providers/llama-cpp.js';
 import { compareEnvironmentSpecialistReports,
-  type EnvironmentSpecialistEvaluationReport } from '../../environment-training-promotion.js';
-import { loadGraphForMode } from '../../graph-streaming.js';
-import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js';
+  type EnvironmentSpecialistEvaluationReport } from '../../training/environment-training-promotion.js';
+import { loadGraphForMode } from '../../graph/graph-streaming.js';
+import type { SvelteFlowGraph } from '../../graph/cognitive-graph-schema.js';
 import { getNodeSchema } from '../../nodes/index.js';
-import { loadRobotOperatorConfig } from '../../robot-operator.js';
+import { loadRobotOperatorConfig } from '../../robot/robot-operator.js';
 import { isPlainObject } from '../request-boundary.js';
 
 /** Project configured nodes through the same resolver used by model calls. */

@@ -15,7 +15,7 @@ import {
   RemoteHostNotAllowedError,
   assertResolvedRemoteHostSafe,
   validateRemoteServerUrl,
-} from '../network-url-guard.js';
+} from '../security/network-url-guard.js';
 import type {
   ProviderMessage,
   ProviderOptions,

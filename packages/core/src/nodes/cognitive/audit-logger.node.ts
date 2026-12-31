@@ -4,7 +4,7 @@
  */
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 
 const execute: NodeExecutor = async (inputs, context, properties) => {
   const data = inputs.data ?? inputs[0];

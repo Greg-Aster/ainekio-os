@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import type { ObservationHistoryQuery, VisualObservationRecord } from '../visual-observation.js'
+import type { ObservationHistoryQuery, VisualObservationRecord } from '../robot/visual-observation.js'
 import type { EnvironmentVisualFrame } from '../types/environment.js'
 import {
   ExecutionConflictError,

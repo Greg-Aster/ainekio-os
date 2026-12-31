@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { resolvePath } from '../storage-client.js';
+import { resolvePath } from '../storage/storage-client.js';
 import { supersedeActiveEnvironmentExecutionsInQueue } from '../queue/queue-system.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
 import type { QueuedTask } from '../queue/types.js';

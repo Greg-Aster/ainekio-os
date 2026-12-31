@@ -1,6 +1,6 @@
-import type { ModelRole } from '../../model-roles.js';
+import type { ModelRole } from '../../models/model-roles.js';
 import { reasoningProperty, modelRouterDefinition } from '../llm/model-router.schema.js';
-import { callLLM } from '../../model-router.js'
+import { callLLM } from '../../models/model-router.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext, type NodeExecutor } from '../types.js'
 import { throwIfNodeAborted } from '../execution-helpers.js';
 

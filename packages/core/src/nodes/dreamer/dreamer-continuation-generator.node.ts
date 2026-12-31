@@ -1,5 +1,5 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 /**
  * Dreamer Continuation Generator Node
  * Generates continuation dreams that build on previous dream narrative
@@ -7,8 +7,8 @@ import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
 
 import { createHash } from 'node:crypto';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { callLLM, type RouterMessage } from '../../model-router.js';
-import { audit } from '../../audit.js';
+import { callLLM, type RouterMessage } from '../../models/model-router.js';
+import { audit } from '../../system/audit.js';
 import { sanitizeCompanionThoughtOutput } from '../curiosity/inner-curiosity-memory-context.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { throwIfSignalAborted } from '../execution-helpers.js';

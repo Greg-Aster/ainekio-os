@@ -6,11 +6,11 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import { loadConfig, validateConfig } from '../../agency/config.js';
 import { saveAgencyConfig } from '../../agency/storage.js';
 import { DESIRE_SOURCE_WEIGHTS, type AgencyConfig, type DesireSource } from '../../agency/types.js';
-import { isBackendId } from '../../escalation-constants.js';
+import { isBackendId } from '../../models/escalation-constants.js';
 import {
   agencyFailure,
   agencySuccess,

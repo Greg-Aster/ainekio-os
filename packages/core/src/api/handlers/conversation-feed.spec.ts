@@ -29,9 +29,9 @@ const { StreamWriterNode } = await import('../../nodes/output/stream-writer.node
 const { ExecutionStore } = await import('../../durable-execution/store.js');
 const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js');
 const { relayExecutionOutbox } = await import('../../durable-execution/coordinator-outbox.js');
-const { loadBufferForUser, getBufferPathForUser } = await import('../../conversation-buffer.js');
-const { getProfilePaths } = await import('../../path-builder.js');
-const { setAuditEnabled } = await import('../../audit.js');
+const { loadBufferForUser, getBufferPathForUser } = await import('../../buffers/conversation-buffer.js');
+const { getProfilePaths } = await import('../../storage/path-builder.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
 after(() => { eventBus.disconnect(); mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); });
 
@@ -209,9 +209,9 @@ test('a worker-side publisher reaches Buffer SSE over the existing event bus soc
 });
 
 test('reconnecting buffer stream replays committed conversation_feed dispatches without saving buffer/memory and honors clear', async () => {
-  const { createUser } = await import('../../users.js');
+  const { createUser } = await import('../../auth/users.js');
   const { openExecutionStore } = await import('../../durable-execution/storage.js');
-  const { clearBufferForUser } = await import('../../conversation-buffer.js');
+  const { clearBufferForUser } = await import('../../buffers/conversation-buffer.js');
   const replayUsername = 'feed-replay-owner';
   const created = createUser(replayUsername, 'fixture-password-only', 'owner');
   const store = openExecutionStore(replayUsername);

@@ -1,17 +1,17 @@
-import { getUserContext } from '../../context.js';
-import { loadModelRegistry } from '../../model-resolver.js';
+import { getUserContext } from '../../storage/context.js';
+import { loadModelRegistry } from '../../models/model-resolver.js';
 import {
   isPersonaSummaryGloballyEnabled,
   loadMoodSettings,
-} from '../../mood-settings.js';
+} from '../../settings/mood-settings.js';
 import {
   loadPersonaFacetConfig,
   readPersonaFacetFile,
   type PersonaFacetDefinition,
-} from '../../persona-facets.js';
-import { resolveActivePersonaLoraDescriptor } from '../../persona-lora-lifecycle.js';
-import { loadBufferForUser, type ConversationMessage } from '../../conversation-buffer.js';
-import { getUser } from '../../users.js';
+} from '../../persona/persona-facets.js';
+import { resolveActivePersonaLoraDescriptor } from '../../persona/persona-lora-lifecycle.js';
+import { loadBufferForUser, type ConversationMessage } from '../../buffers/conversation-buffer.js';
+import { getUser } from '../../auth/users.js';
 import { defineNode, type NodeDefinition } from '../types.js';
 
 interface MoodPersonaCandidate {

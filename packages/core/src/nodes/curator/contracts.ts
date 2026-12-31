@@ -1,5 +1,5 @@
-import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
-import { storageClient } from '../../storage-client.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona/persona-lora-lifecycle.js';
+import { storageClient } from '../../storage/storage-client.js';
 import { isOperationalStatusInnerEntry } from '../../subconscious-governor/foreground-mind.js';
 
 export type CuratorDisposition = 'accepted' | 'rejected';

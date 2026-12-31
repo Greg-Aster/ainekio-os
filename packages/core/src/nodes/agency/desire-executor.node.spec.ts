@@ -4,8 +4,8 @@ import test from 'node:test'
 
 import { DEFAULT_AGENCY_CONFIG } from '../../agency/config.js'
 import { initializeDesireMetrics, type Desire, type PlanStep } from '../../agency/types.js'
-import { withUserContext } from '../../context.js'
-import { ROOT } from '../../path-builder.js'
+import { withUserContext } from '../../storage/context.js'
+import { ROOT } from '../../storage/path-builder.js'
 import {
   executeStep,
   resolveDesireStepToolAccess,

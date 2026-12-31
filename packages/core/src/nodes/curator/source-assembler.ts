@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { episodicSourceHash } from '../../memory.js'
+import { episodicSourceHash } from '../../memory/memory.js'
 
 import type { EpisodicMemory } from './contracts.js'
 

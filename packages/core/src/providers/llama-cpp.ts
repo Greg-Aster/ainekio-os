@@ -1,7 +1,7 @@
 /** Transport for an externally managed llama-server. Process ownership stays with its launcher. */
 import { Agent as HttpAgent, request as requestHttp } from 'node:http'
 import { request as requestHttps } from 'node:https'
-import { assertResolvedRemoteHostSafe, validateRemoteServerUrl } from '../network-url-guard.js'
+import { assertResolvedRemoteHostSafe, validateRemoteServerUrl } from '../security/network-url-guard.js'
 import {
   inspectProviderMessages,
   providerImagePolicyFromOptions,

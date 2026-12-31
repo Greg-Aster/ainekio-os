@@ -8,9 +8,9 @@
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { audit } from '../../audit.js';
-import { loadPersonaCore, savePersonaCore, type PersonaCore } from '../../identity.js';
-import { reconcilePersonaLearningProvenance } from '../../persona-learning.js';
+import { audit } from '../../system/audit.js';
+import { loadPersonaCore, savePersonaCore, type PersonaCore } from '../../auth/identity.js';
+import { reconcilePersonaLearningProvenance } from '../../persona/persona-learning.js';
 import { isPlainObject } from '../request-boundary.js';
 
 const DEFAULT_PERSONA = {

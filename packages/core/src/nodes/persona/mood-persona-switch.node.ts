@@ -1,8 +1,8 @@
-import { audit } from '../../audit.js';
-import { getUserContext } from '../../context.js';
-import { saveMoodState } from '../../mood-settings.js';
-import { setActivePersonaFacet } from '../../persona-facets.js';
-import { getUser } from '../../users.js';
+import { audit } from '../../system/audit.js';
+import { getUserContext } from '../../storage/context.js';
+import { saveMoodState } from '../../settings/mood-settings.js';
+import { setActivePersonaFacet } from '../../persona/persona-facets.js';
+import { getUser } from '../../auth/users.js';
 import { defineNode, type NodeDefinition } from '../types.js';
 
 function resolveMoodUsername(context: Record<string, any>, review: Record<string, any> | undefined): string {

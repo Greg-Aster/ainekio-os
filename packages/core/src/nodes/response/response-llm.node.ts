@@ -1,4 +1,4 @@
-import type { ModelRole } from '../../model-roles.js';
+import type { ModelRole } from '../../models/model-roles.js';
 import { reasoningProperty, modelRouterDefinition } from '../llm/model-router.schema.js';
 /**
  * Response LLM Node (Big Brother Integrated)
@@ -25,8 +25,8 @@ import { reasoningProperty, modelRouterDefinition } from '../llm/model-router.sc
  */
 
 import { defineNode, type NodeDefinition } from '../types.js';
-import { callLLM, getContextualCognitiveMode, resolveModelUsername, type ModelProgressEvent } from '../../model-router.js';
-import { resolveModel, resolveModelForCognitiveMode } from '../../model-resolver.js';
+import { callLLM, getContextualCognitiveMode, resolveModelUsername, type ModelProgressEvent } from '../../models/model-router.js';
+import { resolveModel, resolveModelForCognitiveMode } from '../../models/model-resolver.js';
 import type { Desire } from '../../agency/types.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
@@ -487,7 +487,7 @@ export const ResponseLLMNode: NodeDefinition = defineNode({
       console.log(`${LOG_PREFIX} Routing to Big Brother for tool execution and terminal visibility`);
 
       const prompt = buildBigBrotherPrompt(cardType, cardContext, message, desire, properties);
-      const { escalate } = await import('../../escalation-backend.js');
+      const { escalate } = await import('../../models/escalation-backend.js');
       console.log(`${LOG_PREFIX} Sending prompt to Big Brother backend (${preferredBackend || 'default'})`);
       const result = await escalate(prompt, {
         username,

@@ -2,12 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedHandler } from '../types.js';
 import { badRequestResponse, errorResponse, forbiddenResponse, streamResponse, unauthorizedResponse } from '../types.js';
-import { getBufferNotificationPath, getBufferPathForUser, loadBufferForUser, type ConversationBuffer } from '../../conversation-buffer.js';
+import { getBufferNotificationPath, getBufferPathForUser, loadBufferForUser, type ConversationBuffer } from '../../buffers/conversation-buffer.js';
 import { openExecutionStore } from '../../durable-execution/storage.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { validateSession } from '../../sessions.js';
-import { storageClient } from '../../storage-client.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { validateSession } from '../../auth/sessions.js';
+import { storageClient } from '../../storage/storage-client.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 type BufferMode = 'conversation' | 'inner' | 'system' | 'robot' | 'terminal';

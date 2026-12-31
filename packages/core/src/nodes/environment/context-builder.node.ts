@@ -1,5 +1,5 @@
-import { compactLiveRobotStatusForModel } from '../../robot-status.js';
-import { readRobotStatusLive } from '../../robot-status-live.js';
+import { compactLiveRobotStatusForModel } from '../../robot/robot-status.js';
+import { readRobotStatusLive } from '../../robot/robot-status-live.js';
 import { selectedEnvironmentRoutes } from './context-routing.js';
 import { resolveMemoryWork } from '../memory/memory-router.node.js';
 import { buildConversationContextResult } from './context-conversation-builder.js';

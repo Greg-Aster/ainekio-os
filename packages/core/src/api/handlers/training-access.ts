@@ -9,8 +9,8 @@
 
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { validateSession } from '../../sessions.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { validateSession } from '../../auth/sessions.js';
 import { getProfileLockReason } from '../profile-lock.js';
 import { isPlainObject, hasPrototypePollutionKeys } from '../request-boundary.js';
 

@@ -467,13 +467,13 @@ test('06:43-06:44 PM live regression: wake -> spoken/typed/inner human condolenc
   const http = await import('node:http');
   const os = await import('node:os');
   const path = await import('node:path');
-  const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js');
+  const { validateSvelteFlowGraph } = await import('../../graph/cognitive-graph-schema.js');
   const { executionDefinition } = await import('../../durable-execution/graph-contract.js');
   const { ExecutionStore } = await import('../../durable-execution/store.js');
-  const { executeGraph } = await import('../../graph-executor.js');
-  const { saveBackendConfig, loadBackendConfig } = await import('../../llm-backend.js');
-  const { setAuditEnabled } = await import('../../audit.js');
-  const { createUser } = await import('../../users.js');
+  const { executeGraph } = await import('../../graph/graph-executor.js');
+  const { saveBackendConfig, loadBackendConfig } = await import('../../models/llm-backend.js');
+  const { setAuditEnabled } = await import('../../system/audit.js');
+  const { createUser } = await import('../../auth/users.js');
   const { eventBus } = await import('../../infrastructure/event-bus/client.js');
   eventBus.disconnect();
   const {
@@ -773,8 +773,8 @@ test('Cycle 3 19:09 PST / 03:09Z clock attribution: tool_loop user envelope expo
 });
 
 test('Inner Dialogue Buffer strictly caps role:reasoning at <= 25.0% of retained messages (never 16/62 = 25.8%)', async () => {
-  const { createUser } = await import('../../users.js');
-  const { loadBufferForUser } = await import('../../conversation-buffer.js');
+  const { createUser } = await import('../../auth/users.js');
+  const { loadBufferForUser } = await import('../../buffers/conversation-buffer.js');
   const { InnerDialogueBufferNode } = await import('../output/inner-dialogue-buffer.node.js');
   createUser('inner-cap-25pct', 'fixture-password', 'standard');
 

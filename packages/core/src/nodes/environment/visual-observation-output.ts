@@ -1,4 +1,4 @@
-import { validateVisualObservation } from '../../visual-observation.js'
+import { validateVisualObservation } from '../../robot/visual-observation.js'
 import type { EnvironmentVisualFrame } from '../../environment-interface/types.js'
 import { NodeInputValidationError } from '../types.js'
 

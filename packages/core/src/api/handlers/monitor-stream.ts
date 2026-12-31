@@ -2,14 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedHandler } from '../types.js';
 import { errorResponse, forbiddenResponse, streamResponse, unauthorizedResponse } from '../types.js';
-import { getAgentMonitorSnapshot } from '../../agent-monitor.js';
+import { getAgentMonitorSnapshot } from '../../agents/agent-monitor.js';
 import { subscribeEnvironmentBridgeState } from '../../environment-interface/index.js';
 import { subscribeEnvironmentBridgeDiagnostics } from '../../environment-interface/diagnostics.js';
-import { systemPaths } from '../../path-builder.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { systemPaths } from '../../storage/path-builder.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
 import type { QueueEvent } from '../../queue/types.js';
-import { validateSession } from '../../sessions.js';
+import { validateSession } from '../../auth/sessions.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 const MONITOR_STREAM_HEARTBEAT_MS = 15_000;

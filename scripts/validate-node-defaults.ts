@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { ROOT } from '../packages/core/src/path-builder.js';
+import { ROOT } from '../packages/core/src/storage/path-builder.js';
 import { eventBus } from '../packages/core/src/infrastructure/event-bus/client.js';
 import { getAllNodes, getAllSchemas, getNodeSchema } from '../packages/core/src/nodes/index.js';
 import {

@@ -21,8 +21,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { systemPaths } from '../../path-builder.js';
-import { acquireLock } from '../../locks.js';
+import { systemPaths } from '../../storage/path-builder.js';
+import { acquireLock } from '../../system/locks.js';
 import type { MetaHumanEvent } from './schema.js';
 import { createEvent, EventTypes } from './schema.js';
 

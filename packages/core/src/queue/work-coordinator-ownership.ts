@@ -3,8 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { systemPaths } from '../path-builder.js';
-import { beginAuthenticatedRuntime } from '../sessions.js';
+import { systemPaths } from '../storage/path-builder.js';
+import { beginAuthenticatedRuntime } from '../auth/sessions.js';
 
 const TOKEN_FILE = path.join(systemPaths.logs, 'run', 'queue', 'service-token');
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);

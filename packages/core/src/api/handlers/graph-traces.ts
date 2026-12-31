@@ -9,8 +9,8 @@ import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { errorResponse, forbiddenResponse, successResponse, unauthorizedResponse } from '../types.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { systemPaths } from '../../paths.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { systemPaths } from '../../storage/paths.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getProfileLockReason } from '../profile-lock.js';
 
 const TRACE_FILE = path.join(systemPaths.logs, 'graph-traces.ndjson');

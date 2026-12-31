@@ -1,5 +1,5 @@
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
+import { MODEL_ROLE_OPTIONS } from '../../models/model-roles.js';
 /**
  * Desire Alignment Reviewer Node
  *
@@ -19,9 +19,9 @@ import { MODEL_ROLE_OPTIONS } from '../../model-roles.js';
 
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import type { Desire, DesirePlan, AlignmentReviewOutput, SafetyReviewOutput } from '../../agency/types.js';
-import { loadPersonaWithFacet } from '../../identity.js';
+import { loadPersonaWithFacet } from '../../auth/identity.js';
 import { PersonaFormatterNode } from '../cognitive/persona-formatter.node.js';
-import { callLLM, normalizeModelRole } from '../../model-router.js';
+import { callLLM, normalizeModelRole } from '../../models/model-router.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 
 const COMBINED_SYSTEM_PROMPT = `You are the Alignment and Safety Review module of MetaHuman OS. Your job is to evaluate whether a planned action aligns with the persona's values, goals, and identity AND evaluate it for safety, risk, and policy compliance in one structured review.

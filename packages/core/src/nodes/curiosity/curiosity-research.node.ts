@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto'
-import { audit } from '../../audit.js'
-import { getUserContext } from '../../context.js'
+import { audit } from '../../system/audit.js'
+import { getUserContext } from '../../storage/context.js'
 import { reasoningProperty } from '../llm/model-router.schema.js';
-import { resolveBigBrotherDelegationModel } from '../../model-resolver.js'
-import { callLLM, type RouterMessage } from '../../model-router.js'
-import { loadCuriosityConfig } from '../../config.js'
-import { loadTrustLevel, type TrustLevel } from '../../skills.js'
+import { resolveBigBrotherDelegationModel } from '../../models/model-resolver.js'
+import { callLLM, type RouterMessage } from '../../models/model-router.js'
+import { loadCuriosityConfig } from '../../settings/config.js'
+import { loadTrustLevel, type TrustLevel } from '../../tools/skills.js'
 import { executeBigBrotherTool } from '../../terminal/client.js'
 import { TerminalError, type TerminalProvider } from '../../terminal/types.js'
-import { getUserByUsername } from '../../users.js'
-import { queryIndexWithReconciliation, type VectorIndexItem } from '../../vector-index.js'
+import { getUserByUsername } from '../../auth/users.js'
+import { queryIndexWithReconciliation, type VectorIndexItem } from '../../memory/vector-index.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js'
 import { throwIfNodeAborted } from '../execution-helpers.js';
 

@@ -41,10 +41,10 @@ const {
   buildOllamaChatRequest,
   normalizeOllamaChatResponse,
   resolveOllamaThinkingMode,
-} = await import('../ollama.js');
+} = await import('../models/ollama.js');
 const { environmentContextBuilderNode } = await import('../nodes/environment/context-builder.node.js');
-const { resolveModelForCognitiveMode } = await import('../model-resolver.js');
-const { normalizeProviderReasoningResponse } = await import('../model-router.js');
+const { resolveModelForCognitiveMode } = await import('../models/model-resolver.js');
+const { normalizeProviderReasoningResponse } = await import('../models/model-router.js');
 const { assertAdapterPreservesImageInput, callProvider } = await import('./bridge.js');
 const {
   ProviderInputError,
@@ -226,8 +226,8 @@ assert.ok(graph.nodes.some(node =>
 
 for (const relativePath of [
   'packages/core/src/providers/bridge.ts',
-  'packages/core/src/model-router.ts',
-  'packages/core/src/llm-backend.ts',
+  'packages/core/src/models/model-router.ts',
+  'packages/core/src/models/llm-backend.ts',
 ]) {
   const source = fs.readFileSync(path.join(REPO_ROOT, relativePath), 'utf8');
   for (const forbiddenSymbol of [

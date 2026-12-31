@@ -5,7 +5,7 @@ import {
   parseProviderImageDataUrl,
   type ProviderMessage,
 } from '../../providers/types.js'
-import type { EscalationOptions } from '../../escalation-backend.js'
+import type { EscalationOptions } from '../../models/escalation-backend.js'
 import type { BigBrotherCLIInvocation, ParsedBigBrotherEvent } from './cli.js'
 
 interface CodexItem {

@@ -21,7 +21,7 @@ import {
   synthesizeKiolecSamples,
   synthesizeKiolecWav,
   validateKiolec,
-} from '../tts.js';
+} from './tts.js';
 import { KiolecService } from './providers/kiolec-service.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -293,8 +293,8 @@ test('KiolecService synthesizeRobotFrames and synthesize resolve native C source
     fs.mkdirSync(chunkDir, { recursive: true });
 
     const toUrl = (relFromTts: string) => pathToFileURL(path.join(THIS_DIR, relFromTts)).href;
-    const pathBuilderUrl = pathToFileURL(path.join(repoRoot, 'packages/core/src/path-builder.ts')).href;
-    const auditUrl = pathToFileURL(path.join(repoRoot, 'packages/core/src/audit.ts')).href;
+    const pathBuilderUrl = pathToFileURL(path.join(repoRoot, 'packages/core/src/storage/path-builder.ts')).href;
+    const auditUrl = pathToFileURL(path.join(repoRoot, 'packages/core/src/system/audit.ts')).href;
     const eventBusUrl = pathToFileURL(path.join(repoRoot, 'packages/core/src/infrastructure/event-bus/index.ts')).href;
 
     const coalescerSrc = fs.readFileSync(path.join(THIS_DIR, 'kiolec-coalescer.ts'), 'utf8')

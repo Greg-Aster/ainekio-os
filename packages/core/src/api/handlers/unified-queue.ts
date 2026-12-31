@@ -20,16 +20,16 @@ import {
   type WorkCognitiveMode,
   type WorkSource,
 } from '../../queue/index.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import fs from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { getModeController } from '../../active-operator/mode-controller.js';
 import { ACTIVE_OPERATOR_CONFIG_FILE } from '../../active-operator/state-persister.js';
 import { getProfileLockReason } from '../profile-lock.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { ROBOT_OPERATOR_RUNTIME_FILE } from '../../robot-operator.js';
-import { SLEEP_RUNTIME_FILE } from '../../sleep-runtime.js';
-import { validateSession } from '../../sessions.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { ROBOT_OPERATOR_RUNTIME_FILE } from '../../robot/robot-operator.js';
+import { SLEEP_RUNTIME_FILE } from '../../settings/sleep-runtime.js';
+import { validateSession } from '../../auth/sessions.js';
 import { readActiveOperatorStatus } from './active-operator.js';
 import { readSleepStatusSnapshot } from './sleep-status.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';

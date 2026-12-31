@@ -7,7 +7,7 @@ import {
   updateVoiceServiceTarget,
   type VoiceServiceId,
   type VoiceServiceStatus,
-} from '../../voice-service-manager.js';
+} from '../../tts/voice-service-manager.js';
 
 function sanitizeStatusForNonOwner(id: VoiceServiceId, status: VoiceServiceStatus) {
   const reportedDevice = typeof (status as unknown as Record<string, unknown>).device === 'string'

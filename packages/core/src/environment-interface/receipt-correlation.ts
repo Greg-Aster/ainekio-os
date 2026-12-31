@@ -1,8 +1,8 @@
 import fs from 'node:fs';
-import { audit } from '../audit.js';
-import { isProfileLockedError } from '../profile-sync.js';
-import { getCurrentlyActiveUser } from '../sessions.js';
-import { storageClient } from '../storage-client.js';
+import { audit } from '../system/audit.js';
+import { isProfileLockedError } from '../profiles/profile-sync.js';
+import { getCurrentlyActiveUser } from '../auth/sessions.js';
+import { storageClient } from '../storage/storage-client.js';
 import { getQueueManager } from '../queue/unified-queue-manager.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
 import {

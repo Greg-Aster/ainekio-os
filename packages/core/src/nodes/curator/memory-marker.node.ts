@@ -5,8 +5,8 @@
 
 import path from 'node:path';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-import { readCapturedEpisodicEvent, matchesEpisodicSourceHash, updateEpisodicMemoryMetadata } from '../../memory.js';
-import { resolvePath } from '../../storage-client.js';
+import { readCapturedEpisodicEvent, matchesEpisodicSourceHash, updateEpisodicMemoryMetadata } from '../../memory/memory.js';
+import { resolvePath } from '../../storage/storage-client.js';
 import { CURATOR_POLICY_VERSION, parseStoredCuratedMemory, isSuccessfulCuration, sourcePathsForResult, type CuratorItemResult } from './contracts.js';
 import { curatedRecordFilename, readCuratedMemory, sourceCurationStatus } from './curated-store.js';
 

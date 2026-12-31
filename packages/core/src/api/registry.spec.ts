@@ -6,13 +6,13 @@ import { after, test } from 'node:test';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-api-registry-'));
 process.env.METAHUMAN_ROOT = root;
-const { setAuditEnabled } = await import('../audit.js');
+const { setAuditEnabled } = await import('../system/audit.js');
 const { eventBus } = await import('../infrastructure/event-bus/client.js');
-const { withUserContext } = await import('../context.js');
-const { getProfilePaths } = await import('../paths.js');
+const { withUserContext } = await import('../storage/context.js');
+const { getProfilePaths } = await import('../storage/paths.js');
 const { astroHandler } = await import('./adapters/astro.js');
 const { routeRequest, listRoutes } = await import('./router.js');
-const { storageClient } = await import('../storage-client.js');
+const { storageClient } = await import('../storage/storage-client.js');
 setAuditEnabled(false);
 eventBus.disconnect();
 after(() => {
@@ -32,7 +32,7 @@ function request(endpoint: string, method = 'GET', body?: unknown) {
 }
 
 test('headless routes retain the persisted startup flag after unused lifecycle exports are retired', async () => {
-  const runtime = await import('../runtime-mode.js');
+  const runtime = await import('../system/runtime-mode.js');
   assert.equal('enterHeadlessMode' in runtime, false);
   assert.equal('exitHeadlessMode' in runtime, false);
   assert.equal((await (await request('/api/runtime/mode')).json()).headless, false);
@@ -115,7 +115,7 @@ test('profile migration POST is registered in Core and keeps its authentication 
 });
 
 test('Core supplies route parameters and Astro preserves binary data and response cookies', async () => {
-  const { savePersonaCore, getDefaultPersonaCore } = await import('../identity.js');
+  const { savePersonaCore, getDefaultPersonaCore } = await import('../auth/identity.js');
   const personaDir = getProfilePaths(user.username).persona;
   fs.mkdirSync(personaDir, { recursive: true });
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -241,7 +241,7 @@ test('retired operator proposal observation cannot mutate preserved proposal or 
 });
 
 test('Security account forms reach the canonical metadata and password-confirmed username handlers', async () => {
-  const { createUser, getUser, getUserByUsername } = await import('../users.js');
+  const { createUser, getUser, getUserByUsername } = await import('../auth/users.js');
   const account = createUser('security-registry-fixture', 'fixture-password', 'standard');
   const context = { userId: account.id, username: account.username, role: account.role };
   const send = (endpoint: string, method: string, body: unknown) => withUserContext(context, () => {
@@ -444,9 +444,9 @@ test('post-login GET endpoints require authentication while public routes stay r
 });
 
 test('persona-icon blocks traversal, symlinks, non-images, and serves encrypted icons privately', async () => {
-  const { createUser, updateUserMetadata } = await import('../users.js');
-  const { initializeEncryption, lockProfile } = await import('../encryption.js');
-  const { savePersonaCore, getDefaultPersonaCore } = await import('../identity.js');
+  const { createUser, updateUserMetadata } = await import('../auth/users.js');
+  const { initializeEncryption, lockProfile } = await import('../security/encryption.js');
+  const { savePersonaCore, getDefaultPersonaCore } = await import('../auth/identity.js');
 
   const iconOwner = createUser('icon-sec-user', 'fixture-password', 'standard');
   const iconAuth = { userId: iconOwner.id, username: iconOwner.username, role: 'standard' as const, isAuthenticated: true };
@@ -523,7 +523,7 @@ test('persona-icon blocks traversal, symlinks, non-images, and serves encrypted 
 });
 
 test('reserved usernames, password reset validation, SSRF, and outcome-review CSRF guards hold', async () => {
-  const { createUser } = await import('../users.js');
+  const { createUser } = await import('../auth/users.js');
   for (const reserved of ['unauthenticated', 'anonymous', '_template']) {
     assert.throws(() => createUser(reserved, 'fixture-password', 'standard'), /reserved/i);
   }
@@ -584,9 +584,9 @@ test('reserved usernames, password reset validation, SSRF, and outcome-review CS
 });
 
 test('profiles, sleep-status, voice-models, gpu-status, and storage handlers enforce role, cookie, and encryption contracts', async () => {
-  const { createUser, updateUserMetadata, getUserByUsername } = await import('../users.js');
-  const { initializeEncryption, lockProfile } = await import('../encryption.js');
-  const { verifyRecoveryCode } = await import('../recovery-codes.js');
+  const { createUser, updateUserMetadata, getUserByUsername } = await import('../auth/users.js');
+  const { initializeEncryption, lockProfile } = await import('../security/encryption.js');
+  const { verifyRecoveryCode } = await import('../security/recovery-codes.js');
 
   const ownerAccount = createUser('owner-policy-fixture', 'fixture-password', 'owner');
   const ownerAuth = { userId: ownerAccount.id, username: ownerAccount.username, role: 'owner' as const, isAuthenticated: true };
@@ -710,8 +710,8 @@ test('profiles, sleep-status, voice-models, gpu-status, and storage handlers enf
 });
 
 test('server auth gates protect execute-graph-stream, conversation-buffer, queue/training reads, guest triggers, and password-reverification 401 contract', async () => {
-  const { createUser, getUserByUsername } = await import('../users.js');
-  const { initializeEncryption, lockProfile } = await import('../encryption.js');
+  const { createUser, getUserByUsername } = await import('../auth/users.js');
+  const { initializeEncryption, lockProfile } = await import('../security/encryption.js');
 
   const unauthUser = { userId: 'unauthenticated', username: 'unauthenticated', role: 'guest' as const, isAuthenticated: false };
   const guestAccount = getUserByUsername('guest') || createUser('guest', '', 'guest');

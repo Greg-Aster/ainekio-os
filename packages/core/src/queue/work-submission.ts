@@ -1,8 +1,8 @@
 /** Service-token handoff to the one server-owned work coordinator. */
 
 import type { Priority, QueuedTask, TaskInput, WorkSource } from './types.js';
-import { resolveAgentExecutablePath } from '../agent-executable-resolver.js';
-import { canonicalAgentIdForSource } from '../agent-catalog-definitions.js';
+import { resolveAgentExecutablePath } from '../agents/agent-executable-resolver.js';
+import { canonicalAgentIdForSource } from '../agents/agent-catalog-definitions.js';
 import { isPersistentService } from './agent-work-catalog.js';
 import {
   getWorkCoordinatorToken,

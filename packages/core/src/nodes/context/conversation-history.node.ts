@@ -7,8 +7,8 @@
 
 import { suppliedContextSource } from '../environment/context-routing.js';
 import { defineNode, type NodeDefinition } from '../types.js';
-import { loadChatSettingsForUser } from '../../chat-settings.js';
-import { loadBufferForUser } from '../../conversation-buffer.js';
+import { loadChatSettingsForUser } from '../../settings/chat-settings.js';
+import { loadBufferForUser } from '../../buffers/conversation-buffer.js';
 import {
   DAYDREAM_RESIDUE_MS,
   isOperationalStatusInnerEntry,

@@ -13,14 +13,14 @@ import {
   forbiddenResponse,
   errorResponse,
 } from '../types.js';
-import { withUserContext } from '../../context.js';
-import { captureEventWithDetails } from '../../memory.js';
-import { loadCognitiveMode } from '../../cognitive-mode.js';
-import { getSecurityPolicy } from '../../security-policy.js';
-import { storageClient } from '../../storage-client.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
-import { assertProfileMemoryAvailable } from '../../locks.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { withUserContext } from '../../storage/context.js';
+import { captureEventWithDetails } from '../../memory/memory.js';
+import { loadCognitiveMode } from '../../graph/cognitive-mode.js';
+import { getSecurityPolicy } from '../../security/security-policy.js';
+import { storageClient } from '../../storage/storage-client.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../security/encryption.js';
+import { assertProfileMemoryAvailable } from '../../system/locks.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 
 function isLockedError(error: unknown): boolean {
   return isProfileLockedError(error)

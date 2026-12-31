@@ -11,7 +11,7 @@ import { fixture, route, decision, replies, calls, core, manager, username, with
   openExecutionStore, executeWork, instruction } from './active-task.spec.js'
 
 const { interpretationBody, evaluateLocomotionGoal, summarizeDepthSpatialClearance, hasFreshDepthSpatial } = await import('./active-task.js')
-const { loadGraphForMode } = await import('../graph-streaming.js')
+const { loadGraphForMode } = await import('../graph/graph-streaming.js')
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js')
 
 async function simulatedBody() {
@@ -248,8 +248,8 @@ for (const disposition of ['cancel', 'steer'] as const) {
         assert.ok(body.snapshot.observation.capabilities.actions.includes('move'), 'The real adapter advertises its implemented goal-directed walking route')
         assert.ok(body.snapshot.observation.capabilities.actions.includes('requestMotion'), 'Freestyle remains the gesture owner')
         assert.equal(body.snapshot.observation.capabilities.actions.includes('robotCommand'), false)
-        const { beginAuthenticatedRuntime, createSession, selectAuthenticatedSession } = await import('../sessions.js')
-        const { getUserByUsername } = await import('../users.js')
+        const { beginAuthenticatedRuntime, createSession, selectAuthenticatedSession } = await import('../auth/sessions.js')
+        const { getUserByUsername } = await import('../auth/users.js')
         const { recoverDurableExecutions } = await import('../durable-execution/recovery.js')
         beginAuthenticatedRuntime()
         selectAuthenticatedSession(createSession(getUserByUsername(username)!.id, 'owner').id)

@@ -1,7 +1,7 @@
 /** Layer 1 settlement & deferred-resume leaf. Executes through the injected store
  * context and never imports `./store.js`; ExecutionStore binds its members here. */
 import type Database from 'better-sqlite3'
-import { validateVisualObservation } from '../visual-observation.js'
+import { validateVisualObservation } from '../robot/visual-observation.js'
 import { immutableEnvironmentVisualFrame } from '../infrastructure/environment-timing.js'
 import type { EnvironmentVisualFrame } from '../types/environment.js'
 import {

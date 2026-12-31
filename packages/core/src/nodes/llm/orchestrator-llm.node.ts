@@ -21,11 +21,11 @@ import { ENVIRONMENT_CONTEXT_ENTRIES, selectedEnvironmentRoutes, type Environmen
  */
 
 import { defineNode, type NodeDefinition } from '../types.js';
-import { getUserContext } from '../../context.js';
-import { getUser } from '../../users.js';
+import { getUserContext } from '../../storage/context.js';
+import { getUser } from '../../auth/users.js';
 import { projectEnvironmentHistory } from '../../environment-interface/task-selection.js';
-import { callLLM, getContextualCognitiveMode } from '../../model-router.js';
-import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../model-resolver.js';
+import { callLLM, getContextualCognitiveMode } from '../../models/model-router.js';
+import { resolveModel, resolveModelForCognitiveMode, type ModelRole } from '../../models/model-resolver.js';
 import { renderPromptTemplate } from '../prompt-template.js';
 import { PROMPT_DISTILLED_SPECIALIST_HEADERS } from '../environment/context-builder.node.js';
 import { modelRouterDefinition } from './model-router.schema.js'; // Update persona/preferences

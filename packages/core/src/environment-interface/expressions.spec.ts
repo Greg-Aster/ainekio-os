@@ -9,7 +9,7 @@ process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('Physical dispatch and network calls are forbidden in this fixture') }
 const { eventBus } = await import('../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../audit.js')
+const { setAuditEnabled } = await import('../system/audit.js')
 setAuditEnabled(false)
 const submission = await import('../queue/work-submission.js')
 mock.module(new URL('../queue/work-submission.js', import.meta.url).href, { namedExports: {
@@ -23,7 +23,7 @@ const { writeEnvironmentBridgeState, subscribeEnvironmentActions, recordEnvironm
   readEnvironmentBridgeState, publishEnvironmentObservation } = await import('./store.js')
 const { submitDisplayFeedback, displayFeedbackToken } = await import('./display-feedback.js')
 const { handleEnvironmentBridgeStatus } = await import('../api/handlers/environment-bridge.js')
-const { validateSvelteFlowGraph } = await import('../cognitive-graph-schema.js')
+const { validateSvelteFlowGraph } = await import('../graph/cognitive-graph-schema.js')
 const manager = getQueueManager()
 after(() => { eventBus.disconnect(); fs.rmSync(root, { recursive: true, force: true }) })
 
@@ -199,7 +199,7 @@ test('Missing release token fails the graph cleanly and display-feedback handler
       false,
       'robot-display-feedback-mode.json is retired in favor of direct Coordinator dispatch',
     )
-    const { createUser } = await import('../users.js')
+    const { createUser } = await import('../auth/users.js')
     try { createUser('fixture', 'fixture-password', 'owner') } catch { /* already exists */ }
     const { ExecutionEngine } = await import('../queue/execution-engine.js')
     const engine = new ExecutionEngine({}, manager)

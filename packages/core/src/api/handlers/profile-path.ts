@@ -7,13 +7,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { getDefaultProfilePath, getProfilePathsWithStatus } from '../../path-builder.js';
-import { getProfileStorageConfig, updateProfileStorage, verifyUserPassword } from '../../users.js';
-import { audit } from '../../audit.js';
-import { validateProfilePath } from '../../path-security.js';
-import { getStorageInfo } from '../../external-storage.js';
-import { estimateMigrationDuration, findOverlappingProfileOwner, migrateProfile } from '../../profile-migration.js';
-import { getEncryptionMeta, isProfileEncrypted } from '../../encryption.js';
+import { getDefaultProfilePath, getProfilePathsWithStatus } from '../../storage/path-builder.js';
+import { getProfileStorageConfig, updateProfileStorage, verifyUserPassword } from '../../auth/users.js';
+import { audit } from '../../system/audit.js';
+import { validateProfilePath } from '../../security/path-security.js';
+import { getStorageInfo } from '../../storage/external-storage.js';
+import { estimateMigrationDuration, findOverlappingProfileOwner, migrateProfile } from '../../profiles/profile-migration.js';
+import { getEncryptionMeta, isProfileEncrypted } from '../../security/encryption.js';
 
 /** POST /api/profile-path — migrate the authenticated profile, streaming progress. */
 export async function handleMigrateProfilePath(req: UnifiedRequest): Promise<UnifiedResponse> {
@@ -371,7 +371,7 @@ export async function handleResetProfilePath(req: UnifiedRequest): Promise<Unifi
   }
 
   try {
-    const { resetProfileToDefault } = await import('../../profile-migration.js');
+    const { resetProfileToDefault } = await import('../../profiles/profile-migration.js');
     await resetProfileToDefault(req.user.userId, req.user.username);
 
     return {

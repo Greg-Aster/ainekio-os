@@ -9,19 +9,19 @@ import { after, mock, test } from 'node:test';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-remote-server-sec-'));
 process.env.METAHUMAN_ROOT = root;
 
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
-const { withUserContext } = await import('../../context.js');
-const { createUser, updateUserMetadata } = await import('../../users.js');
-const { initializeEncryption, lockProfile, unlockProfile } = await import('../../encryption.js');
-const { getProfilePaths } = await import('../../paths.js');
+const { withUserContext } = await import('../../storage/context.js');
+const { createUser, updateUserMetadata } = await import('../../auth/users.js');
+const { initializeEncryption, lockProfile, unlockProfile } = await import('../../security/encryption.js');
+const { getProfilePaths } = await import('../../storage/paths.js');
 const {
   loadRemoteServerCredentials,
   saveRemoteServerCredentials,
   deleteRemoteServerCredentials,
   loadUserCredentials,
   saveUserCredentials,
-} = await import('../../llm-config.js');
+} = await import('../../models/llm-config.js');
 const {
   isDisallowedRemoteHost,
   validateRemoteServerUrl,

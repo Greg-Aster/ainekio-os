@@ -7,8 +7,8 @@ import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { audit } from '../audit.js';
-import { getUserContext } from '../context.js';
+import { audit } from '../system/audit.js';
+import { getUserContext } from '../storage/context.js';
 import {
   decrypt,
   encrypt,
@@ -17,9 +17,9 @@ import {
   isProfileEncrypted,
   isProfileUnlocked,
   type EncryptedData,
-} from '../encryption.js';
-import { getDefaultProfilePath, resolveProfileRoot, systemPaths } from '../path-builder.js';
-import { getProfileStorageConfig } from '../users.js';
+} from '../security/encryption.js';
+import { getDefaultProfilePath, resolveProfileRoot, systemPaths } from '../storage/path-builder.js';
+import { getProfileStorageConfig } from '../auth/users.js';
 import type { CacheConfig } from './interface.js';
 
 interface CacheDirIndex {

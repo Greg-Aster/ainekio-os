@@ -7,7 +7,7 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { getUser, updateProfileVisibility, listVisibleProfiles, listUsers } from '../../users.js';
+import { getUser, updateProfileVisibility, listVisibleProfiles, listUsers } from '../../auth/users.js';
 
 /**
  * GET /api/profiles/visibility - Get current user's profile visibility

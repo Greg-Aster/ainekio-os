@@ -7,12 +7,12 @@
 
 import type { UnifiedHandler, UnifiedUser } from '../types.js';
 import { errorResponse, forbiddenResponse, streamResponse, unauthorizedResponse } from '../types.js';
-import type { ExecutionEvent } from '../../graph-executor.js';
-import { collectNodeOutputs, extractGraphOutput, listSkippedNodes, namedSse, runGraph } from '../../graph-runtime.js';
+import type { ExecutionEvent } from '../../graph/graph-executor.js';
+import { collectNodeOutputs, extractGraphOutput, listSkippedNodes, namedSse, runGraph } from '../../graph/graph-runtime.js';
 import { hasActiveGraphWorkScope, withGraphWork } from '../../durable-execution/runtime.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { validateSession } from '../../sessions.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { validateSession } from '../../auth/sessions.js';
 import { beginTTSUserTurn } from '../../tts/delivery-queue.js';
 import { getProfileLockReason } from '../profile-lock.js';
 

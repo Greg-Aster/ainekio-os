@@ -22,7 +22,7 @@ const {
   parseBigBrotherTerminalEvent,
   prepareIsolatedGeminiHome,
 } = await import('./cli.js')
-const { loadToolExecutorConfig } = await import('../../tool-executor-config.js')
+const { loadToolExecutorConfig } = await import('../../tools/tool-executor-config.js')
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
 test.after(() => fs.rm(root, { recursive: true, force: true }))
@@ -68,7 +68,7 @@ try {
 }
 
 test('Codex uses the selected profile model and reasoning ahead of stale CLI arguments', async () => {
-  const { saveUserConfig } = await import('../../config.js')
+  const { saveUserConfig } = await import('../../settings/config.js')
   saveUserConfig('operator.json', { bigBrotherMode: {
     provider: 'codex', model: 'gpt-6-luna', reasoningEffort: 'medium',
   } }, 'fixture')
@@ -123,7 +123,7 @@ test('read-only review overrides configured permission bypasses without changing
 })
 
 test('ordinary per-call reasoning requests high or none; absent retains configured effort', async () => {
-  const { saveUserConfig } = await import('../../config.js')
+  const { saveUserConfig } = await import('../../settings/config.js')
   saveUserConfig('operator.json', { bigBrotherMode: {
     provider: 'codex', model: 'gpt-6-luna', reasoningEffort: 'medium',
   } }, 'reasoning-fixture')
@@ -137,7 +137,7 @@ test('ordinary per-call reasoning requests high or none; absent retains configur
 })
 
 test('native model transport keeps the selected model and leaves diagnostic context settings untouched', async () => {
-  const { saveUserConfig } = await import('../../config.js')
+  const { saveUserConfig } = await import('../../settings/config.js')
   saveUserConfig('operator.json', { bigBrotherMode: { provider: 'codex', model: 'selected-model', reasoningEffort: 'medium' } }, 'native-choice')
   const native = buildBigBrotherCLIInvocation('codex', '', { username: 'native-choice', enableThinking: false,
     modelRequest: { messages: [{ role: 'system', content: 'Supplied instruction' }, { role: 'user', content: 'Supplied input' }] } })
@@ -829,7 +829,7 @@ test('startEphemeralLlamaCppLoraProxy resolves adapter path to integer ID, injec
 })
 
 test('resolveInteractiveProvider prefers local qwen-code when bigBrotherMode is disabled and llama-cpp is active, while respecting explicit Big Brother config', async () => {
-  const { saveUserConfig } = await import('../../config.js')
+  const { saveUserConfig } = await import('../../settings/config.js')
   const { resolveInteractiveProvider } = await import('../runtime.js')
   const { resolveQwenLocalLlamaCppTarget } = await import('./session.js')
 

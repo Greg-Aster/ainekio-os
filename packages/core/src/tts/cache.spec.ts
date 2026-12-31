@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { setAuditEnabled } from '../audit.js';
-import { initializeEncryption, lockProfile, unlockProfile } from '../encryption.js';
-import { registerProfileStorageConfigGetter, systemPaths } from '../path-builder.js';
-import { getProfileStorageConfig } from '../users.js';
+import { setAuditEnabled } from '../system/audit.js';
+import { initializeEncryption, lockProfile, unlockProfile } from '../security/encryption.js';
+import { registerProfileStorageConfigGetter, systemPaths } from '../storage/path-builder.js';
+import { getProfileStorageConfig } from '../auth/users.js';
 import type { CacheConfig } from './interface.js';
 import { cacheAudio, clearCache, flushCacheMaintenance, getCachedAudio, getCacheKey, getCacheStats } from './cache.js';
 

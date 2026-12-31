@@ -9,9 +9,9 @@ import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 
-import { systemPaths } from '../../paths.js'
-import * as s3Upload from '../../s3-upload.js'
-import { getTrainingCapabilities } from '../../training-launch.js'
+import { systemPaths } from '../../storage/paths.js'
+import * as s3Upload from '../../storage/s3-upload.js'
+import { getTrainingCapabilities } from '../../training/training-launch.js'
 import {
   handleGetAddons,
   handleInstallAddonStream,

@@ -12,7 +12,7 @@ test('sleep workflow admits exactly one ordered stage at a time', async () => {
   const [{ SLEEP_WORKFLOW_STAGES, advanceSleepWorkflow, beginSleepWorkflow }, { UnifiedQueueManager }, runtime] = await Promise.all([
     import('./sleep-workflow.js'),
     import('./unified-queue-manager.js'),
-    import('../sleep-runtime.js'),
+    import('../settings/sleep-runtime.js'),
   ])
 
   try {
@@ -199,7 +199,7 @@ test('wakeSleepSession persists waking phase while tasks drain and reconcileSlee
   const [{ advanceSleepWorkflow, beginSleepWorkflow }, { UnifiedQueueManager }, runtime] = await Promise.all([
     import('./sleep-workflow.js'),
     import('./unified-queue-manager.js'),
-    import('../sleep-runtime.js'),
+    import('../settings/sleep-runtime.js'),
   ])
 
   try {
@@ -248,7 +248,7 @@ test('sleep workflow handles unregistered environment-training-curator without c
   const { TriggerConfigService, getTriggerConfigService } = await import('./trigger-config-service.js')
   const { SLEEP_WORKFLOW_STAGES, advanceSleepWorkflow, beginSleepWorkflow } = await import('./sleep-workflow.js')
   const { UnifiedQueueManager } = await import('./unified-queue-manager.js')
-  const runtime = await import('../sleep-runtime.js')
+  const runtime = await import('../settings/sleep-runtime.js')
 
   const tempDir = fs.mkdtempSync('/tmp/metahuman-sleep-unreg-')
   const agentsPath = path.join(tempDir, 'agents.json')
@@ -296,7 +296,7 @@ test('wake interruption during train-tool-loop halts remaining LoRA stages and r
     import('./sleep-workflow.js'),
     import('./unified-queue-manager.js'),
     import('./execution-engine.js'),
-    import('../sleep-runtime.js'),
+    import('../settings/sleep-runtime.js'),
   ])
 
   try {

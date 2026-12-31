@@ -5,9 +5,9 @@
  * ESM cycle with `storage-client.ts` / `profile-sync.ts`.
  */
 
-import { isProfileEncrypted, isProfileUnlocked } from '../encryption.js';
-import { isProfileLockedError } from '../profile-sync.js';
-import { storageClient } from '../storage-client.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../security/encryption.js';
+import { isProfileLockedError } from '../profiles/profile-sync.js';
+import { storageClient } from '../storage/storage-client.js';
 
 export class ProfileLockedError extends Error {
   readonly status = 423;

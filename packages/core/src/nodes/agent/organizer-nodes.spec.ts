@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { setAuditEnabled } from '../../audit.js'
-import type { RouterCallOptions, RouterMessage, RouterResponse } from '../../model-router.js'
+import { setAuditEnabled } from '../../system/audit.js'
+import type { RouterCallOptions, RouterMessage, RouterResponse } from '../../models/model-router.js'
 import { MemoryLoaderNode } from './memory-loader.node.js'
 import { MemorySaverNode } from './memory-saver.node.js'
 import {

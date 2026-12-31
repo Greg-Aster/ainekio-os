@@ -1,4 +1,4 @@
-import { parseContext } from '../../context-serialization.js'
+import { parseContext } from '../../storage/context-serialization.js'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -11,9 +11,9 @@ process.env.METAHUMAN_ROOT = root
 globalThis.fetch = async () => { throw new Error('No network or robot dispatch in autonomy workflow tests') }
 const { eventBus } = await import('../../infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../../audit.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
 setAuditEnabled(false)
-const { executeGraph } = await import('../../graph-executor.js')
+const { executeGraph } = await import('../../graph/graph-executor.js')
 const { nodeRegistry, nodeExecutors } = await import('../index.js')
 const { selectedEnvironmentRoutes } = await import('../environment/context-routing.js')
 const { environmentContextBuilderNode } = await import('../environment/context-builder.node.js')
@@ -216,10 +216,10 @@ test('Active Operator graph runs zero-LLM Salience Governor assessment, dispatch
   const { saveActiveOperatorConfig } = await import('../../active-operator/index.js')
   saveActiveOperatorConfig({ autonomyMode: 'semi', semiAssessmentMinutes: 5 })
   fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
-  const { withUserContext } = await import('../../context.js')
+  const { withUserContext } = await import('../../storage/context.js')
   const { runDurableGraph } = await import('../../durable-execution/runtime.js')
-  const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
-  const { getProfilePaths } = await import('../../path-builder.js')
+  const { validateSvelteFlowGraph } = await import('../../graph/cognitive-graph-schema.js')
+  const { getProfilePaths } = await import('../../storage/path-builder.js')
   const order: string[] = []
   const dispatched: any[] = []
   let recordedSystemEvents: any[] = []
@@ -313,7 +313,7 @@ test('autonomy response delivery retains origin without manufacturing a human me
 })
 
 test('failed operator runtime remains visible and reports its cause', async () => {
-  const { writeRobotOperatorRuntimeState, readRobotOperatorRuntimeState, loadRobotOperatorConfig, robotOperatorChildGraph } = await import('../../robot-operator.js')
+  const { writeRobotOperatorRuntimeState, readRobotOperatorRuntimeState, loadRobotOperatorConfig, robotOperatorChildGraph } = await import('../../robot/robot-operator.js')
   const config = loadRobotOperatorConfig()
   const ids = ['robot-autonomy-controller'] as const
   const children = Object.fromEntries(ids.map(id => [id, { id, enabled: true, handler: `workflow.${id}`, graph: robotOperatorChildGraph(config, id) }])) as any
@@ -478,10 +478,10 @@ test('Semi controller workflow ignores prior Full 88% assessment on mode entry, 
   const { saveActiveOperatorConfig, updateActiveOperatorConfig } = await import('../../active-operator/index.js')
   saveActiveOperatorConfig({ autonomyMode: 'full', semiAssessmentMinutes: 5 })
 
-  const { withUserContext } = await import('../../context.js')
+  const { withUserContext } = await import('../../storage/context.js')
   const { runDurableGraph } = await import('../../durable-execution/runtime.js')
-  const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
-  const { getProfilePaths } = await import('../../path-builder.js')
+  const { validateSvelteFlowGraph } = await import('../../graph/cognitive-graph-schema.js')
+  const { getProfilePaths } = await import('../../storage/path-builder.js')
   const { openExecutionStore } = await import('../../durable-execution/storage.js')
   const { ExecutionCheckpointer } = await import('../../durable-execution/checkpointer.js')
 
@@ -653,10 +653,10 @@ test('Active Operator Full Auto Salience Governor holds cleanly on continue and 
   fs.writeFileSync(path.join(root, 'logs/run/queue/service-token'), 'fixture-service-token\n', { mode: 0o600 })
   fs.copyFileSync(new URL('../../../../../etc/agents.json', import.meta.url), path.join(root, 'etc/agents.json'))
 
-  const { withUserContext } = await import('../../context.js')
+  const { withUserContext } = await import('../../storage/context.js')
   const { runDurableGraph } = await import('../../durable-execution/runtime.js')
-  const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
-  const { getProfilePaths } = await import('../../path-builder.js')
+  const { validateSvelteFlowGraph } = await import('../../graph/cognitive-graph-schema.js')
+  const { getProfilePaths } = await import('../../storage/path-builder.js')
   const { updateActiveOperatorConfig } = await import('../../active-operator/index.js')
 
   const owner = 'salience-full-gate-fixture'

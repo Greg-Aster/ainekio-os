@@ -10,12 +10,12 @@ const tmpSpecRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-context-bui
 process.env.METAHUMAN_ROOT = tmpSpecRoot
 after(() => { fs.rmSync(tmpSpecRoot, { recursive: true, force: true }) })
 
-const { projectRobotStatusContext } = await import('../../robot-status.js')
-const { parseContext } = await import('../../context-serialization.js')
+const { projectRobotStatusContext } = await import('../../robot/robot-status.js')
+const { parseContext } = await import('../../storage/context-serialization.js')
 const { executionEventContext } = await import('../../durable-execution/execution-context-helpers.js')
 const { environmentContextBuilderNode } = await import('./context-builder.node.js')
 const { buildEnvironmentSelectorEnvelope } = await import('../../environment-interface/task-selection.js')
-const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
+const { validateSvelteFlowGraph } = await import('../../graph/cognitive-graph-schema.js')
 
 const TEST_JPEG = 'data:image/jpeg;base64,/9j/2gAA/9k='
 
@@ -420,7 +420,7 @@ test('conversation context retains the prose producer and acquisition evidence a
   }, {}, { purpose: 'conversation', systemPrompt: 'Fixture' })
   const conversation = await environmentContextBuilderNode.execute({ userInstruction: 'What did you see?',
     selectedContext: task.selectedContext }, {}, { purpose: 'conversation', systemPrompt: 'Fixture' })
-  const { parseContext } = await import('../../context-serialization.js')
+  const { parseContext } = await import('../../storage/context-serialization.js')
   const status = parseContext(conversation.messages[1].content).robotStatus
   assert.deepEqual(status.recordedSituation.evidence.environmentDescription, evidence)
   assert.deepEqual(status.recordedSituation.evidence.uncertainties, evidence)
@@ -465,7 +465,7 @@ test('conversation context strips action catalogs, raw body status, and persona 
       program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'stand' } }] },
     },
   }, {}, { purpose: 'conversation', systemPrompt: 'Fixture' })
-  const { parseContext } = await import('../../context-serialization.js')
+  const { parseContext } = await import('../../storage/context-serialization.js')
   const payload = parseContext(conversation.message)
   assert.equal(payload.currentEnvironment.capabilities.expressionLibrary, undefined)
   assert.equal(payload.currentEnvironment.capabilities.locomotion.programSteps, undefined)
@@ -891,10 +891,10 @@ test('M10 + L12 + H6: autonomy-vs-human precedence, cyclic send-text guard, and 
 })
 
 test('Environment Mode Stage 1/2 injects formatted persona_prompt in messages[1] and Stage 3/4 suppresses persona_prompt and activePersona', async () => {
-  const { getProfilePaths } = await import('../../path-builder.js')
-  const { getDefaultPersonaCore } = await import('../../identity.js')
-  const { createDefaultPersonaFacetConfig } = await import('../../persona-facets.js')
-  const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js')
+  const { getProfilePaths } = await import('../../storage/path-builder.js')
+  const { getDefaultPersonaCore } = await import('../../auth/identity.js')
+  const { createDefaultPersonaFacetConfig } = await import('../../persona/persona-facets.js')
+  const { invalidateModelCache, migrateModelRegistry } = await import('../../models/model-resolver.js')
   const { DEFAULT_TOOL_LOOP_SYSTEM_PROMPT, TOOL_LOOP_SYSTEM_HEADER } = await import('../../environment-interface/tool-loop.js')
 
   const username = 'stage-env-owner'
@@ -1106,8 +1106,8 @@ test('C3-2: filters operational Agency/controller inner entries and projects fac
 })
 
 test('C14-W2: tool_loop disambiguates human speaker from robot self-name without altering system prompt', async () => {
-  const { getProfilePaths } = await import('../../path-builder.js')
-  const { getDefaultPersonaCore } = await import('../../identity.js')
+  const { getProfilePaths } = await import('../../storage/path-builder.js')
+  const { getDefaultPersonaCore } = await import('../../auth/identity.js')
   const { DEFAULT_TOOL_LOOP_SYSTEM_PROMPT } = await import('../../environment-interface/tool-loop.js')
   const { resolveToolLoopHumanSpeaker } = await import('./context-builder.node.js')
 
@@ -1218,10 +1218,10 @@ test('C14-W2: tool_loop disambiguates human speaker from robot self-name without
 })
 
 test('C16: tool_loop retains persona.identity.humanName in messages[1].companion.human_name across Stages 3-4 while keeping speaker="user" when unmatched', async () => {
-  const { getProfilePaths } = await import('../../path-builder.js')
-  const { getDefaultPersonaCore } = await import('../../identity.js')
-  const { createDefaultPersonaFacetConfig } = await import('../../persona-facets.js')
-  const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js')
+  const { getProfilePaths } = await import('../../storage/path-builder.js')
+  const { getDefaultPersonaCore } = await import('../../auth/identity.js')
+  const { createDefaultPersonaFacetConfig } = await import('../../persona/persona-facets.js')
+  const { invalidateModelCache, migrateModelRegistry } = await import('../../models/model-resolver.js')
   const { DEFAULT_TOOL_LOOP_SYSTEM_PROMPT } = await import('../../environment-interface/tool-loop.js')
 
   const username = 'Ainekio'
@@ -1285,8 +1285,8 @@ test('C16: tool_loop retains persona.identity.humanName in messages[1].companion
 })
 
 test('C17-W3: unified body_event turns produce factual messages, enable thinking, and attach fresh inline visuals when image-capable', async () => {
-  const { getProfilePaths } = await import('../../path-builder.js')
-  const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js')
+  const { getProfilePaths } = await import('../../storage/path-builder.js')
+  const { invalidateModelCache, migrateModelRegistry } = await import('../../models/model-resolver.js')
   const { environmentEventRequestNode } = await import('./body-event.node.js')
 
   // 1. Factual non-scripted messages from environmentEventRequestNode

@@ -2,8 +2,8 @@ import {
   executeApprovedDesires,
   type ApprovedDesireExecutionResult,
 } from './desire-execution-service.js'
-import { withUserContext } from '../context.js'
-import { getUserByUsername } from '../users.js'
+import { withUserContext } from '../storage/context.js'
+import { getUserByUsername } from '../auth/users.js'
 import type { WorkHandlerContext } from '../queue/execution-engine.js'
 import type { QueuedTask } from '../queue/types.js'
 

@@ -3,18 +3,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
-import type { ModelRegistry } from '../../model-resolver.js';
+import type { ModelRegistry } from '../../models/model-resolver.js';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-persona-formatter-'));
 process.env.METAHUMAN_ROOT = tempRoot;
 
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
-const { getProfilePaths } = await import('../../path-builder.js');
-const { invalidateModelCache, migrateModelRegistry } = await import('../../model-resolver.js');
-const { getDefaultPersonaCore } = await import('../../identity.js');
+const { getProfilePaths } = await import('../../storage/path-builder.js');
+const { invalidateModelCache, migrateModelRegistry } = await import('../../models/model-resolver.js');
+const { getDefaultPersonaCore } = await import('../../auth/identity.js');
 const { getNodeSchema } = await import('../index.js');
 const { PersonaLoaderNode } = await import('../persona/persona-loader.node.js');
 const { PersonaFormatterNode } = await import('./persona-formatter.node.js');

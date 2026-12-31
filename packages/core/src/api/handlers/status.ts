@@ -7,24 +7,24 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse, errorResponse } from '../types.js';
-import { loadPersonaCore, loadDecisionRules } from '../../identity.js';
-import { listActiveTasks } from '../../memory.js';
-import { getActiveAdapter } from '../../adapters.js';
-import { resolveModelForCognitiveMode, loadModelRegistry } from '../../model-resolver.js';
-import { loadCognitiveMode } from '../../cognitive-mode.js';
-import { getIndexStatus } from '../../vector-index.js';
-import { getBackendStatus, detectAvailableBackends } from '../../llm-backend.js';
-import { getRuntimeMode } from '../../runtime-mode.js';
+import { loadPersonaCore, loadDecisionRules } from '../../auth/identity.js';
+import { listActiveTasks } from '../../memory/memory.js';
+import { getActiveAdapter } from '../../training/adapters.js';
+import { resolveModelForCognitiveMode, loadModelRegistry } from '../../models/model-resolver.js';
+import { loadCognitiveMode } from '../../graph/cognitive-mode.js';
+import { getIndexStatus } from '../../memory/vector-index.js';
+import { getBackendStatus, detectAvailableBackends } from '../../models/llm-backend.js';
+import { getRuntimeMode } from '../../system/runtime-mode.js';
 import { getProfilePaths, systemPaths } from '../../index.js';
-import { loadCuriosityConfig, loadOperatorConfig } from '../../config.js';
-import { getMemoryMetrics } from '../../memory-metrics-cache.js';
+import { loadCuriosityConfig, loadOperatorConfig } from '../../settings/config.js';
+import { getMemoryMetrics } from '../../memory/memory-metrics-cache.js';
 import {
   fetchRemoteModels,
   validateRemoteServerUrl,
   assertResolvedRemoteHostSafe,
 } from './remote-server.js';
-import { loadRemoteServerCredentials } from '../../llm-config.js';
-import { hasRunpodCredentials } from '../../runpod-config.js';
+import { loadRemoteServerCredentials } from '../../models/llm-config.js';
+import { hasRunpodCredentials } from '../../training/runpod-config.js';
 import fs from 'node:fs';
 import path from 'node:path';
 

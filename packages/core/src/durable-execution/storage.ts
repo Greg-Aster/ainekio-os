@@ -1,6 +1,6 @@
-import { profileDataCodec, resolvePath } from '../storage-client.js'
+import { profileDataCodec, resolvePath } from '../storage/storage-client.js'
 import { ExecutionStore } from './store.js'
-import { getAuthenticatedRuntimeId } from '../sessions.js'
+import { getAuthenticatedRuntimeId } from '../auth/sessions.js'
 
 /** One profile-resolved database for graph checkpoints, events and pending effects. */
 export function openExecutionStore(username: string): ExecutionStore {

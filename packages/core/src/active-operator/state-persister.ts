@@ -9,8 +9,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { withLock } from '../locks.js';
-import { systemPaths } from '../paths.js';
+import { withLock } from '../system/locks.js';
+import { systemPaths } from '../storage/paths.js';
 import type { ActiveOperatorConfig } from './types.js';
 import { DEFAULT_CONFIG } from './types.js';
 

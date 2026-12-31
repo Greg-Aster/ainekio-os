@@ -10,14 +10,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { errorResponse, forbiddenResponse, successResponse, unauthorizedResponse } from '../types.js';
-import { withUserContext } from '../../context.js';
-import { CuriosityQuestionStore } from '../../curiosity-questions.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
-import { listActiveTasks as listCanonicalActiveTasks, scanEpisodicMemoryRecords } from '../../memory.js';
+import { withUserContext } from '../../storage/context.js';
+import { CuriosityQuestionStore } from '../../curiosity/curiosity-questions.js';
+import { isProfileEncrypted, isProfileUnlocked } from '../../security/encryption.js';
+import { listActiveTasks as listCanonicalActiveTasks, scanEpisodicMemoryRecords } from '../../memory/memory.js';
 import { scanCuratedMemories } from '../../nodes/curator/curated-store.js';
-import { isProfileLockedError } from '../../profile-sync.js';
-import { getSecurityPolicy } from '../../security-policy.js';
-import { storageClient } from '../../storage-client.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
+import { getSecurityPolicy } from '../../security/security-policy.js';
+import { storageClient } from '../../storage/storage-client.js';
 
 export interface EpisodicItem {
   id: string;

@@ -21,8 +21,8 @@ import {
   getChatSettingsConfig,
   getChatSettingsScope,
   type ChatSettings,
-} from '../../chat-settings.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+} from '../../settings/chat-settings.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 
 function isLockedError(error: unknown): boolean {
   return isProfileLockedError(error)

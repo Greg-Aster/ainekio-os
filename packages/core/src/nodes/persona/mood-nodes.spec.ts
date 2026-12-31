@@ -4,23 +4,23 @@ import os from 'node:os'
 import path from 'node:path'
 import test, { after, mock } from 'node:test'
 
-import { setAuditEnabled } from '../../audit.js'
-import { initializeEncryption, lockProfile, unlockProfile } from '../../encryption.js'
-import { getDefaultPersonaCore, savePersonaCore } from '../../identity.js'
+import { setAuditEnabled } from '../../system/audit.js'
+import { initializeEncryption, lockProfile, unlockProfile } from '../../security/encryption.js'
+import { getDefaultPersonaCore, savePersonaCore } from '../../auth/identity.js'
 import { eventBus } from '../../infrastructure/event-bus/client.js'
-import { registerProfileStorageConfigGetter, systemPaths } from '../../path-builder.js'
-import { createDefaultPersonaFacetConfig, loadPersonaFacetConfig, savePersonaFacetConfig } from '../../persona-facets.js'
-import { storageClient } from '../../storage-client.js'
-import { getProfileStorageConfig } from '../../users.js'
-import type { RouterCallOptions, RouterResponse } from '../../model-router.js'
+import { registerProfileStorageConfigGetter, systemPaths } from '../../storage/path-builder.js'
+import { createDefaultPersonaFacetConfig, loadPersonaFacetConfig, savePersonaFacetConfig } from '../../persona/persona-facets.js'
+import { storageClient } from '../../storage/storage-client.js'
+import { getProfileStorageConfig } from '../../auth/users.js'
+import type { RouterCallOptions, RouterResponse } from '../../models/model-router.js'
 
 setAuditEnabled(false)
 eventBus.disconnect()
 
 let nextModelContent = '{}'
 const modelCalls: RouterCallOptions[] = []
-const modelRouter = await import('../../model-router.js')
-mock.module('../../model-router.js', {
+const modelRouter = await import('../../models/model-router.js')
+mock.module('../../models/model-router.js', {
   namedExports: {
     ...modelRouter,
     callLLM: async (options: RouterCallOptions): Promise<RouterResponse> => {

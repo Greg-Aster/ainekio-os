@@ -1,9 +1,9 @@
 /** Existing agent controls delegate to the profile model-settings owner. */
 import type { UnifiedRequest, UnifiedResponse } from '../types.js'
 import { successResponse } from '../types.js'
-import { loadModelRegistry, updateModelGlobalSettings } from '../../model-resolver.js'
-import { isProfileLockedError } from '../../profile-sync.js'
-import { audit } from '../../audit.js'
+import { loadModelRegistry, updateModelGlobalSettings } from '../../models/model-resolver.js'
+import { isProfileLockedError } from '../../profiles/profile-sync.js'
+import { audit } from '../../system/audit.js'
 import { getProfileLockReason } from '../profile-lock.js'
 function requireOwnerUnlocked(req: UnifiedRequest): UnifiedResponse | null {
   if (

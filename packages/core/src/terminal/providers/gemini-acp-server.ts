@@ -2,14 +2,14 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline'
-import { loadFreshOperatorConfig } from '../../config.js'
-import type { EscalationOptions } from '../../escalation-backend.js'
+import { loadFreshOperatorConfig } from '../../settings/config.js'
+import type { EscalationOptions } from '../../models/escalation-backend.js'
 import {
   DEFAULT_PROVIDER_IMAGE_POLICY,
   parseProviderImageDataUrl,
   type ProviderMessage,
 } from '../../providers/types.js'
-import { loadToolExecutorConfig, type CLIBackendConfig } from '../../tool-executor-config.js'
+import { loadToolExecutorConfig, type CLIBackendConfig } from '../../tools/tool-executor-config.js'
 import { terminalJobs } from '../paths.js'
 import { formatProviderDisplay, terminalHeading } from '../presentation.js'
 import { TerminalProcess } from '../process.js'

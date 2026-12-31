@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
-import type { SvelteFlowGraph } from '../cognitive-graph-schema.js'
-import { loadedGraphSource } from '../graph-streaming.js'
-import { getUserContext } from '../context.js'
-import { executeGraph, type GraphExecutionState } from '../graph-executor.js'
-import type { GraphRunParams } from '../graph-runtime.js'
+import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js'
+import { loadedGraphSource } from '../graph/graph-streaming.js'
+import { getUserContext } from '../storage/context.js'
+import { executeGraph, type GraphExecutionState } from '../graph/graph-executor.js'
+import type { GraphRunParams } from '../graph/graph-runtime.js'
 import { ExecutionCheckpointer } from './checkpointer.js'
 import { executionAbortError, executionDefinition, graphContextSnapshot, resolveExecutionGraph } from './graph-contract.js'
 import { ExecutionStore } from './store.js'
@@ -17,7 +17,7 @@ import {
   type ExecutionRecord,
 } from './types.js'
 import { openExecutionStore } from './storage.js'
-import { assertProfileMemoryAvailable } from '../locks.js'
+import { assertProfileMemoryAvailable } from '../system/locks.js'
 
 /** Finite-work identity is transport context; the checkpoint owns the reasoning state. */
 export interface GraphWorkScope {

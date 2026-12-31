@@ -7,9 +7,9 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { loadDecisionRules, setTrustLevel } from '../../identity.js';
-import { audit } from '../../audit.js';
-import { checkHttpTrustMutationAllowed } from '../../trust-guard.js';
+import { loadDecisionRules, setTrustLevel } from '../../auth/identity.js';
+import { audit } from '../../system/audit.js';
+import { checkHttpTrustMutationAllowed } from '../../security/trust-guard.js';
 
 function errorStatus(error: unknown): number {
   const message = error instanceof Error ? error.message : String(error);

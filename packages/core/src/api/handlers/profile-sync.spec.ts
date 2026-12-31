@@ -6,13 +6,13 @@ import test, { after } from 'node:test'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-profile-sync-handler-'))
 process.env.METAHUMAN_ROOT = root
-const { setAuditEnabled } = await import('../../audit.js')
-const { createUser } = await import('../../users.js')
-const { PROFILE_SYNC_BUNDLE_VERSION, saveProfileSyncConfig, loadProfileSyncConfig } = await import('../../profile-sync.js')
+const { setAuditEnabled } = await import('../../system/audit.js')
+const { createUser } = await import('../../auth/users.js')
+const { PROFILE_SYNC_BUNDLE_VERSION, saveProfileSyncConfig, loadProfileSyncConfig } = await import('../../profiles/profile-sync.js')
 const { handleExportPriorityProfile, handleGetProfileMemories, handleImportProfile } = await import('./profile-sync.js')
 const { handleDeleteProfileSyncConfig, handleGetProfileSyncConfig, handlePutProfileSyncConfig } = await import('./profile-sync-config.js')
 const { handleGetCredentialsSync, handleSaveCredentialsSync } = await import('./credentials-sync.js')
-const { getProfilePaths } = await import('../../paths.js')
+const { getProfilePaths } = await import('../../storage/paths.js')
 
 setAuditEnabled(false)
 after(() => fs.rmSync(root, { recursive: true, force: true }))

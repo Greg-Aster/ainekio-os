@@ -1,6 +1,6 @@
 import type { UnifiedHandler, UnifiedRequest, UnifiedResponse } from '../types.js';
 import { getEventBusStatus, startEventBusProcess, stopEventBusProcess } from '../../infrastructure/event-bus/server.js';
-import { isProfileLockedError } from '../../profile-sync.js';
+import { isProfileLockedError } from '../../profiles/profile-sync.js';
 import { getProfileLockReason } from '../profile-lock.js';
 function requireOwnerUnlocked(req: UnifiedRequest, wrapData = false): UnifiedResponse | null {
   const fail = (status: number, error: string): UnifiedResponse => (

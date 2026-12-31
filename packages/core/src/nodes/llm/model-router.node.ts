@@ -6,8 +6,8 @@
 
 import { defineNode, type NodeDefinition } from '../types.js';
 import { modelRouterDefinition } from './model-router.schema.js';
-import { callLLM } from '../../model-router.js';
-import { normalizeModelRole, resolveModelForCognitiveMode } from '../../model-resolver.js';
+import { callLLM } from '../../models/model-router.js';
+import { normalizeModelRole, resolveModelForCognitiveMode } from '../../models/model-resolver.js';
 import { isLocalModelProvider } from '../../environment-interface/session-presence.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
 

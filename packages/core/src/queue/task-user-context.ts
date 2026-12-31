@@ -7,8 +7,8 @@
  * `execution-engine.ts`.
  */
 
-import { getUserByUsername } from '../users.js';
-import { withUserContext } from '../context.js';
+import { getUserByUsername } from '../auth/users.js';
+import { withUserContext } from '../storage/context.js';
 import type { QueuedTask } from './types.js';
 
 export interface TaskUserContext {

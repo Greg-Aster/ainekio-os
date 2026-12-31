@@ -4,7 +4,7 @@
  * the Environment Bridge.
  */
 
-import { getBufferPathForUser, admitBufferEntry } from '../../conversation-buffer.js';
+import { getBufferPathForUser, admitBufferEntry } from '../../buffers/conversation-buffer.js';
 import { defineNode, type NodeExecutor } from '../types.js';
 import { resolveNodeBufferUsername } from '../execution-helpers.js';
 function resolveTimestamp(

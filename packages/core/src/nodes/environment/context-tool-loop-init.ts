@@ -18,12 +18,12 @@ import {
   resolveModel,
   resolveModelForCognitiveMode,
   type ModelRole,
-} from '../../model-resolver.js';
+} from '../../models/model-resolver.js';
 import { resolveMemoryWork } from '../memory/memory-router.node.js';
-import { loadPersonaWithFacet } from '../../identity.js';
+import { loadPersonaWithFacet } from '../../auth/identity.js';
 import { PersonaFormatterNode } from '../cognitive/persona-formatter.node.js';
-import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
-import { storageClient } from '../../storage-client.js';
+import { isPersonaPromptInjectionEnabled } from '../../persona/persona-lora-lifecycle.js';
+import { storageClient } from '../../storage/storage-client.js';
 import {
   isOperationalStatusInnerEntry,
   matchesEmbodiedBodyProvenance,

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { mock } from 'node:test';
-import type { GraphExecutionState } from '../../graph-executor.js';
+import type { GraphExecutionState } from '../../graph/graph-executor.js';
 import type { UnifiedRequest } from '../types.js';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..');
@@ -12,16 +12,16 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-graph-outcome-'));
 assert.equal(fs.realpathSync(root), root);
 process.env.METAHUMAN_ROOT = root;
 globalThis.fetch = async () => { throw new Error('Graph outcome tests prohibit network access'); };
-const { ROOT, registerProfileStorageConfigGetter, systemPaths } = await import('../../path-builder.js');
+const { ROOT, registerProfileStorageConfigGetter, systemPaths } = await import('../../storage/path-builder.js');
 assert.equal(ROOT, root);
 assert.ok(systemPaths.logs.startsWith(root + path.sep));
 const { eventBus } = await import('../../infrastructure/event-bus/client.js');
 eventBus.disconnect();
-const { setAuditEnabled } = await import('../../audit.js');
+const { setAuditEnabled } = await import('../../system/audit.js');
 setAuditEnabled(false);
-const runtime = await import('../../graph-runtime.js');
-const { withUserContext } = await import('../../context.js');
-const { getBufferPathForUser } = await import('../../conversation-buffer.js');
+const runtime = await import('../../graph/graph-runtime.js');
+const { withUserContext } = await import('../../storage/context.js');
+const { getBufferPathForUser } = await import('../../buffers/conversation-buffer.js');
 const username = 'outcome-fixture';
 fs.mkdirSync(path.join(root, 'profiles', username), { recursive: true });
 registerProfileStorageConfigGetter(candidate => candidate === username
@@ -77,7 +77,7 @@ let returnedState: GraphExecutionState = failed;
 let streamChunk = '';
 let emitGraphError = false;
 let runGraphOverride: ((params: { eventHandler?: (event: unknown) => void; signal?: AbortSignal; context?: Record<string, any>; durable?: boolean }) => Promise<GraphExecutionState>) | null = null;
-const runtimeMock = mock.module('../../graph-runtime.js', { namedExports: {
+const runtimeMock = mock.module('../../graph/graph-runtime.js', { namedExports: {
   ...runtime,
   runGraph: async (params: { eventHandler?: (event: unknown) => void; signal?: AbortSignal; context?: Record<string, any>; durable?: boolean }) => {
     if (runGraphOverride) return runGraphOverride(params);
@@ -93,8 +93,8 @@ const coreMock = mock.module('../../index.js', { namedExports: {
   loadPersonaWithFacet: () => ({ identity: { name: 'Fixture', role: 'test', purpose: 'test' }, personality: {}, values: {} }),
   getActiveFacet: () => 'default',
 } });
-const users = await import('../../users.js');
-const usersMock = mock.module('../../users.js', { namedExports: {
+const users = await import('../../auth/users.js');
+const usersMock = mock.module('../../auth/users.js', { namedExports: {
   ...users,
   getUserByUsername: (name: string) => {
     if (name === username) return { id: username, username, role: 'owner' as const };
@@ -102,8 +102,8 @@ const usersMock = mock.module('../../users.js', { namedExports: {
     return users.getUserByUsername(name);
   },
 } });
-const streaming = await import('../../graph-streaming.js');
-const streamingMock = mock.module('../../graph-streaming.js', { namedExports: {
+const streaming = await import('../../graph/graph-streaming.js');
+const streamingMock = mock.module('../../graph/graph-streaming.js', { namedExports: {
   ...streaming,
   loadGraphForMode: async () => ({ graph, source: 'isolated-fixture' }),
 } });
@@ -455,8 +455,8 @@ test('executeChatTurn enforces auth, guest read-only non-durable emulation isola
 });
 
 test('execute-graph-stream aborts on mid-stream revocation and card replies resolve cognitive mode explicitly without ALS', async () => {
-  const { createSession, deleteSession, closeSessionDatabase } = await import('../../sessions.js');
-  const { saveCognitiveMode } = await import('../../cognitive-mode.js');
+  const { createSession, deleteSession, closeSessionDatabase } = await import('../../auth/sessions.js');
+  const { saveCognitiveMode } = await import('../../graph/cognitive-mode.js');
   saveCognitiveMode('environment', username, username);
 
   // 1. Mid-stream session revocation aborts in-flight execute-graph-stream via heartbeat
@@ -590,7 +590,7 @@ test('Inner response stream reports the actual saved reflection identity and pre
 });
 
 test('environment-mode embodied_tool_wait completion emits clean answer SSE frame for null and direct bridgeRecord', async () => {
-  const { loadCognitiveMode, saveCognitiveMode } = await import('../../cognitive-mode.js');
+  const { loadCognitiveMode, saveCognitiveMode } = await import('../../graph/cognitive-mode.js');
   const previousMode = loadCognitiveMode(username).currentMode;
   const previousState = returnedState;
   saveCognitiveMode('environment', username, username);

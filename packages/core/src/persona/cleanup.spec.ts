@@ -3,13 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { setAuditEnabled } from '../audit.js';
-import { withUserContext } from '../context.js';
-import { initializeEncryption, lockProfile } from '../encryption.js';
+import { setAuditEnabled } from '../system/audit.js';
+import { withUserContext } from '../storage/context.js';
+import { initializeEncryption, lockProfile } from '../security/encryption.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
-import { registerProfileStorageConfigGetter, systemPaths } from '../path-builder.js';
-import { storageClient } from '../storage-client.js';
-import { getProfileStorageConfig } from '../users.js';
+import { registerProfileStorageConfigGetter, systemPaths } from '../storage/path-builder.js';
+import { storageClient } from '../storage/storage-client.js';
+import { getProfileStorageConfig } from '../auth/users.js';
 import { cleanupSessions } from './cleanup.js';
 import {
   saveSession,

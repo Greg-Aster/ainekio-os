@@ -14,7 +14,7 @@ globalThis.fetch = async () => {
 
 const { eventBus } = await import('../packages/core/src/infrastructure/event-bus/client.js')
 eventBus.disconnect()
-const { setAuditEnabled } = await import('../packages/core/src/audit.js')
+const { setAuditEnabled } = await import('../packages/core/src/system/audit.js')
 setAuditEnabled(false)
 const voice = await import('../packages/core/src/tts/robot-speech.js')
 mock.module(new URL('../packages/core/src/tts/robot-speech.ts', import.meta.url).href, {
@@ -25,11 +25,11 @@ mock.module(new URL('../packages/core/src/tts/robot-speech.ts', import.meta.url)
   },
 })
 
-const { createUser } = await import('../packages/core/src/users.js')
-const { withUserContext } = await import('../packages/core/src/context.js')
+const { createUser } = await import('../packages/core/src/auth/users.js')
+const { withUserContext } = await import('../packages/core/src/storage/context.js')
 const { getQueueManager } = await import('../packages/core/src/queue/unified-queue-manager.js')
 const { runDurableGraph, withGraphWork } = await import('../packages/core/src/durable-execution/runtime.js')
-const { loadGraphForMode } = await import('../packages/core/src/graph-streaming.js')
+const { loadGraphForMode } = await import('../packages/core/src/graph/graph-streaming.js')
 const {
   drainEnvironmentBridgeText,
   recordEnvironmentObservation,

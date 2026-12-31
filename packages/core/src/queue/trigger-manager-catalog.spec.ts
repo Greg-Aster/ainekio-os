@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { systemPaths } from '../path-builder.js';
+import { systemPaths } from '../storage/path-builder.js';
 import { ExecutionEngine } from './execution-engine.js';
 import { TriggerConfigService } from './trigger-config-service.js';
 import { TriggerManager } from './trigger-manager.js';

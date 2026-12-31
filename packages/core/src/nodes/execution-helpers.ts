@@ -6,9 +6,9 @@
  * in server-only user, buffer, or AsyncLocalStorage dependencies.
  */
 
-import { getUserContext } from '../context.js';
-import { resolveBufferUsername } from '../conversation-buffer.js';
-import { getUser } from '../users.js';
+import { getUserContext } from '../storage/context.js';
+import { resolveBufferUsername } from '../buffers/conversation-buffer.js';
+import { getUser } from '../auth/users.js';
 import type { NodeExecutionContext } from './types.js';
 
 /**

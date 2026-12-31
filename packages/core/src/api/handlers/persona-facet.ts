@@ -11,7 +11,7 @@ import {
   loadPersonaFacetConfig,
   PersonaFacetConfigurationError,
   setActivePersonaFacet,
-} from '../../persona-facets.js';
+} from '../../persona/persona-facets.js';
 
 const INACTIVE_FACET = {
   name: 'Persona Off',

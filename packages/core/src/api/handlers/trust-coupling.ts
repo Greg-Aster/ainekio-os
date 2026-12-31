@@ -7,8 +7,8 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { loadTrustCoupling, saveTrustCoupling } from '../../trust-coupling.js';
-import { checkHttpTrustMutationAllowed } from '../../trust-guard.js';
+import { loadTrustCoupling, saveTrustCoupling } from '../../security/trust-coupling.js';
+import { checkHttpTrustMutationAllowed } from '../../security/trust-guard.js';
 
 function errorStatus(error: unknown): number {
   const message = error instanceof Error ? error.message : String(error);

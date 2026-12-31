@@ -1,12 +1,12 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { audit } from '../../audit.js';
+import { audit } from '../../system/audit.js';
 import {
   readEnvironmentTrainingBank,
   readEnvironmentTrainingReviews,
   readEnvironmentTrainingEvidenceForProfile,
   readEnvironmentTrainingProposal,
   reviewEnvironmentTrainingCandidate,
-} from '../../environment-training-bank.js';
+} from '../../training/environment-training-bank.js';
 import {
   hasPrototypePollutionKeys,
   isPlainObject,
