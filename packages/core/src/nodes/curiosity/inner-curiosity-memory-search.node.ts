@@ -1,5 +1,6 @@
 import { queryIndexWithReconciliation, type VectorIndexItem } from '../../vector-index.js';
 import type { NodeExecutionContext } from '../types.js';
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 export interface InnerCuriositySearchDependencies {
   query: typeof queryIndexWithReconciliation;
@@ -10,14 +11,6 @@ const DEFAULT_STOP_WORDS = new Set([
   'about', 'could', 'should', 'their', 'there', 'these', 'think', 'through',
   'what', 'when', 'where', 'which', 'would',
 ]);
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
-  if (!signal?.aborted) return;
-  if (signal.reason instanceof Error) throw signal.reason;
-  throw new DOMException('Inner Curiosity memory search cancelled', 'AbortError');
-}
-
 function positiveInteger(value: unknown, fallback: number, label: string, maximum: number): number {
   const selected = value === undefined ? fallback : value;
   if (!Number.isSafeInteger(selected) || Number(selected) < 1 || Number(selected) > maximum) {
@@ -38,7 +31,7 @@ export async function executeInnerCuriosityMemorySearch(
   properties: Record<string, unknown> = {},
   dependencies: InnerCuriositySearchDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity memory search cancelled');
   const question = typeof inputs.question === 'string' ? inputs.question.trim() : '';
   if (!question) throw new Error('Inner Curiosity memory search requires a question');
   const username = typeof context.username === 'string'
@@ -55,7 +48,7 @@ export async function executeInnerCuriosityMemorySearch(
   const results: VectorIndexItem[] = [];
   const terms = searchTerms(question, maxTerms);
   for (const term of terms) {
-    throwIfAborted(context);
+    throwIfNodeAborted(context, 'Inner Curiosity memory search cancelled');
     const matches = await dependencies.query(term, {
       topK: resultsPerTerm,
       username,
@@ -63,7 +56,7 @@ export async function executeInnerCuriosityMemorySearch(
     });
     results.push(...matches.map(match => match.item));
   }
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity memory search cancelled');
   const searchResults = [...new Map(results.map(result => [result.id, result])).values()].slice(0, maxResults);
   return { question, terms, searchResults, count: searchResults.length };
 }

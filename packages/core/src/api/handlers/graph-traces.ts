@@ -6,18 +6,12 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import {
-  errorResponse,
-  forbiddenResponse,
-  successResponse,
-  unauthorizedResponse,
-} from '../types.js';
+import { errorResponse, forbiddenResponse, successResponse, unauthorizedResponse } from '../types.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { systemPaths } from '../../paths.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 const TRACE_FILE = path.join(systemPaths.logs, 'graph-traces.ndjson');
 const MAX_TAIL_READ_BYTES = 512 * 1024;
@@ -32,27 +26,6 @@ interface GraphTraceEntry {
   eventCount?: number;
   error?: string;
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function requireOwnerAccess(req: UnifiedRequest): UnifiedResponse | null {
   if (
     !req?.user?.isAuthenticated

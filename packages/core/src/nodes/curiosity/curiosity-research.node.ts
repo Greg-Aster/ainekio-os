@@ -11,6 +11,7 @@ import { TerminalError, type TerminalProvider } from '../../terminal/types.js'
 import { getUserByUsername } from '../../users.js'
 import { queryIndexWithReconciliation, type VectorIndexItem } from '../../vector-index.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js'
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 const TRUST_LEVEL_RANK: Record<TrustLevel, number> = {
   observe: 0,
@@ -113,14 +114,6 @@ const DEFAULT_DEPENDENCIES: CuriosityResearchNodeDependencies = {
   loadConfig: loadCuriosityConfig,
   externalResearch: runExternalCuriosityResearch,
 }
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
-  if (!signal?.aborted) return
-  if (signal.reason instanceof Error) throw signal.reason
-  throw new DOMException('Curiosity Researcher cancelled', 'AbortError')
-}
-
 function requiredString(value: unknown, label: string, maxLength: number): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${label} must not be empty`)
   const text = value.trim()
@@ -205,7 +198,7 @@ export async function executeCuriosityResearch(
   properties: Record<string, unknown> = {},
   dependencies: CuriosityResearchNodeDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Curiosity Researcher cancelled')
   const username = typeof context.username === 'string' ? context.username.trim() : ''
   if (!username) throw new Error('Curiosity Researcher requires a resolved username')
   const directInput = inputs.question === undefined && context.curiosityResearchInput
@@ -231,7 +224,7 @@ export async function executeCuriosityResearch(
     signal,
     onProgress: context.emitProgress,
   })
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Curiosity Researcher cancelled')
   const topics = parseTopics(topicResponse.content)
 
   const memoriesById = new Map<string, VectorIndexItem>()
@@ -242,7 +235,7 @@ export async function executeCuriosityResearch(
       reconciliationSource: 'curiosity-researcher',
     })
     for (const { item } of results) memoriesById.set(item.id, item)
-    throwIfAborted(context)
+    throwIfNodeAborted(context, 'Curiosity Researcher cancelled')
   }
   const relatedMemories = [...memoriesById.values()].slice(0, 15)
   const evidence = relatedMemories.map(item => ({
@@ -319,7 +312,7 @@ export async function executeCuriosityResearch(
     signal,
     onProgress: context.emitProgress,
   })
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Curiosity Researcher cancelled')
   return {
     finding: {
       topics,

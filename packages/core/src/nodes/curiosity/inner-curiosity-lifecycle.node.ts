@@ -12,6 +12,7 @@ import { loadTrustLevel } from '../../skills.js';
 import { storageClient } from '../../storage-client.js';
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js';
 import { sanitizeCompanionThoughtOutput } from './inner-curiosity-memory-context.js';
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 const RECEIPT_SCHEMA_VERSION = 1;
 const MAX_RECEIPTS = 768;
@@ -93,14 +94,6 @@ export interface InnerCuriosityPrepareDependencies {
 export interface InnerCuriosityCompleteDependencies extends InnerCuriosityPrepareDependencies {
   auditGenerated: (receipt: CompletedInnerCuriosityReceipt, deduplicated: boolean) => void;
 }
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
-  if (!signal?.aborted) return;
-  if (signal.reason instanceof Error) throw signal.reason;
-  throw new DOMException('Inner Curiosity execution cancelled', 'AbortError');
-}
-
 function requiredString(value: unknown, label: string, maximum = Number.POSITIVE_INFINITY): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${label} must not be empty`);
   const text = value.trim();
@@ -400,7 +393,7 @@ export async function executeInnerCuriosityState(
   _properties: Record<string, unknown> = {},
   dependencies: InnerCuriosityStateDependencies = DEFAULT_STATE_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity execution cancelled');
   const mode = resolveCuriosityMode(context);
   if (mode === 'outward') {
     const username = usernameFromContext(context);
@@ -639,7 +632,7 @@ export async function executeInnerCuriosityPrepare(
   _properties: Record<string, unknown> = {},
   dependencies: InnerCuriosityPrepareDependencies = DEFAULT_PREPARE_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity execution cancelled');
   if (inputs.prepared !== undefined) {
     const prepared = requiredPreparedReceipt(inputs.prepared);
     return {
@@ -678,7 +671,7 @@ export async function executeInnerCuriosityPrepare(
     preparedAt: dependencies.now().toISOString(),
   };
   await dependencies.saveReceipt(prepared);
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity execution cancelled');
   return {
     prepared,
     text: prepared.innerDialogue,
@@ -697,7 +690,7 @@ export async function executeInnerCuriosityNoMemories(
   inputs: Record<string, unknown>,
   context: NodeExecutionContext,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity execution cancelled');
   const execution = requiredExecution(inputs.execution);
   if (inputs.memoryCount !== 0) {
     throw new Error('Inner Curiosity no-memory branch requires an exact zero memory count');
@@ -723,7 +716,7 @@ export async function executeInnerCuriosityComplete(
   _properties: Record<string, unknown> = {},
   dependencies: InnerCuriosityCompleteDependencies = DEFAULT_COMPLETE_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity execution cancelled');
   if (inputs.prepared === undefined && inputs.skipReason === 'invalid-output') {
     const execution = inputs.execution !== undefined
       ? requiredExecution(inputs.execution)

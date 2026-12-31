@@ -10,6 +10,7 @@ import { callLLM, type RouterMessage } from '../../model-router.js';
 import { isPersonaPromptInjectionEnabled } from '../../persona-lora-lifecycle.js';
 import { projectCuriosityTaskBrief, sanitizeCompanionThoughtOutput } from '../curiosity/inner-curiosity-memory-context.js';
 import { renderPromptTemplate } from '../prompt-template.js';
+import { throwIfSignalAborted } from '../execution-helpers.js';
 
 interface Memory {
   id: string;
@@ -76,11 +77,6 @@ export function buildDreamerMessages(
     { role: 'user', content: userPrompt },
   ];
 }
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new DOMException('Dream generation cancelled', 'AbortError');
-}
-
 const execute: NodeExecutor = async (inputs, context, properties) => {
   // inputs is an object keyed by handle name, not an array
   const memoriesInput = inputs.memories?.memories || inputs.memories || [];
@@ -143,7 +139,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     promptValues,
   ).trim();
 
-  throwIfAborted(signal);
+  throwIfSignalAborted(signal, 'Dream generation cancelled');
 
   const configuredMaxTokens = mode === 'daydream' ? properties?.daydreamMaxTokens : properties?.maxTokens;
   const maxTokens = typeof configuredMaxTokens === 'number' && Number.isFinite(configuredMaxTokens) && configuredMaxTokens > 0
@@ -170,7 +166,7 @@ const execute: NodeExecutor = async (inputs, context, properties) => {
     signal,
   });
 
-  throwIfAborted(signal);
+  throwIfSignalAborted(signal, 'Dream generation cancelled');
   const sanitized = sanitizeCompanionThoughtOutput(response.content, response.thinking);
   if (sanitized.emptyRaw) {
     throw new Error(mode === 'daydream' ? 'LLM returned insufficient daydream content' : 'LLM returned empty dream');

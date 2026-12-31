@@ -1,14 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedHandler } from '../types.js';
-import {
-  errorResponse,
-  forbiddenResponse,
-  streamResponse,
-  unauthorizedResponse,
-} from '../types.js';
+import { errorResponse, forbiddenResponse, streamResponse, unauthorizedResponse } from '../types.js';
 import { getAgentMonitorSnapshot } from '../../agent-monitor.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { subscribeEnvironmentBridgeState } from '../../environment-interface/index.js';
 import { subscribeEnvironmentBridgeDiagnostics } from '../../environment-interface/diagnostics.js';
 import { systemPaths } from '../../path-builder.js';
@@ -16,34 +10,13 @@ import { isProfileLockedError } from '../../profile-sync.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
 import type { QueueEvent } from '../../queue/types.js';
 import { validateSession } from '../../sessions.js';
-import { storageClient } from '../../storage-client.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 const MONITOR_STREAM_HEARTBEAT_MS = 15_000;
 
 function sse(data: Record<string, unknown>): string {
   return `data: ${JSON.stringify(data)}\n\n`;
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function checkMonitorAccess(username: string, userId: string | undefined, sessionId: string): string | null {
   const session = validateSession(sessionId);
   if (!session || (userId && session.userId !== userId) || session.role !== 'owner') {

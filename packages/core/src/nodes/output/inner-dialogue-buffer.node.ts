@@ -6,35 +6,10 @@
  * separate downstream responsibility of the Inner Dialogue Saver node.
  */
 
-import { getUserContext } from '../../context.js';
-import {
-  getBufferPathForUser,
-  admitBufferEntry,
-  resolveBufferUsername,
-  type ConversationMessage,
-} from '../../conversation-buffer.js';
-import { getUser } from '../../users.js';
+import { getBufferPathForUser, admitBufferEntry, type ConversationMessage } from '../../conversation-buffer.js';
 import { resolveEmbodiedBodyMetadata } from '../../subconscious-governor/foreground-mind.js';
 import { defineNode, isSafeCssColor, type NodeExecutor } from '../types.js';
-
-function resolveNodeBufferUsername(context: Record<string, any>): string {
-  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
-  if (fromContext) {
-    if (fromContext === 'anonymous') return 'anonymous';
-    return resolveBufferUsername(fromContext);
-  }
-  const fromAls = getUserContext()?.username?.trim() || '';
-  if (fromAls && fromAls !== 'anonymous') {
-    return resolveBufferUsername(fromAls);
-  }
-  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
-  if (userId) {
-    const resolved = getUser(userId)?.username?.trim() || '';
-    if (resolved) return resolved;
-  }
-  return '';
-}
-
+import { resolveNodeBufferUsername } from '../execution-helpers.js';
 const INNER_ROLES = new Set<ConversationMessage['role']>([
   'thought',
   'reflection',

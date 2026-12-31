@@ -4,6 +4,7 @@ import {
   type DesireOutcomeReviewGraphResult,
 } from './executor.js'
 import type { Desire } from './types.js'
+import { throwIfSignalAborted } from '../nodes/execution-helpers.js'
 
 export interface DesireOutcomeReviewOptions {
   username: string
@@ -27,14 +28,6 @@ export interface DesireOutcomeReviewDependencies {
 }
 
 const activeReviews = new Set<string>()
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (!signal?.aborted) return
-  throw signal.reason instanceof Error
-    ? signal.reason
-    : new DOMException('Desire outcome review cancelled', 'AbortError')
-}
-
 function isReviewable(desire: Desire): boolean {
   return ['awaiting_review', 'completed', 'failed'].includes(desire.status)
     && !desire.outcomeReview
@@ -60,7 +53,7 @@ export function createDesireOutcomeReviewer(
     options: DesireOutcomeReviewOptions,
   ): Promise<DesireOutcomeReviewResult> {
     if (!options.username.trim()) throw new Error('Desire outcome review requires a username')
-    throwIfAborted(options.signal)
+    throwIfSignalAborted(options.signal, 'Desire outcome review cancelled')
 
     const desires = options.desireId
       ? [await deps.loadDesire(options.desireId, options.username)]
@@ -85,7 +78,7 @@ export function createDesireOutcomeReviewer(
     }
 
     for (const candidate of desires) {
-      throwIfAborted(options.signal)
+      throwIfSignalAborted(options.signal, 'Desire outcome review cancelled')
       const key = `${options.username}:${candidate.id}`
       if (activeReviews.has(key)) {
         result.skipped += 1

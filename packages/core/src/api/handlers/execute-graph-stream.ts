@@ -6,44 +6,17 @@
  */
 
 import type { UnifiedHandler, UnifiedUser } from '../types.js';
-import {
-  errorResponse,
-  forbiddenResponse,
-  streamResponse,
-  unauthorizedResponse,
-} from '../types.js';
+import { errorResponse, forbiddenResponse, streamResponse, unauthorizedResponse } from '../types.js';
 import type { ExecutionEvent } from '../../graph-executor.js';
 import { collectNodeOutputs, extractGraphOutput, listSkippedNodes, namedSse, runGraph } from '../../graph-runtime.js';
 import { hasActiveGraphWorkScope, withGraphWork } from '../../durable-execution/runtime.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { validateSession } from '../../sessions.js';
-import { storageClient } from '../../storage-client.js';
 import { beginTTSUserTurn } from '../../tts/delivery-queue.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 const STREAM_HEARTBEAT_MS = 15_000;
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function safeStreamErrorMessage(error: unknown, fallback: string): string {
   if (isProfileLockedError(error)) return (error as Error).message;
   const err = error as NodeJS.ErrnoException | null | undefined;

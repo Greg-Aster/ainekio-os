@@ -2,10 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { systemPaths } from '../paths.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../encryption.js';
-import { isProfileLockedError } from '../profile-sync.js';
 import { acquireLock } from '../locks.js';
-import { storageClient } from '../storage-client.js';
 import type { QueuedTask } from '../queue/types.js';
 import type {
   EnvironmentBridgeState,
@@ -15,10 +12,7 @@ import type {
   EnvironmentSessionState,
 } from './types.js';
 import { currentEnvironmentPerception, normalizeEnvironmentPerception } from './perception.js';
-import {
-  clearEnvironmentBridgeDiagnosticMedia,
-  evictEnvironmentBridgeDiagnosticSession,
-} from './diagnostics.js';
+import { clearEnvironmentBridgeDiagnosticMedia, evictEnvironmentBridgeDiagnosticSession } from './diagnostics.js';
 
 const STATE_FILE = path.join(systemPaths.run, 'environment-bridge-state.json');
 const BRIDGE_STATE_LOCK_NAME = 'environment-bridge-state';
@@ -105,33 +99,6 @@ export function withBridgeStateLock<T>(operation: () => T): T {
     }
   }
 }
-
-export function getProfileLockReason(username: string): string | null {
-  try {
-    const status = storageClient.status(username);
-    if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-      return status.error;
-    }
-    const resolved = storageClient.resolveProfileRoot(username);
-    if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-      return resolved.error;
-    }
-    if (
-      resolved.success
-      && resolved.profileRoot
-      && isProfileEncrypted(resolved.profileRoot)
-      && !isProfileUnlocked(resolved.profileRoot)
-    ) {
-      return 'Profile is locked. Please unlock with your encryption password.';
-    }
-  } catch (error) {
-    if (isProfileLockedError(error)) {
-      return (error as Error).message;
-    }
-  }
-  return null;
-}
-
 export function commandStatus(task: QueuedTask): EnvironmentCommandWork['status'] {
   if (task.state === 'queued' || task.state === 'waiting') return 'pending';
   if (task.state === 'leased') return 'dispatched';
@@ -395,3 +362,5 @@ export function writeEnvironmentBridgeState(state: EnvironmentBridgeState): Envi
     return cloneBridgeJson(stored);
   });
 }
+
+export { getProfileLockReason } from '../api/profile-lock.js';

@@ -23,21 +23,27 @@ export class ProfileLockedError extends Error {
  * Returns a human-readable lock reason when locked, or null when accessible.
  */
 export function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
+  try {
+    const status = storageClient.status(username);
+    if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
+      return status.error;
+    }
+    const resolved = storageClient.resolveProfileRoot(username);
+    if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
+      return resolved.error;
+    }
+    if (
+      resolved.success
+      && resolved.profileRoot
+      && isProfileEncrypted(resolved.profileRoot)
+      && !isProfileUnlocked(resolved.profileRoot)
+    ) {
+      return 'Profile is locked. Please unlock with your encryption password.';
+    }
+  } catch (error) {
+    if (isProfileLockedError(error)) {
+      return (error as Error).message;
+    }
   }
   return null;
 }

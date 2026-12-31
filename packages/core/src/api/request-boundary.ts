@@ -8,6 +8,30 @@
 export type ExposureMode = 'local' | 'shared';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const FORBIDDEN_PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function hasPrototypePollutionKeys(
+  value: unknown,
+  seen = new WeakSet<object>(),
+): boolean {
+  if (!value || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some(item => hasPrototypePollutionKeys(item, seen));
+  }
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) return true;
+    if (hasPrototypePollutionKeys((value as Record<string, unknown>)[key], seen)) return true;
+  }
+  return false;
+}
 
 export function isMutatingMethod(method: string): boolean {
   return MUTATING_METHODS.has(method.toUpperCase());

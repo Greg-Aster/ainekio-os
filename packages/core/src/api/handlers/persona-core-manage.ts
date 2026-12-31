@@ -11,6 +11,7 @@ import { successResponse } from '../types.js';
 import { audit } from '../../audit.js';
 import { loadPersonaCore, savePersonaCore, type PersonaCore } from '../../identity.js';
 import { reconcilePersonaLearningProvenance } from '../../persona-learning.js';
+import { isPlainObject } from '../request-boundary.js';
 
 const DEFAULT_PERSONA = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -75,13 +76,6 @@ const DEFAULT_PERSONA = {
   notes: "",
   background: ""
 };
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 function isProfileLockedError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /profile is locked|please unlock/i.test(message);

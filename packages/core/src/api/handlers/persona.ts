@@ -15,6 +15,7 @@ import {
   type GoalTier,
 } from '../../identity.js';
 import { reconcilePersonaLearningProvenance } from '../../persona-learning.js';
+import { isPlainObject } from '../request-boundary.js';
 
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const PROTECTED_GOAL_FIELDS = [
@@ -31,13 +32,6 @@ const ALLOWED_GOAL_KEYS = new Set<string>([
   'description',
   ...PROTECTED_GOAL_FIELDS,
 ]);
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 function isProfileLockedError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /profile is locked|please unlock/i.test(message);

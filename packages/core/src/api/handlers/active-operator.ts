@@ -14,15 +14,8 @@ import { getModeController, loadActiveOperatorConfig, updateActiveOperatorConfig
 import { getQueueManager } from '../../queue/index.js';
 import type { AutonomyMode } from '../../queue/types.js';
 import { isRobotAutonomyWorkItem, loadRobotOperatorConfig, readRobotOperatorRuntimeState } from '../../robot-operator.js';
-import {
-  agencyFailure,
-  agencySuccess,
-  getProfileLockReason,
-  mapAgencyHandlerError,
-  rejectUnknownKeys,
-  requireOwnerAgencyAccess,
-  validatePlainObjectBody,
-} from './agency-access.js';
+import { agencyFailure, agencySuccess, mapAgencyHandlerError, rejectUnknownKeys, requireOwnerAgencyAccess, validatePlainObjectBody } from './agency-access.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 const ROBOT_OPERATOR_SERVICE = 'robot-operator';
 const MAX_SEMI_ASSESSMENT_MINUTES = 10_080; // 7 days

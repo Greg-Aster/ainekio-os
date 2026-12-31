@@ -4,6 +4,7 @@ import { audit } from '../../audit.js'
 import type { Desire } from '../../agency/types.js'
 import { callLLMText } from '../../model-router.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js'
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 export interface DesireFeasibilityResult {
   feasible: boolean
@@ -81,21 +82,13 @@ export function parseFeasibilityResponse(response: string): DesireFeasibilityRes
       : {}),
   }
 }
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
-  if (!signal?.aborted) return
-  if (signal.reason instanceof Error) throw signal.reason
-  throw new DOMException('Desire feasibility assessment cancelled', 'AbortError')
-}
-
 async function executeDesireFeasibility(
   inputs: Record<string, unknown>,
   context: NodeExecutionContext,
   properties: Record<string, unknown> = {},
   dependencies: DesireFeasibilityDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Desire feasibility assessment cancelled')
   const desire = inputs.desire as Desire | undefined
   const toolCatalog = typeof inputs.toolCatalog === 'string' ? inputs.toolCatalog.trim() : ''
   if (!desire?.id || !desire.title || !desire.description) {
@@ -145,7 +138,7 @@ Return JSON only:
     cognitiveMode: typeof context.cognitiveMode === 'string' ? context.cognitiveMode : undefined,
     signal,
   })
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Desire feasibility assessment cancelled')
   const result = parseFeasibilityResponse(response)
   audit({
     category: 'agent',

@@ -55,6 +55,7 @@ import { loadGraphForMode } from '../../graph-streaming.js';
 import type { SvelteFlowGraph } from '../../cognitive-graph-schema.js';
 import { getNodeSchema } from '../../nodes/index.js';
 import { loadRobotOperatorConfig } from '../../robot-operator.js';
+import { isPlainObject } from '../request-boundary.js';
 
 /** Project configured nodes through the same resolver used by model calls. */
 export interface WorkflowModelBinding {
@@ -219,11 +220,6 @@ class ModelRegistryReadError extends Error {
     this.name = 'ModelRegistryReadError';
   }
 }
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 function isProfileLockedMessage(message?: string): boolean {
   return Boolean(message && /profile is locked|please unlock/i.test(message));
 }

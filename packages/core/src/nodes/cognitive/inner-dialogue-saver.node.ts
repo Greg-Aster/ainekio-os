@@ -5,29 +5,11 @@
  * Persona Memory. Buffer retention and long-term memory remain independent.
  */
 
-import { getUserContext } from '../../context.js';
 import type { ConversationMessage } from '../../conversation-buffer.js';
 import { captureEventWithDetails, type CaptureResult } from '../../memory.js';
-import {
-  isOperationalStatusInnerEntry,
-  recordInnerThoughtInForegroundMind,
-} from '../../subconscious-governor/foreground-mind.js';
-import { getUser } from '../../users.js';
+import { isOperationalStatusInnerEntry, recordInnerThoughtInForegroundMind } from '../../subconscious-governor/foreground-mind.js';
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
-
-function resolveTargetUsername(context: Record<string, any>): string {
-  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
-  if (fromContext) return fromContext;
-  const fromAls = getUserContext()?.username?.trim() || '';
-  if (fromAls && fromAls !== 'anonymous') return fromAls;
-  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
-  if (userId) {
-    const resolved = getUser(userId)?.username?.trim() || '';
-    if (resolved) return resolved;
-  }
-  return '';
-}
-
+import { resolveTargetUsername } from '../execution-helpers.js';
 const INNER_ROLES = new Set<ConversationMessage['role']>([
   'thought',
   'reflection',

@@ -13,10 +13,10 @@
 
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { validateSession } from '../../sessions.js';
-import { storageClient } from '../../storage-client.js';
+import { getProfileLockReason } from '../profile-lock.js';
+import { isPlainObject, hasPrototypePollutionKeys } from '../request-boundary.js';
 
 export const NO_STORE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   'Cache-Control': 'no-store',
@@ -33,7 +33,6 @@ export const DESIRE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 export const SCRATCHPAD_FILENAME_PATTERN = /^[a-zA-Z0-9._-]+\.json$/;
 export const CURIOSITY_QUESTION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/;
 
-const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const HOST_PATH_PATTERN = /(?:[A-Za-z]:\\[^\s'"]+)|(?:\/(?:home|Users|tmp|var|etc|opt|srv|root|mnt|media|private|proc|sys|dev|usr|bin|lib|run)(?:\/[^\s'",;:)\]]*)*)/g;
 const INTERNAL_ERROR_PATTERN = /\b(?:ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|EMFILE|ENOSPC|EROFS|ECONNREFUSED|SQLITE_[A-Z_]+)\b/;
 
@@ -73,31 +72,6 @@ export function agencyFailure(
     headers: { ...NO_STORE_HEADERS },
   };
 }
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-export function hasPrototypePollutionKeys(
-  value: unknown,
-  seen = new WeakSet<object>(),
-): boolean {
-  if (!value || typeof value !== 'object') return false;
-  if (seen.has(value)) return false;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return value.some(item => hasPrototypePollutionKeys(item, seen));
-  }
-  const record = value as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    if (FORBIDDEN_OBJECT_KEYS.has(key)) return true;
-    if (hasPrototypePollutionKeys(record[key], seen)) return true;
-  }
-  return false;
-}
-
 export function validatePlainObjectBody(
   body: unknown,
   label = 'Request body',
@@ -209,27 +183,6 @@ export function safeStreamErrorMessage(error: unknown, fallback: string): string
   HOST_PATH_PATTERN.lastIndex = 0;
   return sanitizeClientErrorMessage(error.message, fallback);
 }
-
-export function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 export function checkActiveSession(req: UnifiedRequest | undefined): string | null {
   if (!req?.user) return 'Authentication required';
   const hasExplicitSession = req.sessionId !== undefined || req.user.sessionId !== undefined;
@@ -386,3 +339,7 @@ export function mapAgencyHandlerError(
   console.error(`${options.logPrefix ?? '[agency-api]'} Error:`, error);
   return agencyFailure(fallbackMessage, 500, buildData(fallbackMessage));
 }
+
+export { getProfileLockReason } from '../profile-lock.js';
+
+export { isPlainObject, hasPrototypePollutionKeys } from '../request-boundary.js';

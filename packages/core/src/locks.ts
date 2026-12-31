@@ -14,6 +14,15 @@ export interface AcquireLockOptions {
   exitOnSignal?: boolean
 }
 
+export interface WithLockOptions extends AcquireLockOptions {
+  waitMs?: number
+  retryIntervalMs?: number
+}
+
+const DEFAULT_LOCK_WAIT_MS = 2_000
+const DEFAULT_LOCK_RETRY_INTERVAL_MS = 15
+const LOCK_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
+
 /** Shared with memory producers and Coordinator admission during an explicit reset. */
 export function profileMemoryResetLockName(username: string): string {
   if (!username.trim()) throw new Error('Memory reset requires a profile')
@@ -309,6 +318,36 @@ export function acquireLock(name: string, options: AcquireLockOptions = {}): Loc
   }
 
   return { name, path: lockPath, release }
+}
+
+/**
+ * Execute a synchronous critical section under a named file lock, retrying
+ * briefly on contention (`EEXIST`) before rethrowing.
+ */
+export function withLock<T>(
+  name: string,
+  operation: () => T,
+  options: WithLockOptions = {},
+): T {
+  const waitMs = options.waitMs ?? DEFAULT_LOCK_WAIT_MS
+  const retryIntervalMs = options.retryIntervalMs ?? DEFAULT_LOCK_RETRY_INTERVAL_MS
+  const deadline = Date.now() + waitMs
+  while (true) {
+    try {
+      const lock = acquireLock(name, { exitOnSignal: options.exitOnSignal ?? false })
+      try {
+        return operation()
+      } finally {
+        lock.release()
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
+        Atomics.wait(LOCK_SLEEP_BUFFER, 0, 0, retryIntervalMs)
+        continue
+      }
+      throw error
+    }
+  }
 }
 
 export function isLocked(name: string): boolean {

@@ -5,15 +5,10 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { audit, getAgentMonitorSnapshot, startAgentProcess, stopAllAgents } from '../../index.js';
 import { getAgentCatalogService } from '../../agent-catalog.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { ensureQueueSystemStarted } from '../../queue/index.js';
-import { storageClient } from '../../storage-client.js';
-import {
-  clearAgentFailure,
-  isAgentRunning,
-  stopAgent,
-} from '../../agent-monitor-registry.js';
+import { clearAgentFailure, isAgentRunning, stopAgent } from '../../agent-monitor-registry.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 type AgentControlAction = 'restart-core' | 'stop' | 'restart' | 'clear-failure';
 
@@ -34,27 +29,6 @@ interface RunAgentResponse {
 function json(data: Record<string, unknown>, status = 200): UnifiedResponse {
   return { status, data };
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function requireOwnerUnlocked(req: UnifiedRequest, useMessageField = false): UnifiedResponse | null {
   const fail = (status: number, text: string): UnifiedResponse => (
     useMessageField ? json({ success: false, message: text }, status) : json({ success: false, error: text }, status)

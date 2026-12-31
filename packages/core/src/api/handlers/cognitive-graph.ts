@@ -12,28 +12,17 @@
  */
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import {
-  badRequestResponse,
-  errorResponse,
-  forbiddenResponse,
-  notFoundResponse,
-  successResponse,
-  unauthorizedResponse,
-} from '../types.js';
+import { badRequestResponse, errorResponse, forbiddenResponse, notFoundResponse, successResponse, unauthorizedResponse } from '../types.js';
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, promises as fs, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { systemPaths } from '../../paths.js';
 import { audit } from '../../audit.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { clearGraphCache } from '../../graph-streaming.js';
 import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
 import { getNode, materializeNodeProperties } from '../../nodes/index.js';
-import {
-  DEFAULT_GRAPH_SCHEDULER,
-  validateSvelteFlowGraph,
-} from '../../cognitive-graph-schema.js';
+import { DEFAULT_GRAPH_SCHEDULER, validateSvelteFlowGraph } from '../../cognitive-graph-schema.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 const GRAPHS_DIR = path.join(systemPaths.etc, 'cognitive-graphs');
 const CUSTOM_DIR = path.join(GRAPHS_DIR, 'custom');
@@ -50,27 +39,6 @@ class GraphPathContainmentError extends Error {
     this.name = 'GraphPathContainmentError';
   }
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function requireOwnerAccess(req: UnifiedRequest): UnifiedResponse | null {
   if (
     !req?.user?.isAuthenticated

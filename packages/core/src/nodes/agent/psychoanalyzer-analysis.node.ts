@@ -14,6 +14,7 @@ import {
   type PsychoanalyzerConfig,
 } from '../../psychoanalyzer-config.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js'
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 const DEFAULT_INSTRUCTION = `You are the evidence-review stage of a persona learning system.
 
@@ -159,14 +160,6 @@ export interface PsychoanalyzerAnalysisDependencies {
 }
 
 const DEFAULT_DEPENDENCIES: PsychoanalyzerAnalysisDependencies = { callModel: callLLM }
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
-  if (!signal?.aborted) return
-  if (signal.reason instanceof Error) throw signal.reason
-  throw new DOMException('Psychoanalyzer analysis cancelled', 'AbortError')
-}
-
 function learnablePersona(persona: PersonaCore): Record<string, unknown> {
   const source = persona as Record<string, any>
   return {
@@ -239,7 +232,7 @@ export async function executePsychoanalyzerAnalysis(
   properties: Record<string, unknown> = {},
   dependencies: PsychoanalyzerAnalysisDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<{ proposal: PersonaLearningProposal }> {
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Psychoanalyzer analysis cancelled')
   const config: PsychoanalyzerConfig = validatePsychoanalyzerConfig(inputs.config)
   const memories = parseMemories(inputs.memories, config)
   if (!inputs.persona || typeof inputs.persona !== 'object' || Array.isArray(inputs.persona)) {
@@ -281,7 +274,7 @@ export async function executePsychoanalyzerAnalysis(
     signal,
     onProgress: context.emitProgress,
   })
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Psychoanalyzer analysis cancelled')
   return {
     proposal: validatePersonaLearningProposal(
       parseModelJson(response.content),

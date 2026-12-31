@@ -6,11 +6,10 @@
  * dreams or reflections as factual history.
  */
 
-import { getUserContext } from '../../context.js'
 import { loadMemoryContentMode } from '../../memory-content-filter.js'
 import { scanEpisodicMemoryRecords } from '../../memory.js'
-import { getUser } from '../../users.js'
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js'
+import { resolveTargetUsername, throwIfSignalAborted } from '../execution-helpers.js'
 
 export type ReflectionContentMode = 'all' | 'user' | 'agent'
 
@@ -125,13 +124,6 @@ function extractKeywords(memory: Record<string, any>, text: string): string[] {
 
   return [...new Set(words)].slice(0, 24)
 }
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (!signal?.aborted) return
-  if (signal.reason instanceof Error) throw signal.reason
-  throw new DOMException('Reflection memory sampling cancelled', 'AbortError')
-}
-
 function isAbortError(error: unknown): boolean {
   return (error instanceof DOMException && error.name === 'AbortError')
     || (error instanceof Error && error.name === 'AbortError')
@@ -140,20 +132,6 @@ function isAbortError(error: unknown): boolean {
 function isLockedProfileFailure(error: string): boolean {
   return /profile is locked|encrypted episodic memory (?:is unavailable while the profile is locked|key is unavailable)/i.test(error)
 }
-
-function resolveTargetUsername(context: Record<string, any>): string {
-  const fromContext = typeof context.username === 'string' ? context.username.trim() : ''
-  if (fromContext) return fromContext
-  const fromAls = getUserContext()?.username?.trim() || ''
-  if (fromAls && fromAls !== 'anonymous') return fromAls
-  const userId = typeof context.userId === 'string' ? context.userId.trim() : ''
-  if (userId) {
-    const resolved = getUser(userId)?.username?.trim() || ''
-    if (resolved) return resolved
-  }
-  return ''
-}
-
 export function loadReflectionMemoryCandidates(
   username: string,
   mode: ReflectionContentMode,
@@ -164,7 +142,7 @@ export function loadReflectionMemoryCandidates(
   filesConsidered: number
   scanLimited: boolean
 } {
-  throwIfAborted(options.signal)
+  throwIfSignalAborted(options.signal, 'Reflection memory sampling cancelled')
   const candidates: ReflectionMemoryCandidate[] = []
   const failures: Array<{ relativePath: string; error: string }> = []
   let filesConsidered = 0
@@ -173,7 +151,7 @@ export function loadReflectionMemoryCandidates(
     maxFileSizeBytes: options.maxFileSizeBytes,
     newestFirst: true,
   })) {
-    throwIfAborted(options.signal)
+    throwIfSignalAborted(options.signal, 'Reflection memory sampling cancelled')
     filesConsidered += 1
     if (outcome.status === 'failed') {
       failures.push(outcome)
@@ -281,7 +259,7 @@ function numberProperty(
 
 const execute: NodeExecutor = async (_inputs, context, properties) => {
   const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
-  throwIfAborted(signal)
+  throwIfSignalAborted(signal, 'Reflection memory sampling cancelled')
   const username = resolveTargetUsername(context)
   if (!username || username === 'anonymous') {
     return { memories: [], count: 0, ready: false, error: 'No authenticated username' }

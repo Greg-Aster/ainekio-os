@@ -10,6 +10,7 @@ import {
 } from '../../persona/session-manager.js'
 import { callLLM } from '../../model-router.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext, type NodeExecutor } from '../types.js'
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 export interface PersonaInterviewQuestionDependencies {
   callModel: typeof callLLM
@@ -117,14 +118,6 @@ function validateContext(context: NodeExecutionContext): {
 }
 
 const executeInput: NodeExecutor = async (_inputs, context) => validateContext(context)
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
-  if (!signal?.aborted) return
-  if (signal.reason instanceof Error) throw signal.reason
-  throw new DOMException('Persona interview question generation cancelled', 'AbortError')
-}
-
 function normalizedQuestion(prompt: string): string {
   return prompt
     .normalize('NFKC')
@@ -178,7 +171,7 @@ export async function executePersonaInterviewQuestion(
   properties: Record<string, unknown> = {},
   dependencies: PersonaInterviewQuestionDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Persona interview question generation cancelled')
   const config = validateConfig(inputs.config)
   const session = validateSession(inputs.session, config)
   const targetCategory = inputs.targetCategory
@@ -228,7 +221,7 @@ Return JSON only: {"question":"one open-ended question","category":"${typedTarge
     ],
     options: { enableThinking: properties?.enableThinking === true, temperature: 0.7, format: 'json', maxTokens: 512 },
   })
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Persona interview question generation cancelled')
   return parsePersonaInterviewQuestion(
     response.content,
     config.categories,

@@ -42,6 +42,7 @@ import {
   loadPersonaCore,
   savePersonaCore,
 } from '../../identity.js';
+import { isPlainObject } from '../request-boundary.js';
 
 const MERGE_STRATEGIES = new Set<MergeStrategy>(['replace', 'merge', 'append']);
 
@@ -55,13 +56,6 @@ function error(error: string, status = 500, details?: string): UnifiedResponse {
     data: details ? { error, details } : { error },
   };
 }
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 function isProfileLockedError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   return /profile is locked|please unlock/i.test(message);

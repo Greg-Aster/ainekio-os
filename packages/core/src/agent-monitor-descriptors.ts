@@ -1,16 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { acquireLock } from './locks.js';
+import { withLock } from './locks.js';
 import { systemPaths } from './path-builder.js';
-import {
-  getEnvironmentActionSubscriberCount,
-  readEnvironmentBridgeState,
-  resolveBridgeConnectionSettings,
-  setEnvironmentBridgeEnabled,
-  summarizeEnvironmentBridgeState,
-  writeBridgeHostOverrides,
-} from './environment-interface/index.js';
+import { getEnvironmentActionSubscriberCount, readEnvironmentBridgeState, resolveBridgeConnectionSettings, setEnvironmentBridgeEnabled, summarizeEnvironmentBridgeState, writeBridgeHostOverrides } from './environment-interface/index.js';
 import type {
   AgentBootEntry,
   AgentDescriptor,
@@ -20,12 +13,7 @@ import type {
   AgentMonitorConfig,
 } from './agent-monitor-types.js';
 import type { AgentCatalogItem } from './agent-catalog.js';
-import {
-  AGENT_CATALOG_DEFINITIONS,
-  getAgentCatalogDefinition,
-  sourceAgentId,
-  type AgentCatalogDefinition,
-} from './agent-catalog-definitions.js';
+import { AGENT_CATALOG_DEFINITIONS, getAgentCatalogDefinition, sourceAgentId, type AgentCatalogDefinition } from './agent-catalog-definitions.js';
 
 function monitorKind(definition: AgentCatalogDefinition): AgentKind {
   if (definition.id === 'environment-bridge') return 'connection';
@@ -73,7 +61,10 @@ export const ENVIRONMENT_BRIDGE_FIELDS = new Set([
 
 const SERVICE_CONFIG_LOCK = 'service-config';
 const SERVICE_CONFIG_LOCK_WAIT_MS = 2_000;
-const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function withServiceConfigLock<T>(operation: () => T): T {
+  return withLock(SERVICE_CONFIG_LOCK, operation, { waitMs: SERVICE_CONFIG_LOCK_WAIT_MS });
+}
 
 function triggerConfigPath(): string {
   return path.join(systemPaths.root, 'etc', 'agents.json');
@@ -96,27 +87,6 @@ export function readAgentMonitorConfig(): AgentMonitorConfig {
   } catch {}
   return { agents, services };
 }
-
-function withServiceConfigLock<T>(operation: () => T): T {
-  const deadline = Date.now() + SERVICE_CONFIG_LOCK_WAIT_MS;
-  while (true) {
-    try {
-      const lock = acquireLock(SERVICE_CONFIG_LOCK, { exitOnSignal: false });
-      try {
-        return operation();
-      } finally {
-        lock.release();
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
-        Atomics.wait(SLEEP_BUFFER, 0, 0, 15);
-        continue;
-      }
-      throw error;
-    }
-  }
-}
-
 export function writeServiceConfig(config: AgentMonitorConfig): void {
   const serviceConfig = {
     version: '1.0.0',

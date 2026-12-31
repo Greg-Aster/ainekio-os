@@ -2,6 +2,7 @@ import type { ModelRole } from '../../model-roles.js';
 import { reasoningProperty, modelRouterDefinition } from '../llm/model-router.schema.js';
 import { callLLM } from '../../model-router.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext, type NodeExecutor } from '../types.js'
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 export interface ChatMessage {
   role: 'user' | 'assistant'
@@ -267,21 +268,13 @@ export function validatePersonaDraft(value: unknown): PersonaDraft {
 const executeInput: NodeExecutor = async (_inputs, context) => ({
   messages: validateMessages(context.messages),
 })
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
-  if (!signal?.aborted) return
-  if (signal.reason instanceof Error) throw signal.reason
-  throw new DOMException('Persona extraction cancelled', 'AbortError')
-}
-
 export async function executePersonaProfileExtractor(
   inputs: Record<string, unknown>,
   context: NodeExecutionContext,
   properties: Record<string, unknown> = {},
   dependencies: PersonaProfileExtractorDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Persona extraction cancelled')
   const messages = validateMessages(inputs.messages)
   const conversationText = messages.map(message => `${message.role}: ${message.content}`).join('\n\n')
   const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
@@ -299,7 +292,7 @@ export async function executePersonaProfileExtractor(
     ],
     options: { enableThinking: properties?.enableThinking === true, temperature: 0.3, maxTokens: 2_000 },
   })
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Persona extraction cancelled')
   const persona = parsePersonaDraft(response.content)
   return { persona, confidence: persona.confidence }
 }

@@ -11,6 +11,7 @@ import {
   type DesireSource,
 } from '../../agency/types.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js'
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 const DESIRE_SOURCES = new Set<DesireSource>([
   'user_request', 'persona_goal', 'urgent_task', 'task', 'help_ticket', 'memory_pattern',
@@ -84,14 +85,6 @@ const DEFAULT_DEPENDENCIES: DesireGenerationNodeDependencies = { callModel: call
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
-  if (!signal?.aborted) return
-  if (signal.reason instanceof Error) throw signal.reason
-  throw new DOMException('Desire Generator cancelled', 'AbortError')
-}
-
 function parseJson(content: string, label: string): unknown {
   try {
     return JSON.parse(content.trim())
@@ -446,7 +439,7 @@ async function runReinforceStage(
     },
     onProgress: context.emitProgress,
   })
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Desire Generator cancelled')
   if (!response.content) throw new Error('Desire reinforcement model returned no content')
   const evidenceByReference = new Map(evidence.map(item => [item.reference, item]))
   const parsed = parseReinforcementResponse(
@@ -514,7 +507,7 @@ async function runGenerateStage(
     },
     onProgress: context.emitProgress,
   })
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Desire Generator cancelled')
   if (!response.content) throw new Error('Desire generation model returned no content')
   return {
     operation: 'generate',
@@ -529,7 +522,7 @@ export async function executeDesireGeneration(
   properties: Record<string, unknown> = {},
   dependencies: DesireGenerationNodeDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Desire Generator cancelled')
   const operation = inputs.operation
   if (operation !== 'generate' && operation !== 'reinforce' && operation !== 'cycle') {
     throw new Error('Desire Generator received an invalid operation')

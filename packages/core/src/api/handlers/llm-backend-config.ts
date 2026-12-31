@@ -14,15 +14,11 @@ import {
   assertResolvedRemoteHostSafe,
   RemoteHostNotAllowedError,
 } from '../../network-url-guard.js';
+import { isPlainObject } from '../request-boundary.js';
 
 const VALID_BACKENDS = new Set(['ollama', 'llama-cpp', 'remote', 'auto']);
 const VALID_LOCAL_BACKENDS = new Set(['ollama', 'llama-cpp']);
 const VALID_REMOTE_PROVIDERS = new Set(['claude', 'runpod', 'openrouter', 'openai', 'server']);
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 function sanitizeBackendConfigForResponse(config: any) {
   if (!isPlainObject(config)) return config;
   const sanitized: Record<string, unknown> = { ...config };

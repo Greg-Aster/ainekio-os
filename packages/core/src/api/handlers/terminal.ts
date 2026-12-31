@@ -3,50 +3,19 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { UnifiedHandler, UnifiedRequest } from '../types.js'
 import { errorResponse, streamResponse } from '../types.js'
 import { admitBufferEntry } from '../../conversation-buffer.js'
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js'
 import { resolveBigBrotherDelegationModel } from '../../model-resolver.js'
 import { isProfileLockedError } from '../../profile-sync.js'
 import { submitCoordinatorWork } from '../../queue/index.js'
 import { validateSession } from '../../sessions.js'
-import { storageClient } from '../../storage-client.js'
 import { getTerminalState, startTerminalService, terminalCall, terminalRequest } from '../../terminal/client.js'
-import {
-  createTerminalProcessSseStream,
-  listTerminalProcessStreams,
-  parseProcessTailLines,
-  resolveProcessStreamTarget,
-} from '../../terminal/process-streams.js'
+import { createTerminalProcessSseStream, listTerminalProcessStreams, parseProcessTailLines, resolveProcessStreamTarget } from '../../terminal/process-streams.js'
 import { isRemoteTerminalHttpRequest } from '../../terminal/trust-policy.js'
 import { TerminalError, type TerminalEvent, type TerminalSession, type TerminalState } from '../../terminal/types.js'
 import { beginTTSUserTurn } from '../../tts/delivery-queue.js'
 import { audit } from '../../audit.js'
+import { getProfileLockReason } from '../profile-lock.js'
 
 const ERROR_BODY_TIMEOUT_MS = 5_000
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username)
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error
-  }
-  const resolved = storageClient.resolvePath({
-    username,
-    category: 'state',
-    relativePath: 'conversation-buffer-conversation.json',
-  })
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.'
-  }
-  return null
-}
-
 function requireTerminalAccess(req: UnifiedRequest): string {
   if (
     !req?.user

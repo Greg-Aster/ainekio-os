@@ -8,6 +8,7 @@ import {
   projectCuriosityTaskBrief,
   sanitizeCompanionThoughtOutput,
 } from './inner-curiosity-memory-context.js';
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 const DEFAULT_SYSTEM_PROMPT = `You are {{personaName}}, reflecting privately in your own inner thoughts on recent experiences and what is happening around you.{{personaSection}}
 
@@ -42,14 +43,6 @@ export interface InnerCuriosityQuestionDependencies {
 }
 
 const DEFAULT_DEPENDENCIES: InnerCuriosityQuestionDependencies = { callModel: callLLM };
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
-  if (!signal?.aborted) return;
-  if (signal.reason instanceof Error) throw signal.reason;
-  throw new DOMException('Inner Curiosity question generation cancelled', 'AbortError');
-}
-
 function personaName(identity: unknown): string {
   if (!identity || typeof identity !== 'object' || Array.isArray(identity)) {
     throw new Error('Inner Curiosity question generation requires active persona identity');
@@ -101,7 +94,7 @@ export async function executeInnerCuriosityQuestionGenerator(
   properties: Record<string, unknown> = {},
   dependencies: InnerCuriosityQuestionDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity question generation cancelled');
   const memories = Array.isArray(inputs.memories) ? inputs.memories : [];
   const resolvedUsername = typeof context.username === 'string' && context.username.trim()
     ? context.username.trim()
@@ -163,7 +156,7 @@ export async function executeInnerCuriosityQuestionGenerator(
       signal,
       onProgress: context.emitProgress,
     });
-    throwIfAborted(context);
+    throwIfNodeAborted(context, 'Inner Curiosity question generation cancelled');
     const sanitized = sanitizeCompanionThoughtOutput(response.content, response.thinking);
     if (!sanitized.valid) {
       return {
@@ -240,7 +233,7 @@ export async function executeInnerCuriosityQuestionGenerator(
     signal,
     onProgress: context.emitProgress,
   });
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity question generation cancelled');
   const sanitized = sanitizeCompanionThoughtOutput(response.content, response.thinking);
   if (sanitized.emptyRaw) {
     throw new Error('Inner Curiosity question model returned empty content');

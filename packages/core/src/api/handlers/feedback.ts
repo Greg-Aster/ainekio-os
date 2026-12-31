@@ -1,34 +1,12 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { audit } from '../../audit.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { captureEvent } from '../../memory.js';
 import { createHelpTicket } from '../../help-tickets/index.js';
 import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 const validTargetTypes = ['conversation', 'task', 'memory'] as const;
 type FeedbackTargetType = typeof validTargetTypes[number];
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 /**
  * POST /api/feedback
  */

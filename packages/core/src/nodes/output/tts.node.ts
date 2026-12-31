@@ -12,34 +12,15 @@
 
 import { defineNode, type NodeDefinition } from '../types.js';
 import { audit } from '../../audit.js';
-import { getUserContext } from '../../context.js';
-import { getUser } from '../../users.js';
 import { queueTTS, getTTSQueueState, type TTSQueueItem } from '../../tts/delivery-queue.js';
 import { registerLocalTTSUtteranceCorrelation } from '../../tts/local-playback-state.js';
-import {
-  getSpeechOutputSettings,
-  getRobotSpeakerSession,
-  isInnerDialogueSpeechEnabled,
-  normalizeRobotSpeechText,
-  renderRobotSpeech,
-  type RobotSpeechDelivery,
-  type SpeechOutputSettings,
-  type TTSBeatDeliveryReceipt,
-  type TTSOutputDelivery,
-} from '../../tts/robot-speech.js';
-import {
-  getTTSProviderCapabilities,
-  resolveEffectiveTTSProvider,
-  resolveFeatureTTSRoute,
-  type TTSAffectScalars,
-} from '../../tts/interface.js';
+import { getSpeechOutputSettings, getRobotSpeakerSession, isInnerDialogueSpeechEnabled, normalizeRobotSpeechText, renderRobotSpeech, type RobotSpeechDelivery, type SpeechOutputSettings, type TTSBeatDeliveryReceipt, type TTSOutputDelivery } from '../../tts/robot-speech.js';
+import { getTTSProviderCapabilities, resolveEffectiveTTSProvider, resolveFeatureTTSRoute, type TTSAffectScalars } from '../../tts/interface.js';
 import { readForegroundMindState } from '../../subconscious-governor/foreground-mind.js';
 import { resolveEnvironmentSessionId, summarizeEnvironmentBridgeState } from '../../environment-interface/store.js';
-import {
-  emitCoarticulationSignal,
-  type CoarticulatedSpeechBeat,
-} from '../../environment-interface/coarticulation.js';
+import { emitCoarticulationSignal, type CoarticulatedSpeechBeat } from '../../environment-interface/coarticulation.js';
 import type { GraphNodeExecution } from '../../durable-execution/graph-contract.js';
+import { resolveTargetUsername } from '../execution-helpers.js';
 
 export type { TTSBeatDeliveryReceipt, TTSOutputDelivery } from '../../tts/robot-speech.js';
 export type SpeechBeatInput = CoarticulatedSpeechBeat;
@@ -270,20 +251,6 @@ export async function deliverTTSOutput(
 // ============================================================================
 // TTS Node Definition
 // ============================================================================
-
-function resolveTargetUsername(context: Record<string, any>): string {
-  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
-  if (fromContext) return fromContext;
-  const fromAls = getUserContext()?.username?.trim() || '';
-  if (fromAls && fromAls !== 'anonymous') return fromAls;
-  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
-  if (userId) {
-    const resolved = getUser(userId)?.username?.trim() || '';
-    if (resolved) return resolved;
-  }
-  return '';
-}
-
 export const TTSNode: NodeDefinition = defineNode({
   id: 'tts',
   name: 'TTS Output',

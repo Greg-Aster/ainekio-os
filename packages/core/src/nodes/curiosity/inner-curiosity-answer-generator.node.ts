@@ -8,6 +8,7 @@ import {
   sanitizeCompanionThoughtOutput,
 } from './inner-curiosity-memory-context.js';
 import { executeInnerCuriosityMemorySearch } from './inner-curiosity-memory-search.node.js';
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 const DEFAULT_SYSTEM_PROMPT = `You are {{personaName}} thinking quietly to yourself in natural first-person inner monologue. Reflect on your question using the supplied experiences in two to four plain spoken sentences (no markdown headers, HTML tags, or bullet lists), staying honest about uncertainty or missing evidence.`;
 
@@ -28,14 +29,6 @@ export interface InnerCuriosityAnswerDependencies {
 }
 
 const DEFAULT_DEPENDENCIES: InnerCuriosityAnswerDependencies = { callModel: callLLM };
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
-  if (!signal?.aborted) return;
-  if (signal.reason instanceof Error) throw signal.reason;
-  throw new DOMException('Inner Curiosity answer generation cancelled', 'AbortError');
-}
-
 function requiredText(value: unknown, label: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${label} must not be empty`);
   return value.trim();
@@ -63,7 +56,7 @@ export async function executeInnerCuriosityAnswerGenerator(
   properties: Record<string, unknown> = {},
   dependencies: InnerCuriosityAnswerDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity answer generation cancelled');
   const rawQuestion = requiredText(inputs.question, 'Inner Curiosity answer question');
   const personaName = requiredText(inputs.personaName, 'Inner Curiosity answer personaName');
   const questionCheck = sanitizeCompanionThoughtOutput(rawQuestion);
@@ -139,7 +132,7 @@ export async function executeInnerCuriosityAnswerGenerator(
     signal,
     onProgress: context.emitProgress,
   });
-  throwIfAborted(context);
+  throwIfNodeAborted(context, 'Inner Curiosity answer generation cancelled');
   const sanitized = sanitizeCompanionThoughtOutput(response.content, response.thinking);
   if (sanitized.emptyRaw) {
     throw new Error('Inner Curiosity answer model returned empty content');

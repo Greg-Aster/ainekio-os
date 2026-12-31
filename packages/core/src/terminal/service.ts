@@ -22,6 +22,7 @@ import {
   type TerminalEvent,
   type TerminalProvider,
 } from './types.js'
+import { isPlainObject } from '../api/request-boundary.js'
 
 const PROVIDERS = new Set<TerminalProvider>(['claude-code', 'codex', 'gemini', 'qwen-code'])
 const ACCESS_MODES = new Set<TerminalAccess>(['read-only', 'repair'])
@@ -45,13 +46,6 @@ function tokensEqual(provided: string, expected: string): boolean {
   if (a.length !== b.length) return false
   return crypto.timingSafeEqual(a, b)
 }
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const proto = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
-}
-
 function isValidUsername(value: unknown): value is string {
   return typeof value === 'string' && USERNAME_PATTERN.test(value)
 }

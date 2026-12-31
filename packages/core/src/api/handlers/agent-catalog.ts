@@ -1,9 +1,8 @@
 import { getAgentCatalogService } from '../../agent-catalog.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { ensureQueueSystemStarted } from '../../queue/index.js';
-import { storageClient } from '../../storage-client.js';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 function success(data: Record<string, unknown>, status = 200): UnifiedResponse {
   return { status, data: { success: true, ...data } };
@@ -12,27 +11,6 @@ function success(data: Record<string, unknown>, status = 200): UnifiedResponse {
 function failure(error: string, status: number): UnifiedResponse {
   return { status, data: { success: false, error } };
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function requireOwnerUnlocked(req: UnifiedRequest): UnifiedResponse | null {
   if (
     !req?.user?.isAuthenticated

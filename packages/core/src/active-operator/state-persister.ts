@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { acquireLock } from '../locks.js';
+import { withLock } from '../locks.js';
 import { systemPaths } from '../paths.js';
 import type { ActiveOperatorConfig } from './types.js';
 import { DEFAULT_CONFIG } from './types.js';
@@ -19,28 +19,10 @@ export const ACTIVE_OPERATOR_CONFIG_FILE = path.join(systemPaths.run, 'active-op
 
 const CONFIG_LOCK_NAME = 'active-operator-config';
 const CONFIG_LOCK_WAIT_MS = 2_000;
-const LOCK_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 function withConfigLock<T>(operation: () => T): T {
-  const deadline = Date.now() + CONFIG_LOCK_WAIT_MS;
-  while (true) {
-    try {
-      const lock = acquireLock(CONFIG_LOCK_NAME, { exitOnSignal: false });
-      try {
-        return operation();
-      } finally {
-        lock.release();
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
-        Atomics.wait(LOCK_SLEEP_BUFFER, 0, 0, 15);
-        continue;
-      }
-      throw error;
-    }
-  }
+  return withLock(CONFIG_LOCK_NAME, operation, { waitMs: CONFIG_LOCK_WAIT_MS });
 }
-
 function normalizeIsoTimestamp(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();

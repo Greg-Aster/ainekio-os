@@ -6,6 +6,7 @@
 import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js';
 import { audit } from '../../audit.js';
 import { scanEpisodicMemoryRecords } from '../../memory.js';
+import { throwIfSignalAborted } from '../execution-helpers.js';
 
 interface Memory {
   id: string;
@@ -61,11 +62,6 @@ function numberProperty(
   }
   return resolved;
 }
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new DOMException('Dream memory curation cancelled', 'AbortError');
-}
-
 const execute: NodeExecutor = async (_inputs, context, properties) => {
   const username = typeof context.username === 'string' && context.username.trim()
     ? context.username.trim()
@@ -134,7 +130,7 @@ const execute: NodeExecutor = async (_inputs, context, properties) => {
     maxFileSizeBytes,
     newestFirst: true,
   })) {
-    throwIfAborted(signal);
+    throwIfSignalAborted(signal, 'Dream memory curation cancelled');
     filesConsidered += 1;
     if (outcome.status === 'failed') {
       failures.push({ relativePath: outcome.relativePath, error: outcome.error });
@@ -197,7 +193,7 @@ const execute: NodeExecutor = async (_inputs, context, properties) => {
   const curated: Memory[] = [];
   const tempMemories = [...memories];
   while (curated.length < sampleSize && tempMemories.length > 0) {
-    throwIfAborted(signal);
+    throwIfSignalAborted(signal, 'Dream memory curation cancelled');
     const totalWeight = tempMemories.reduce((sum, memory) => sum + memory.weight, 0);
     let random = Math.random() * totalWeight;
     let selectedIndex = tempMemories.length - 1;

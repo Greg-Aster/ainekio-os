@@ -7,34 +7,9 @@
 
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import {
-  getAgentMonitorSnapshot,
-  setAgentVariable,
-} from '../../agent-monitor.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { getAgentMonitorSnapshot, setAgentVariable } from '../../agent-monitor.js';
 import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
+import { getProfileLockReason } from '../profile-lock.js';
 function requireOwnerUnlocked(req: UnifiedRequest): UnifiedResponse | null {
   if (
     !req?.user?.isAuthenticated

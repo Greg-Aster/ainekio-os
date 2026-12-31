@@ -3,6 +3,7 @@ import { reasoningProperty, modelRouterDefinition } from '../llm/model-router.sc
 import { callLLMText } from '../../model-router.js'
 import type { Desire } from '../../agency/types.js'
 import { defineNode, type NodeDefinition, type NodeExecutionContext } from '../types.js'
+import { throwIfNodeAborted } from '../execution-helpers.js';
 
 export interface DesireCheckinEvaluation {
   statusAssessment: string
@@ -74,21 +75,13 @@ export function parseDesireCheckinEvaluation(text: string): DesireCheckinEvaluat
   }
   return validateDesireCheckinEvaluation(parsed)
 }
-
-function throwIfAborted(context: NodeExecutionContext): void {
-  const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined
-  if (!signal?.aborted) return
-  if (signal.reason instanceof Error) throw signal.reason
-  throw new DOMException('Desire check-in cancelled', 'AbortError')
-}
-
 export async function executeDesireCheckinEvaluator(
   inputs: Record<string, unknown>,
   context: NodeExecutionContext,
   properties: Record<string, unknown> = {},
   dependencies: DesireCheckinEvaluatorDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Record<string, unknown>> {
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Desire check-in cancelled')
   const desire = inputs.desire as Desire | undefined
   const memories = Array.isArray(inputs.memories) ? inputs.memories.slice(0, 10) : []
   if (!desire?.id || desire.goalType !== 'long_running') {
@@ -130,7 +123,7 @@ Use only the supplied goal state and memory references. Do not claim work was co
     ],
     options: { enableThinking: properties?.enableThinking === true, temperature: 0.3 },
   })
-  throwIfAborted(context)
+  throwIfNodeAborted(context, 'Desire check-in cancelled')
   const evaluation = parseDesireCheckinEvaluation(response)
   return { evaluation, ...evaluation }
 }

@@ -10,6 +10,7 @@ import { defineNode, type NodeDefinition, type NodeExecutor } from '../types.js'
 import { callLLM } from '../../model-router.js';
 import { extractMemoryContent } from '../../memory-content-filter.js';
 import { renderPromptTemplate } from '../prompt-template.js';
+import { throwIfSignalAborted } from '../execution-helpers.js';
 
 const DEFAULT_SYSTEM_PROMPT = 'You are a memory curator. Extract structured metadata from memory content.';
 
@@ -82,11 +83,6 @@ function mergeValues(existing: unknown, additions: string[]): string[] {
   const base = Array.isArray(existing) ? existing.filter(value => typeof value === 'string') : [];
   return normalizedValues([...base, ...additions], 'values');
 }
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new DOMException('Organizer enrichment cancelled', 'AbortError');
-}
-
 export async function enrichOrganizerMemory(
   memory: Record<string, any>,
   context: Record<string, any>,
@@ -135,7 +131,7 @@ export async function enrichOrganizerMemory(
   }
 
   const signal = (context.abortSignal ?? context.signal) as AbortSignal | undefined;
-  throwIfAborted(signal);
+  throwIfSignalAborted(signal, 'Organizer enrichment cancelled');
   const prompt = renderPromptTemplate(promptTemplate, { content: memoryContent, memory });
   const response = await call({
     role,
@@ -156,7 +152,7 @@ export async function enrichOrganizerMemory(
     },
     keepAlive: 0,
   });
-  throwIfAborted(signal);
+  throwIfSignalAborted(signal, 'Organizer enrichment cancelled');
 
   const analysis = parseOrganizerAnalysis(response.content);
   const reprocess = context.organizerReprocess === true;

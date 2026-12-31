@@ -6,13 +6,9 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
 import { ProviderInputError, type ProviderMessage } from '../../providers/types.js';
+import { isPlainObject } from '../request-boundary.js';
 
 const VALID_MESSAGE_ROLES = new Set(['system', 'user', 'assistant', 'tool']);
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 // Dynamic imports for LLM functions
 let callProvider: any;
 let getBackendStatus: any;

@@ -6,16 +6,7 @@ import {
   type UnifiedResponse,
 } from '../types.js';
 import { isLoopbackHost, parseOriginHost } from '../request-boundary.js';
-import {
-  NO_STORE_HEADERS,
-  getProfileLockReason,
-  hasPrototypePollutionKeys,
-  isLockedStorageError,
-  isPlainObject,
-  requireOwnerAgencyAccess,
-  safeStreamErrorMessage,
-  sanitizeClientErrorMessage,
-} from './agency-access.js';
+import { NO_STORE_HEADERS, hasPrototypePollutionKeys, isLockedStorageError, isPlainObject, requireOwnerAgencyAccess, safeStreamErrorMessage, sanitizeClientErrorMessage } from './agency-access.js';
 import {
   dispatchEnvironmentActions,
   dispatchEnvironmentVisualReads,
@@ -71,6 +62,7 @@ import { getQueueManager } from '../../queue/index.js';
 import { getQueueSystem } from '../../queue/queue-system.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
 import { storageClient } from '../../storage-client.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 const STREAM_HEARTBEAT_MS = 15_000;
 const BRIDGE_TOKEN_ENV = 'MH_ENVIRONMENT_BRIDGE_TOKEN';

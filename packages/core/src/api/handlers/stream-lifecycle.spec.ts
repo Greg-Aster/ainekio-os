@@ -7,18 +7,34 @@ import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 
+function extractNamedStatements(file: string, names: string[]): string[] {
+  const ast = ts.createSourceFile(file, fs.readFileSync(new URL(file, import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
+  return ast.statements
+    .filter(node =>
+      (ts.isFunctionDeclaration(node) && names.includes(node.name!.text)) ||
+      (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => names.includes(d.name.getText(ast)))))
+    .map(node => node.getText(ast).replace(/^export /, ''));
+}
+
 // Execute the real owner functions with isolated IO; no coordinator, models or robot starts.
 function load(file: string, names: string[], globals: Record<string, unknown>) {
-  const ast = ts.createSourceFile(file, fs.readFileSync(new URL(file, import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-  const statements = ast.statements.filter(node =>
-    (ts.isFunctionDeclaration(node) && names.includes(node.name!.text)) ||
-    (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => names.includes(d.name.getText(ast)))));
-  const code = statements.map(node => node.getText(ast).replace(/^export /, '')).join('\n');
+  const extracted = extractNamedStatements(file, names);
+  if (names.includes('getProfileLockReason') && !extracted.some(stmt => /\bfunction\s+getProfileLockReason\b/.test(stmt))) {
+    extracted.push(...extractNamedStatements('../profile-lock.ts', ['getProfileLockReason']));
+  }
+  const code = extracted.join('\n');
   const controller = new EventEmitter();
   const defaultWatch = (...args: any[]) => (globals.watch as any)?.(...args) ?? Object.assign(new EventEmitter(), { close() {} });
   const context = vm.createContext({ console: { log() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
     getModeController: () => controller,
-    getQueueManager: () => ({ addEventListener() {}, removeEventListener() {}, getTask: () => undefined }),
+    getQueueManager: () => ({
+      addEventListener() {},
+      removeEventListener() {},
+      getTask: () => undefined,
+      acquireInteractiveLease: async () => ({ task: {}, attachExecution() {}, release() {} }),
+    }),
+    hasActiveGraphWorkScope: () => false,
+    withGraphWork: (_task: unknown, _attach: unknown, fn: () => unknown) => fn(),
     fs: { existsSync: () => true, watch: defaultWatch },
     watch: defaultWatch,
     dirname: path.dirname, basename: path.basename,

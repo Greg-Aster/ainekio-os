@@ -4,29 +4,9 @@
  * the Environment Bridge.
  */
 
-import { getUserContext } from '../../context.js';
-import { getBufferPathForUser, admitBufferEntry, resolveBufferUsername } from '../../conversation-buffer.js';
-import { getUser } from '../../users.js';
+import { getBufferPathForUser, admitBufferEntry } from '../../conversation-buffer.js';
 import { defineNode, type NodeExecutor } from '../types.js';
-
-function resolveNodeBufferUsername(context: Record<string, any>): string {
-  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
-  if (fromContext) {
-    if (fromContext === 'anonymous') return 'anonymous';
-    return resolveBufferUsername(fromContext);
-  }
-  const fromAls = getUserContext()?.username?.trim() || '';
-  if (fromAls && fromAls !== 'anonymous') {
-    return resolveBufferUsername(fromAls);
-  }
-  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
-  if (userId) {
-    const resolved = getUser(userId)?.username?.trim() || '';
-    if (resolved) return resolved;
-  }
-  return '';
-}
-
+import { resolveNodeBufferUsername } from '../execution-helpers.js';
 function resolveTimestamp(
   record: RobotBridgeRecord & { timestamp?: unknown },
   context: Record<string, any>,

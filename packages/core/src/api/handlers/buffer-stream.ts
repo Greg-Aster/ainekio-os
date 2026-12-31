@@ -1,20 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedHandler } from '../types.js';
-import {
-  badRequestResponse,
-  errorResponse,
-  forbiddenResponse,
-  streamResponse,
-  unauthorizedResponse,
-} from '../types.js';
+import { badRequestResponse, errorResponse, forbiddenResponse, streamResponse, unauthorizedResponse } from '../types.js';
 import { getBufferNotificationPath, getBufferPathForUser, loadBufferForUser, type ConversationBuffer } from '../../conversation-buffer.js';
 import { openExecutionStore } from '../../durable-execution/storage.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { eventBus } from '../../infrastructure/event-bus/client.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { validateSession } from '../../sessions.js';
 import { storageClient } from '../../storage-client.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 type BufferMode = 'conversation' | 'inner' | 'system' | 'robot' | 'terminal';
 
@@ -111,22 +105,6 @@ function isBufferMode(value: string): value is BufferMode {
 function sse(data: Record<string, unknown>): string {
   return `data: ${JSON.stringify(data)}\n\n`;
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (resolved.success && resolved.profileRoot && isProfileEncrypted(resolved.profileRoot) && !isProfileUnlocked(resolved.profileRoot)) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 export const handleBufferStream: UnifiedHandler = async (req) => {
   if (!req.user.isAuthenticated) {
     return unauthorizedResponse('Not authenticated. Please refresh the page and log in.');

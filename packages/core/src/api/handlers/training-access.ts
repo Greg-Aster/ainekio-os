@@ -9,16 +9,15 @@
 
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { validateSession } from '../../sessions.js';
-import { storageClient } from '../../storage-client.js';
+import { getProfileLockReason } from '../profile-lock.js';
+import { isPlainObject, hasPrototypePollutionKeys } from '../request-boundary.js';
 
 export const NO_STORE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   'Cache-Control': 'no-store',
 });
 
-const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const HOST_PATH_PATTERN = /(?:[A-Za-z]:\\[^\s'"]+)|(?:\/(?:home|Users|tmp|var|etc|opt|srv|root|mnt|media|private|proc|sys|dev|usr|bin|lib|run)(?:\/[^\s'",;:)\]]*)*)/g;
 
 export interface RequireOwnerTrainingAccessOptions {
@@ -51,31 +50,6 @@ export function trainingFailure(
     headers: { ...NO_STORE_HEADERS },
   };
 }
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-export function hasPrototypePollutionKeys(
-  value: unknown,
-  seen = new WeakSet<object>(),
-): boolean {
-  if (!value || typeof value !== 'object') return false;
-  if (seen.has(value)) return false;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return value.some(item => hasPrototypePollutionKeys(item, seen));
-  }
-  const record = value as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    if (FORBIDDEN_OBJECT_KEYS.has(key)) return true;
-    if (hasPrototypePollutionKeys(record[key], seen)) return true;
-  }
-  return false;
-}
-
 export function sanitizeClientErrorMessage(message: string, fallback: string): string {
   const cleaned = message
     .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
@@ -88,27 +62,6 @@ export function sanitizeClientErrorMessage(message: string, fallback: string): s
   if (!cleaned) return fallback;
   return cleaned;
 }
-
-export function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 export function checkOwnerTrainingSession(
   req: UnifiedRequest | undefined,
 ): string | null {
@@ -202,3 +155,7 @@ export function mapTrainingHandlerError(
     options.data ? { ...options.data, error: fallbackMessage } : undefined,
   );
 }
+
+export { getProfileLockReason } from '../profile-lock.js';
+
+export { isPlainObject, hasPrototypePollutionKeys } from '../request-boundary.js';

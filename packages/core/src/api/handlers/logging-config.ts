@@ -1,9 +1,8 @@
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { readLoggingConfig, updateLoggingConfig, type LoggingConfig } from '../../logger.js';
 import { isProfileLockedError } from '../../profile-sync.js';
-import { storageClient } from '../../storage-client.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 type LogLevel = LoggingConfig['level'];
 
@@ -15,27 +14,6 @@ const MAX_RETENTION_DAYS = 3650;
 function isLogLevel(value: unknown): value is LogLevel {
   return typeof value === 'string' && VALID_LOG_LEVELS.has(value as LogLevel);
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function requireOwnerUnlocked(req: UnifiedRequest): UnifiedResponse | null {
   if (
     !req?.user?.isAuthenticated

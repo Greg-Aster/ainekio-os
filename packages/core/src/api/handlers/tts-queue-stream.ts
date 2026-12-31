@@ -1,39 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedHandler, UnifiedRequest } from '../types.js';
-import {
-  badRequestResponse,
-  errorResponse,
-  forbiddenResponse,
-  streamResponse,
-  successResponse,
-  unauthorizedResponse,
-} from '../types.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
+import { badRequestResponse, errorResponse, forbiddenResponse, streamResponse, successResponse, unauthorizedResponse } from '../types.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { validateSession } from '../../sessions.js';
 import { systemPaths } from '../../path-builder.js';
 import { storageClient } from '../../storage-client.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
 import type { QueueEventListener } from '../../queue/types.js';
-import {
-  isSupportedTTSProvider,
-  resolveEffectiveTTSProvider,
-  type TTSDialogueMode,
-  type TTSProvider,
-} from '../../tts/interface.js';
-import {
-  claimNextTTS,
-  getTTSNotificationPath,
-  getTTSQueueState,
-  peekTTSQueue,
-  interruptTTSQueue,
-  TTS_DELIVERY_LEASE_MS,
-  updateTTSDelivery,
-  type TTSDeliveryAction,
-  type TTSInterruptionReason,
-} from '../../tts/delivery-queue.js';
+import { isSupportedTTSProvider, resolveEffectiveTTSProvider, type TTSDialogueMode, type TTSProvider } from '../../tts/interface.js';
+import { claimNextTTS, getTTSNotificationPath, getTTSQueueState, peekTTSQueue, interruptTTSQueue, TTS_DELIVERY_LEASE_MS, updateTTSDelivery, type TTSDeliveryAction, type TTSInterruptionReason } from '../../tts/delivery-queue.js';
 import { reportLocalTTSPlaybackState } from '../../tts/local-playback-state.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 const HEARTBEAT_MS = 15_000;
 const VALID_CONSUMER_ID = /^[a-zA-Z0-9._:-]{1,128}$/;
@@ -108,22 +86,6 @@ function resolveConfiguredItemProvider(
 function data(type: string, payload: Record<string, unknown>): string {
   return `data: ${JSON.stringify({ type, ...payload })}\n\n`;
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (resolved.success && resolved.profileRoot && isProfileEncrypted(resolved.profileRoot) && !isProfileUnlocked(resolved.profileRoot)) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function validateQueueRequestAccess(req: UnifiedRequest) {
   if (!req?.user?.isAuthenticated) {
     return unauthorizedResponse('Authentication required');

@@ -2,14 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { audit } from '../audit.js';
-import { acquireLock } from '../locks.js';
+import { withLock } from '../locks.js';
 import { systemPaths } from '../path-builder.js';
-import {
-  agentHandlerId,
-  defaultAgentLifecycle,
-  type AgentLifecycleClass,
-  type TriggerStartupPolicy,
-} from './agent-work-catalog.js';
+import { agentHandlerId, defaultAgentLifecycle, type AgentLifecycleClass, type TriggerStartupPolicy } from './agent-work-catalog.js';
 import type { AutonomyMode, Priority, WorkResource } from './types.js';
 
 export type TriggerType = 'interval' | 'time-of-day' | 'event' | 'activity' | 'manual';
@@ -78,7 +73,10 @@ const RESOURCE_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const COORDINATOR_PATH_PATTERN = /^coordinator:[a-z0-9._-]+$/;
 const TRIGGER_CONFIG_LOCK = 'trigger-config';
 const TRIGGER_CONFIG_LOCK_WAIT_MS = 2_000;
-const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function withTriggerConfigLock<T>(operation: () => T): T {
+  return withLock(TRIGGER_CONFIG_LOCK, operation, { waitMs: TRIGGER_CONFIG_LOCK_WAIT_MS });
+}
 
 const AGENT_CONFIG_FIELDS = new Set([
   'id',
@@ -144,27 +142,6 @@ const ALLOWED_CONDITION_FIELDS = new Set(['requiresSleepMode']);
 function isPlainObject(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
-
-function withTriggerConfigLock<T>(operation: () => T): T {
-  const deadline = Date.now() + TRIGGER_CONFIG_LOCK_WAIT_MS;
-  while (true) {
-    try {
-      const lock = acquireLock(TRIGGER_CONFIG_LOCK, { exitOnSignal: false });
-      try {
-        return operation();
-      } finally {
-        lock.release();
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
-        Atomics.wait(SLEEP_BUFFER, 0, 0, 15);
-        continue;
-      }
-      throw error;
-    }
-  }
-}
-
 function defaultTimezone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 }

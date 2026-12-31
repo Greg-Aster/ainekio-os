@@ -17,6 +17,7 @@ import {
   completeOnboarding,
   type OnboardingState,
 } from '../../onboarding.js';
+import { isPlainObject } from '../request-boundary.js';
 
 const MAX_INBOX_FILENAME_LENGTH = 200;
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
@@ -58,11 +59,6 @@ function requireOnboardingUser(req: UnifiedRequest): UnifiedResponse | null {
   }
   return null;
 }
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 function validateOnboardingUpdates(raw: unknown): { ok: true; value: Partial<OnboardingState> } | { ok: false; error: string } {
   if (!isPlainObject(raw)) {
     return { ok: false, error: 'Invalid request body. Expected { updates: Partial<OnboardingState> }' };

@@ -15,23 +15,8 @@
  *   - isMultiTurn: Whether this is a follow-up message
  */
 
-import { getUserContext } from '../../context.js';
-import { getUser } from '../../users.js';
 import { defineNode, type NodeDefinition } from '../types.js';
-
-function resolveTargetUsername(context: Record<string, any>): string {
-  const fromContext = typeof context.username === 'string' ? context.username.trim() : '';
-  if (fromContext) return fromContext;
-  const fromAls = getUserContext()?.username?.trim() || '';
-  if (fromAls && fromAls !== 'anonymous') return fromAls;
-  const userId = typeof context.userId === 'string' ? context.userId.trim() : '';
-  if (userId) {
-    const resolved = getUser(userId)?.username?.trim() || '';
-    if (resolved) return resolved;
-  }
-  return '';
-}
-
+import { resolveTargetUsername } from '../execution-helpers.js';
 export const CardInputNode: NodeDefinition = defineNode({
   id: 'card_input',
   name: 'Card Input',

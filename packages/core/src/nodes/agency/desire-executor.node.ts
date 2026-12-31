@@ -39,6 +39,7 @@ import { callLLM } from '../../model-router.js';
 import { assertAgencyOwner, loadConfig as loadAgencyConfig } from '../../agency/config.js';
 import { loadTrustLevel, type TrustLevel } from '../../skills.js';
 import { renderPromptTemplate } from '../prompt-template.js';
+import { throwIfSignalAborted } from '../execution-helpers.js';
 
 const DEFAULT_TASK_PROMPT_TEMPLATE = `You are executing a task for MetaHuman OS Agency system.
 
@@ -83,14 +84,6 @@ function buildTaskPrompt(step: PlanStep, desire: Desire, taskPromptTemplate = DE
 }
 
 const TERMINAL_PROVIDERS = new Set<TerminalProvider>(['claude-code', 'codex', 'gemini', 'qwen-code']);
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (!signal?.aborted) return;
-  throw signal.reason instanceof Error
-    ? signal.reason
-    : new DOMException('Desire execution cancelled', 'AbortError');
-}
-
 function isTerminalProvider(value: unknown): value is TerminalProvider {
   return typeof value === 'string' && TERMINAL_PROVIDERS.has(value as TerminalProvider);
 }
@@ -165,7 +158,7 @@ export async function executeStep(
     ...DEFAULT_STEP_DEPENDENCIES,
     ...dependencies,
   };
-  throwIfAborted(signal);
+  throwIfSignalAborted(signal, 'Desire execution cancelled');
   const ownerUsername = deps.assertOwner(username, 'Desire step execution');
   const prompt = buildTaskPrompt(step, desire, taskPromptTemplate);
 
@@ -194,7 +187,7 @@ export async function executeStep(
         messages: [{ role: 'user', content: prompt }],
         signal,
       });
-      throwIfAborted(signal);
+      throwIfSignalAborted(signal, 'Desire execution cancelled');
       return {
         success: true,
         result: {
@@ -317,7 +310,7 @@ export async function executeStep(
         stepOrder: step.order,
       },
     }, signal);
-    throwIfAborted(signal);
+    throwIfSignalAborted(signal, 'Desire execution cancelled');
 
     if (!result.success) {
       console.log(`[desire-executor] ❌ Execution failed: ${result.error}`);

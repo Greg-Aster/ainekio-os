@@ -26,6 +26,7 @@ import {
   type TrainingProcessName,
 } from './training-process.js'
 import { getUserByUsername } from './users.js'
+import { isPlainObject } from './api/request-boundary.js'
 
 export type TrainingMethod = 'local-lora' | 'remote-lora' | 'fine-tune'
 export type { TrainingTarget } from './training-schema.js'
@@ -50,13 +51,6 @@ const REVIEWED_DATASET_REVIEW_KEYS = new Set(['reviewedAt', 'reviewer', 'purpose
 const CONTROL_CHARS_PATTERN = /[\x00-\x1f\x7f]/
 const BASE_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:\/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$/
 const BASE_MODEL_REVISION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const proto = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
-}
-
 function findDisallowedKey(record: Record<string, unknown>, allowed: Set<string>): string | null {
   for (const key of Object.getOwnPropertyNames(record)) {
     if (PROTOTYPE_KEYS.has(key) || !allowed.has(key)) {

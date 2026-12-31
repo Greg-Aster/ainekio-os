@@ -13,6 +13,7 @@ import { audit } from '../../audit.js';
 import { isBackendId } from '../../escalation-constants.js';
 import { warmEscalationBackend } from '../../escalation-backend.js';
 import { loadToolExecutorConfig } from '../../tool-executor-config.js';
+import { isPlainObject } from '../request-boundary.js';
 
 const DEFAULT_CONFIG = {
   enabled: false,
@@ -27,11 +28,6 @@ const DEFAULT_CONFIG = {
 };
 
 const ALLOWED_REASONING_EFFORTS = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
 /**
  * GET /api/big-brother-config - Retrieve Big Brother mode configuration (owner only)
  */

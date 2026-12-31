@@ -29,13 +29,10 @@ import {
   type TrainingRun,
 } from '../../training-process.js';
 import type { TrainingCandidateSummary, TrainingCleanupReceipt } from '../../training-schema.js';
-import {
-  getProfileLockReason,
-  requireOwnerTrainingAccess,
-  trainingFailure,
-} from './training-access.js';
+import { requireOwnerTrainingAccess, trainingFailure } from './training-access.js';
 import { sanitizeTrainingCandidateSummary } from './training-history.js';
 import { readTrainingAuditLogsForUser, TRAINING_AUDIT_EVENT_PATTERN } from './training-logs.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 export const TRAINING_STREAM_HEARTBEAT_MS = 15_000;
 export const TRAINING_STREAM_DEBOUNCE_MS = 250;

@@ -1,14 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { acquireLock } from './locks.js';
+import { withLock } from './locks.js';
 import { systemPaths } from './path-builder.js';
 import type { AgentFailureEntry } from './agent-monitor-types.js';
 
 const LOG_PREFIX = '[agent-monitor-registry]';
 const REGISTRY_LOCK_NAME = 'agent-monitor-registry';
 const REGISTRY_LOCK_WAIT_MS = 2_000;
-const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function withRegistryLock<T>(operation: () => T): T {
+  return withLock(REGISTRY_LOCK_NAME, operation, { waitMs: REGISTRY_LOCK_WAIT_MS });
+}
 
 export interface AgentRegistry {
   [agentName: string]: {
@@ -31,31 +34,6 @@ interface LinuxProcInfo {
 
 const getRegistryPath = () => path.join(systemPaths.logs, 'agents', 'running.json');
 const getFailureRegistryPath = () => path.join(systemPaths.logs, 'agents', 'failures.json');
-
-function sleepSync(ms: number): void {
-  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
-}
-
-function withRegistryLock<T>(operation: () => T): T {
-  const deadline = Date.now() + REGISTRY_LOCK_WAIT_MS;
-  while (true) {
-    try {
-      const lock = acquireLock(REGISTRY_LOCK_NAME, { exitOnSignal: false });
-      try {
-        return operation();
-      } finally {
-        lock.release();
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
-        sleepSync(15);
-        continue;
-      }
-      throw error;
-    }
-  }
-}
-
 function ensureRegistryDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const stat = fs.lstatSync(dir);

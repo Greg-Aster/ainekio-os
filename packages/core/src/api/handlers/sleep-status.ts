@@ -9,7 +9,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { UnifiedRequest, UnifiedResponse } from '../types.js';
 import { successResponse } from '../types.js';
-import { isProfileEncrypted, isProfileUnlocked } from '../../encryption.js';
 import { isProfileLockedError } from '../../profile-sync.js';
 import { createDefaultSleepConfig, normalizeSleepConfig, type SleepConfig } from '../../sleep-config.js';
 import { storageClient } from '../../storage-client.js';
@@ -17,6 +16,7 @@ import { systemPaths } from '../../path-builder.js';
 import { readSleepRuntimeState, type SleepSessionRuntime } from '../../sleep-runtime.js';
 import { SLEEP_WORKFLOW_STAGES } from '../../queue/sleep-workflow.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
+import { getProfileLockReason } from '../profile-lock.js';
 
 type SleepState = 'awake' | 'sleeping' | 'dreaming';
 
@@ -25,32 +25,6 @@ function determineState(session?: SleepSessionRuntime): SleepState {
   if (session) return 'sleeping';
   return 'awake';
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolvePath({
-    username,
-    category: 'config',
-    subcategory: 'etc',
-    relativePath: 'sleep.json',
-  });
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function readSleepConfigReadOnly(username?: string): SleepConfig {
   if (username && username !== 'system') {
     const lockReason = getProfileLockReason(username);

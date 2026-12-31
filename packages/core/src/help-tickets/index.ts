@@ -8,7 +8,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { ENCRYPTED_EXTENSION, isProfileEncrypted, isProfileUnlocked } from '../encryption.js';
+import { ENCRYPTED_EXTENSION } from '../encryption.js';
 import { isProfileLockedError } from '../profile-sync.js';
 import { storageClient } from '../storage-client.js';
 import { generateId } from '../paths.js';
@@ -23,6 +23,7 @@ import type {
   HelpTicketTriggerResult,
   SystemErrorEvidence,
 } from './types.js';
+import { getProfileLockReason } from '../api/profile-lock.js';
 
 export * from './types.js';
 
@@ -65,27 +66,6 @@ function ticketStorageRequest(username: string, relativePath?: string) {
     ...(relativePath ? { relativePath } : {}),
   };
 }
-
-function getProfileLockReason(username: string): string | null {
-  const status = storageClient.status(username);
-  if (!status.available && status.error && isProfileLockedError(new Error(status.error))) {
-    return status.error;
-  }
-  const resolved = storageClient.resolveProfileRoot(username);
-  if (!resolved.success && resolved.error && isProfileLockedError(new Error(resolved.error))) {
-    return resolved.error;
-  }
-  if (
-    resolved.success
-    && resolved.profileRoot
-    && isProfileEncrypted(resolved.profileRoot)
-    && !isProfileUnlocked(resolved.profileRoot)
-  ) {
-    return 'Profile is locked. Please unlock with your encryption password.';
-  }
-  return null;
-}
-
 function setBoundedFileCache(
   entry: CachedTicketDir,
   filename: string,

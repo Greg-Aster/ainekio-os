@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { acquireLock } from '../locks.js';
+import { withLock } from '../locks.js';
 import { systemPaths } from '../paths.js';
 
 export const DEFAULT_LOCAL_BRIDGE_ADAPTER_URL = 'ws://127.0.0.1:8790/environment';
@@ -10,7 +10,10 @@ export const DEFAULT_BRIDGE_MDNS_SERVICE = '_ainekio._tcp';
 
 const BRIDGE_CONFIG_LOCK = 'bridge-connection-config';
 const BRIDGE_CONFIG_LOCK_WAIT_MS = 2_000;
-const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function withBridgeConfigLock<T>(operation: () => T): T {
+  return withLock(BRIDGE_CONFIG_LOCK, operation, { waitMs: BRIDGE_CONFIG_LOCK_WAIT_MS });
+}
 const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 
 export interface BridgeHostOverrides {
@@ -151,27 +154,6 @@ export function parseAdditionalBridgeEndpoints(
 export function bridgeHostOverridesPath(rootDir = systemPaths.root): string {
   return path.join(rootDir, 'etc', 'environment-bridge.json');
 }
-
-function withBridgeConfigLock<T>(operation: () => T): T {
-  const deadline = Date.now() + BRIDGE_CONFIG_LOCK_WAIT_MS;
-  while (true) {
-    try {
-      const lock = acquireLock(BRIDGE_CONFIG_LOCK, { exitOnSignal: false });
-      try {
-        return operation();
-      } finally {
-        lock.release();
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && Date.now() < deadline) {
-        Atomics.wait(SLEEP_BUFFER, 0, 0, 15);
-        continue;
-      }
-      throw error;
-    }
-  }
-}
-
 export function readBridgeHostOverrides(rootDir = systemPaths.root): BridgeHostOverrides {
   const filePath = bridgeHostOverridesPath(rootDir);
   if (!fs.existsSync(filePath)) return {};
