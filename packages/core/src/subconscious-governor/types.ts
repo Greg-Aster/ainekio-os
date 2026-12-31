@@ -107,6 +107,22 @@ export type GoalObjectiveTokenKind =
   | 'active_objective'
   | 'parked_objective';
 
+export interface ForegroundHumanPresenceState {
+  personName: string;
+  relationship: 'owner' | 'known' | 'unknown';
+  currentlyVisible: boolean;
+  lastSeenAt?: string | null;
+  lastHeardAt?: string | null;
+  secondsSinceLastSeen?: number | null;
+  secondsSinceLastHeard?: number | null;
+  egocentricBearingDeg?: number | null;
+  worldDirectionDeg?: number | null;
+  rangeMeters?: number | null;
+  unansweredAutonomousCount: number;
+  lastAutonomousSpeechAt?: string | null;
+  secondsSinceLastAutonomousSpeech?: number | null;
+}
+
 export type StreamMemorySourceKind =
   | 'human_turn'
   | 'assistant_turn'
@@ -400,6 +416,7 @@ export interface ForegroundMindState {
   } | null;
   environmentContext?: ForegroundEnvironmentContext | null;
   recentShortTermOutcomes?: ForegroundShortTermGoalOutcome[];
+  humanPresence?: ForegroundHumanPresenceState | null;
   affect: HomeostaticAffectState;
   activeFacet: string;
 }
@@ -480,6 +497,9 @@ export interface SubconsciousSituationPacket {
   recentDaydreamSummary: string | null;
   parkedObjective: ForegroundMindState['parkedObjectiveSummary'];
   environmentContext?: ForegroundEnvironmentContext | null;
+  humanPresence?: ForegroundHumanPresenceState | null;
+  bodyStance?: string | null;
+  lastMoveReceipt?: string | null;
 }
 
 /**

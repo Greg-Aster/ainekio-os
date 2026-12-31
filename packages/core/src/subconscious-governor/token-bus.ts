@@ -20,19 +20,10 @@ import { openExecutionStore } from '../durable-execution/storage.js';
 import type { ExecutionStore } from '../durable-execution/store.js';
 import type { ExecutionObjective } from '../durable-execution/types.js';
 import { ENCRYPTED_EXTENSION } from '../encryption.js';
-import {
-  currentEnvironmentPerception,
-  type EnvironmentPerception,
-} from '../environment-interface/perception.js';
-import {
-  getEnvironmentPerception,
-  getLatestEnvironmentObservation,
-} from '../environment-interface/store.js';
+import { currentEnvironmentPerception, type EnvironmentPerception } from '../environment-interface/perception.js';
+import { getEnvironmentPerception, getLatestEnvironmentObservation } from '../environment-interface/store.js';
 import { readFactualQuietHours } from '../environment-interface/tool-loop.js';
-import type {
-  EnvironmentNormalizedBox,
-  EnvironmentObservation,
-} from '../environment-interface/types.js';
+import type { EnvironmentNormalizedBox, EnvironmentObservation } from '../environment-interface/types.js';
 import { getActiveFacet, loadPersonaCore, type PersonaCore } from '../identity.js';
 import { eventBus } from '../infrastructure/event-bus/client.js';
 import type { RobotAutonomyActivityRecord } from '../nodes/robot-operator/autonomy-activity-history.node.js';
@@ -47,39 +38,129 @@ import { isImplausibleCompanionAffordanceLabel } from '../types/environment.js';
 import { peekTTSQueue } from '../tts/delivery-queue.js';
 import { getUserByUsername } from '../users.js';
 import {
-  DEFAULT_SOCIAL_GREETING_COOLDOWN_MS,
-  ENVIRONMENT_TRANSITION_WINDOW_MS,
-  type EmbodiedExecutionScope,
-  isOperationalStatusInnerEntry,
-  isPersonGreetedRecently,
-  matchesEmbodiedScope,
-  readForegroundMindState,
-  resolveExecutionEmbodiedScope,
-  resolveObservationRobotId,
+  DEFAULT_SOCIAL_GREETING_COOLDOWN_MS, ENVIRONMENT_TRANSITION_WINDOW_MS, type EmbodiedExecutionScope,
+  isOperationalStatusInnerEntry, isPersonGreetedRecently, matchesEmbodiedScope,
+  readForegroundMindState, resolveExecutionEmbodiedScope, resolveObservationRobotId,
 } from './foreground-mind.js';
+import { cosineSimilarityFloat32, getSemanticEmbeddingSync } from './semantic-cache.js';
 import {
-  cosineSimilarityFloat32,
-  getSemanticEmbeddingSync,
-} from './semantic-cache.js';
-import {
-  BODY_COMPUTE_SCALAR_DIM,
-  GOAL_OBJECTIVE_SCALAR_DIM,
-  MAX_GOAL_DESIRE_OBJECTIVES,
-  MAX_SCENE_ENTITIES,
-  MAX_STREAM_MEMORY_TOKENS,
-  PERSONA_AFFECT_SCALAR_DIM,
-  SCENE_ENTITY_SCALAR_DIM,
-  STREAM_MEMORY_SCALAR_DIM,
-  SUBCONSCIOUS_CONTRACT_VERSION,
-  type BodyAndComputeToken,
-  type ForegroundMindState,
-  type GoalDesireObjectiveToken,
-  type PersonaAffectToken,
-  type SceneEntityToken,
-  type StateTokenSet,
-  type StreamMemorySourceKind,
-  type StreamMemoryToken,
+  BODY_COMPUTE_SCALAR_DIM, GOAL_OBJECTIVE_SCALAR_DIM, MAX_GOAL_DESIRE_OBJECTIVES,
+  MAX_SCENE_ENTITIES, MAX_STREAM_MEMORY_TOKENS, PERSONA_AFFECT_SCALAR_DIM,
+  SCENE_ENTITY_SCALAR_DIM, STREAM_MEMORY_SCALAR_DIM, SUBCONSCIOUS_CONTRACT_VERSION,
+  type BodyAndComputeToken, type ForegroundHumanPresenceState, type ForegroundMindState,
+  type GoalDesireObjectiveToken, type PersonaAffectToken, type SceneEntityToken,
+  type StateTokenSet, type StreamMemorySourceKind, type StreamMemoryToken,
 } from './types.js';
+
+function extractObservationCompassHeadingDeg(obs?: EnvironmentObservation | null): number | null {
+  if (!obs?.state || typeof obs.state !== 'object') return null;
+  const st = obs.state as Record<string, unknown>;
+  const sc = st.spatialCuriosity && typeof st.spatialCuriosity === 'object' ? (st.spatialCuriosity as Record<string, unknown>) : null;
+  if (typeof sc?.headingDeg === 'number' && Number.isFinite(sc.headingDeg)) return ((sc.headingDeg % 360) + 360) % 360;
+  const imu = st.imu && typeof st.imu === 'object' ? (st.imu as Record<string, unknown>) : null;
+  const rawYaw = imu?.yawDeg ?? imu?.yaw_deg ?? imu?.yaw;
+  return typeof rawYaw === 'number' && Number.isFinite(rawYaw) ? ((rawYaw % 360) + 360) % 360 : null;
+}
+
+function wrapSignedPresenceAngle(deg: number): number {
+  let d = deg % 360;
+  if (d > 180) d -= 360;
+  if (d <= -180) d += 360;
+  return Object.is(d, -0) ? 0 : d;
+}
+
+function isAutoAssistantMsg(msg: { role?: string; meta?: Record<string, unknown> }): boolean {
+  if ((msg.role || '').toLowerCase() !== 'assistant' || !msg.meta || typeof msg.meta !== 'object') return false;
+  const m = msg.meta;
+  return Boolean(
+    m.origin === 'autonomy' || m.autonomy === true || m.source === 'autonomy' || m.source === 'parallel-reflex'
+    || m.type === 'curiosity' || m.isCuriosityQuestion === true
+    || m.dialogueSource === 'robot-autonomy-controller' || m.dialogueSource === 'curiosity',
+  );
+}
+
+/**
+ * Computes pure factual human sighting/speech recency (raw elapsed seconds),
+ * IMU-yaw-compensated last-seen egocentric bearing (when observed in session),
+ * and raw unanswered autonomous utterance count since the last human turn.
+ */
+export function deriveHumanPresenceState(params: {
+  username: string; personaHumanName?: string | null; foregroundMind: ForegroundMindState;
+  sceneEntities?: readonly SceneEntityToken[]; observation?: EnvironmentObservation | null;
+  conversationMessages?: ReadonlyArray<{ role: string; content: string; timestamp?: number; meta?: Record<string, unknown> }>;
+  nowMs?: number;
+}): ForegroundHumanPresenceState | null {
+  const nowMs = params.nowMs ?? Date.now();
+  const currentHeadingDeg = extractObservationCompassHeadingDeg(params.observation);
+  const conv = params.conversationMessages !== undefined
+    ? params.conversationMessages
+    : (params.username && params.username !== 'anonymous'
+        ? (() => { try { return loadBufferForUser(params.username, 'conversation').messages; } catch { return []; } })()
+        : []);
+  let latestUserMs: number | null = null;
+  let latestUserSpeaker = '';
+  for (const m of conv) {
+    if ((m.role || '').toLowerCase() !== 'user' || !m.content?.trim()) continue;
+    const ts = parseTsMs(m.timestamp);
+    if (ts !== null && (latestUserMs === null || ts > latestUserMs)) {
+      latestUserMs = ts;
+      const spk = typeof m.meta?.speaker === 'string' ? m.meta.speaker.trim() : '';
+      if (spk && spk.toLowerCase() !== 'user' && spk.toLowerCase() !== 'anonymous') latestUserSpeaker = spk;
+    }
+  }
+  let unansweredCount = 0;
+  let latestAutoSpeechMs: number | null = null;
+  for (const m of conv) {
+    if (!m.content?.trim() || !isAutoAssistantMsg(m)) continue;
+    const ts = parseTsMs(m.timestamp);
+    if (ts !== null && (latestUserMs === null || ts > latestUserMs)) {
+      unansweredCount += 1;
+      if (latestAutoSpeechMs === null || ts > latestAutoSpeechMs) latestAutoSpeechMs = ts;
+    }
+  }
+  const visiblePeople = (params.sceneEntities ?? []).filter(e => (e.scalars[0] ?? 0) >= 0.5 || Boolean(e.personName));
+  const visiblePrimary = visiblePeople.find(e => e.relationship === 'owner')
+    ?? visiblePeople.find(e => e.relationship === 'known') ?? visiblePeople[0] ?? null;
+  const priorPresence = params.foregroundMind.humanPresence ?? null;
+  const newestEncounter = Object.values(params.foregroundMind.recentEncounters ?? {})
+    .slice().sort((a, b) => (parseTsMs(b.lastSeenAt) ?? 0) - (parseTsMs(a.lastSeenAt) ?? 0))[0] ?? null;
+  const fallbackName = (params.personaHumanName ?? '').trim() || latestUserSpeaker || priorPresence?.personName
+    || newestEncounter?.personName || (params.username && params.username !== 'anonymous' ? params.username.trim() : '');
+  const lastHeardMs = parseTsMs(latestUserMs !== null ? new Date(latestUserMs).toISOString() : (priorPresence?.lastHeardAt ?? null));
+  const secondsSinceLastHeard = lastHeardMs !== null ? Math.max(0, Math.round((nowMs - lastHeardMs) / 1000)) : null;
+  const unansweredAutonomousCount = conv.length > 0 ? unansweredCount : (priorPresence?.unansweredAutonomousCount ?? 0);
+  const effectiveAutoMs = latestAutoSpeechMs ?? parseTsMs(priorPresence?.lastAutonomousSpeechAt);
+  const secondsSinceLastAutonomousSpeech = effectiveAutoMs !== null ? Math.max(0, Math.round((nowMs - effectiveAutoMs) / 1000)) : null;
+  if (visiblePrimary) {
+    const egocentricBearingDeg = Number(wrapSignedPresenceAngle(visiblePrimary.bearingDeg).toFixed(1));
+    const worldDirectionDeg = currentHeadingDeg !== null
+      ? Number((((currentHeadingDeg + egocentricBearingDeg) % 360 + 360) % 360).toFixed(1)) : (priorPresence?.worldDirectionDeg ?? null);
+    return {
+      personName: visiblePrimary.personName?.trim() || fallbackName || 'person', relationship: visiblePrimary.relationship ?? 'known',
+      currentlyVisible: true, lastSeenAt: new Date(nowMs).toISOString(), secondsSinceLastSeen: 0,
+      ...(lastHeardMs !== null ? { lastHeardAt: new Date(lastHeardMs).toISOString(), secondsSinceLastHeard: secondsSinceLastHeard! } : {}),
+      egocentricBearingDeg, ...(worldDirectionDeg !== null ? { worldDirectionDeg } : {}), rangeMeters: visiblePrimary.rangeMeters,
+      unansweredAutonomousCount,
+      ...(effectiveAutoMs !== null ? { lastAutonomousSpeechAt: new Date(effectiveAutoMs).toISOString(), secondsSinceLastAutonomousSpeech: secondsSinceLastAutonomousSpeech! } : {}),
+    };
+  }
+  const lastSeenMs = parseTsMs(priorPresence?.lastSeenAt ?? newestEncounter?.lastSeenAt ?? null);
+  if (lastSeenMs === null && lastHeardMs === null && unansweredAutonomousCount === 0) return null;
+  const secondsSinceLastSeen = lastSeenMs !== null ? Math.max(0, Math.round((nowMs - lastSeenMs) / 1000)) : null;
+  const worldDirectionDeg = priorPresence?.worldDirectionDeg ?? null;
+  let egocentricBearingDeg = priorPresence?.egocentricBearingDeg ?? (newestEncounter ? Number(wrapSignedPresenceAngle(newestEncounter.bearingDeg).toFixed(1)) : null);
+  if (worldDirectionDeg !== null && currentHeadingDeg !== null) egocentricBearingDeg = Number(wrapSignedPresenceAngle(worldDirectionDeg - currentHeadingDeg).toFixed(1));
+  return {
+    personName: fallbackName || 'person', relationship: priorPresence?.relationship ?? newestEncounter?.relationship ?? 'owner',
+    currentlyVisible: false,
+    ...(lastSeenMs !== null ? { lastSeenAt: new Date(lastSeenMs).toISOString(), secondsSinceLastSeen: secondsSinceLastSeen! } : {}),
+    ...(lastHeardMs !== null ? { lastHeardAt: new Date(lastHeardMs).toISOString(), secondsSinceLastHeard: secondsSinceLastHeard! } : {}),
+    ...(egocentricBearingDeg !== null ? { egocentricBearingDeg } : {}), ...(worldDirectionDeg !== null ? { worldDirectionDeg } : {}),
+    rangeMeters: priorPresence?.rangeMeters ?? newestEncounter?.rangeMeters ?? null,
+    unansweredAutonomousCount,
+    ...(effectiveAutoMs !== null ? { lastAutonomousSpeechAt: new Date(effectiveAutoMs).toISOString(), secondsSinceLastAutonomousSpeech: secondsSinceLastAutonomousSpeech! } : {}),
+  };
+}
 
 const CAMERA_HFOV_DEG = 62;
 const JUST_APPEARED_WINDOW_MS = 2_500;
@@ -90,53 +171,21 @@ const STREAM_WORKING_MEMORY_MAX_AGE_MS = 2 * 3_600_000;
 const COMPANION_STATE_TTL_MS = 2_000;
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-interface EntityTrackHistory {
-  bearingDeg: number;
-  rangeM: number | null;
-  firstSeenMs: number;
-  lastSeenMs: number;
-}
-
-interface SessionBusRuntimeState {
-  tickIndex: number;
-  lastTickAtMs: number;
-  tracks: Map<string, EntityTrackHistory>;
-}
-
+interface EntityTrackHistory { bearingDeg: number; rangeM: number | null; firstSeenMs: number; lastSeenMs: number; }
+interface SessionBusRuntimeState { tickIndex: number; lastTickAtMs: number; tracks: Map<string, EntityTrackHistory>; }
 interface CachedDesiresEntry {
-  wallFetchedAtMs: number;
-  simNowMs: number;
-  foldersDirPath: string | null;
-  foldersStatSig: string | null;
-  manifestSigs: Array<{ path: string; sig: string }>;
-  desires: Desire[];
+  wallFetchedAtMs: number; simNowMs: number; foldersDirPath: string | null;
+  foldersStatSig: string | null; manifestSigs: Array<{ path: string; sig: string }>; desires: Desire[];
 }
-
 interface CachedPersonaHintsEntry {
-  wallFetchedAtMs: number;
-  simNowMs: number;
-  persona: PersonaCore | null;
-  activeFacet: string;
-  baseOwnerHints: string[];
-  baseKnownHints: string[];
-  sleepConfig: SleepConfig | null;
-  quietHoursActive: boolean;
-  configuredMode: AutonomyMode;
+  wallFetchedAtMs: number; simNowMs: number; persona: PersonaCore | null; activeFacet: string;
+  baseOwnerHints: string[]; baseKnownHints: string[]; sleepConfig: SleepConfig | null;
+  quietHoursActive: boolean; configuredMode: AutonomyMode;
 }
-
-interface ScopedParkedGoal {
-  goal: ExecutionObjective;
-  scope: EmbodiedExecutionScope;
-}
-
+interface ScopedParkedGoal { goal: ExecutionObjective; scope: EmbodiedExecutionScope; }
 interface CachedProjectedTasksEntry {
-  wallFetchedAtMs: number;
-  simNowMs: number;
-  dbPath: string | null;
-  dbStatSig: string | null;
-  walStatSig: string | null;
-  currentTask: ExecutionObjective | null;
-  parkedGoals: ScopedParkedGoal[];
+  wallFetchedAtMs: number; simNowMs: number; dbPath: string | null; dbStatSig: string | null;
+  walStatSig: string | null; currentTask: ExecutionObjective | null; parkedGoals: ScopedParkedGoal[];
 }
 
 interface CachedBuffersEntry {
@@ -1665,6 +1714,7 @@ interface RawStreamItem {
   timestampMs: number;
   importance?: number;
   hasDesireSeed?: boolean;
+  unansweredAutonomousBid?: boolean;
 }
 
 function assembleStreamMemoryTokens(params: {
@@ -1715,6 +1765,7 @@ function assembleStreamMemoryTokens(params: {
         importance: 0.85,
       });
     } else if (role === 'assistant') {
+      const isAuto = isAutoAssistantMsg(msg);
       recordCandidate({
         id: typeof msg.meta?.idempotencyKey === 'string' ? msg.meta.idempotencyKey : `conv-asst-${idx}-${tsMs}`,
         sourceKind: 'assistant_turn',
@@ -1722,6 +1773,7 @@ function assembleStreamMemoryTokens(params: {
         text: msg.content,
         timestampMs: tsMs,
         importance: 0.7,
+        unansweredAutonomousBid: isAuto,
       });
     } else if (role === 'robot' || role === 'system') {
       recordCandidate({
@@ -1888,11 +1940,13 @@ function assembleStreamMemoryTokens(params: {
     },
   ];
 
-  // Identify latest human turn index for `unanswered_flag`
+  // Identify latest human turn index & timestamp for `unanswered_flag`
   let latestHumanItemId: string | null = null;
+  let latestHumanItemTs = -Infinity;
   for (let i = finalItems.length - 1; i >= 0; i -= 1) {
     if (finalItems[i]!.sourceKind === 'human_turn') {
       latestHumanItemId = finalItems[i]!.id;
+      latestHumanItemTs = finalItems[i]!.timestampMs;
       break;
     }
   }
@@ -1938,7 +1992,10 @@ function assembleStreamMemoryTokens(params: {
       ?? (item.sourceKind === 'overnight_dream' || item.sourceKind === 'daydream' ? 0.72 : 0.65),
     );
 
-    scalars[14] = params.openUserRequest && item.id === latestHumanItemId ? 1 : 0;
+    scalars[14] = (params.openUserRequest && item.id === latestHumanItemId)
+      || (item.sourceKind === 'assistant_turn' && item.unansweredAutonomousBid === true && item.timestampMs > latestHumanItemTs)
+      ? 1
+      : 0;
 
     let vividness = 0;
     if (item.sourceKind === 'overnight_dream') {
@@ -2463,126 +2520,57 @@ export async function assembleStateTokenSet(
 
   // 6. Assemble Token Group 1: SceneEntityTokens
   const sceneEntities = assembleSceneEntityTokens({
-    username,
-    nowMs,
-    bodyConnected: bodyConn.connected,
-    observation,
-    explicitPerception: params.perception,
-    sessionId,
-    persona,
-    cachedIdentityHints: params.persona === undefined ? cachedPersonaBundle : null,
-    foregroundMind,
-    runtimeState,
-    greetingCooldownMs: params.greetingCooldownMs ?? DEFAULT_SOCIAL_GREETING_COOLDOWN_MS,
-    triggerEmbeddingWarm,
+    username, nowMs, bodyConnected: bodyConn.connected, observation, explicitPerception: params.perception,
+    sessionId, persona, cachedIdentityHints: params.persona === undefined ? cachedPersonaBundle : null,
+    foregroundMind, runtimeState, greetingCooldownMs: params.greetingCooldownMs ?? DEFAULT_SOCIAL_GREETING_COOLDOWN_MS, triggerEmbeddingWarm,
   });
 
   // 7. Assemble Token Group 2: BodyAndComputeToken
   const bodyAndCompute = assembleBodyAndComputeToken({
-    username,
-    sessionId,
-    connected: bodyConn.connected,
-    observation,
-    currentTask,
-    queueItems,
-    activity: params.activity ?? [],
-    secSinceHumanSpeech,
-    openUserRequest,
-    speakingAloudOverride: params.speakingAloud,
-    dtSeconds,
-    nowMs,
-    lastEscalationAtMs: params.lastEscalationAtMs,
+    username, sessionId, connected: bodyConn.connected, observation, currentTask, queueItems,
+    activity: params.activity ?? [], secSinceHumanSpeech, openUserRequest, speakingAloudOverride: params.speakingAloud,
+    dtSeconds, nowMs, lastEscalationAtMs: params.lastEscalationAtMs,
   });
 
   // 8. Scope ForegroundMindState to current `(sessionId, robotId)` and require a live ExecutionStore parked goal
   const hasAuthoritativeExecutionStore = username !== 'anonymous' && params.store !== null;
-  const fgParkedBackedByStore = !hasAuthoritativeExecutionStore
-    || parkedGoals.some(
-      goal =>
-        goal.executionId === foregroundMind.parkedObjectiveSummary?.executionId
-        || goal.objectiveId === foregroundMind.parkedObjectiveSummary?.objectiveId,
-    );
-  const fgParkedInScope = foregroundMind.parkedObjectiveSummary
-    && fgParkedBackedByStore
-    && matchesEmbodiedScope(
-      {
-        sessionId: foregroundMind.parkedObjectiveSummary.sessionId ?? null,
-        robotId: foregroundMind.parkedObjectiveSummary.robotId ?? null,
-      },
-      currentScope,
-    )
-    ? foregroundMind.parkedObjectiveSummary
-    : null;
+  const fgParkedBackedByStore = !hasAuthoritativeExecutionStore || parkedGoals.some(
+    goal => goal.executionId === foregroundMind.parkedObjectiveSummary?.executionId || goal.objectiveId === foregroundMind.parkedObjectiveSummary?.objectiveId,
+  );
+  const fgParkedInScope = foregroundMind.parkedObjectiveSummary && fgParkedBackedByStore
+    && matchesEmbodiedScope({ sessionId: foregroundMind.parkedObjectiveSummary.sessionId ?? null, robotId: foregroundMind.parkedObjectiveSummary.robotId ?? null }, currentScope)
+    ? foregroundMind.parkedObjectiveSummary : null;
   const fgOutcomesInScope = (foregroundMind.recentShortTermOutcomes ?? []).filter(item =>
     matchesEmbodiedScope({ sessionId: item.sessionId, robotId: item.robotId }, currentScope),
   );
   const scopedForegroundMind: ForegroundMindState = (
-    fgParkedInScope === foregroundMind.parkedObjectiveSummary
-    && fgOutcomesInScope.length === (foregroundMind.recentShortTermOutcomes?.length ?? 0)
-  )
-    ? foregroundMind
-    : {
-        ...foregroundMind,
-        parkedObjectiveSummary: fgParkedInScope,
-        recentShortTermOutcomes: fgOutcomesInScope,
-      };
+    fgParkedInScope === foregroundMind.parkedObjectiveSummary && fgOutcomesInScope.length === (foregroundMind.recentShortTermOutcomes?.length ?? 0)
+  ) ? foregroundMind : { ...foregroundMind, parkedObjectiveSummary: fgParkedInScope, recentShortTermOutcomes: fgOutcomesInScope };
 
   // Assemble Token Group 5: StreamMemoryTokens (computed before Group 4 so `cue_resonance_prior` sees newest stream memories!)
   const personaName = persona?.identity?.name?.trim() || 'MetaHuman';
   const streamMemories = assembleStreamMemoryTokens({
-    username,
-    personaName,
-    foregroundMind: scopedForegroundMind,
-    conversationMessages: convMessages,
-    innerMessages,
-    openUserRequest,
-    nowMs,
-    triggerEmbeddingWarm,
+    username, personaName, foregroundMind: scopedForegroundMind, conversationMessages: convMessages,
+    innerMessages, openUserRequest, nowMs, triggerEmbeddingWarm,
   });
 
   // 9. Assemble Token Group 4: GoalDesireObjectiveTokens (with `cue_resonance_prior` against SceneEntityTokens + StreamMemoryTokens!)
   const goalsDesiresObjectives = assembleGoalDesireObjectiveTokens({
-    username,
-    persona,
-    desires,
-    currentTask,
-    parkedGoals,
-    foregroundMind: scopedForegroundMind,
-    sceneEntities,
-    streamMemories,
-    bodyConnected: bodyConn.connected,
-    openUserRequest,
-    nowMs,
-    triggerEmbeddingWarm,
+    username, persona, desires, currentTask, parkedGoals, foregroundMind: scopedForegroundMind,
+    sceneEntities, streamMemories, bodyConnected: bodyConn.connected, openUserRequest, nowMs, triggerEmbeddingWarm,
   });
 
   // 10. Assemble Token Group 3: PersonaAffectToken
   const hasParkedObjective = parkedGoals.length > 0 || fgParkedInScope !== null;
   const ownerPresent = sceneEntities.some(e => e.relationship === 'owner');
   const personaAffect = assemblePersonaAffectToken({
-    username,
-    persona,
-    activeFacet,
-    foregroundMind,
-    mode: effectiveMode,
-    sleepConfig: cachedPersonaBundle.sleepConfig,
-    quietHoursActive: cachedPersonaBundle.quietHoursActive,
-    hasParkedObjective,
-    ownerPresent,
-    bodyConnected: bodyConn.connected,
-    nowMs,
-    timeZone,
-    triggerEmbeddingWarm,
+    username, persona, activeFacet, foregroundMind: scopedForegroundMind,
+    mode: effectiveMode, sleepConfig: cachedPersonaBundle.sleepConfig, quietHoursActive: cachedPersonaBundle.quietHoursActive,
+    hasParkedObjective, ownerPresent, bodyConnected: bodyConn.connected, nowMs, timeZone, triggerEmbeddingWarm,
   });
 
   return {
-    contractVersion: SUBCONSCIOUS_CONTRACT_VERSION,
-    observedAt: new Date(nowMs).toISOString(),
-    tickIndex,
-    sceneEntities,
-    bodyAndCompute,
-    personaAffect,
-    goalsDesiresObjectives,
-    streamMemories,
+    contractVersion: SUBCONSCIOUS_CONTRACT_VERSION, observedAt: new Date(nowMs).toISOString(), tickIndex,
+    sceneEntities, bodyAndCompute, personaAffect, goalsDesiresObjectives, streamMemories,
   };
 }

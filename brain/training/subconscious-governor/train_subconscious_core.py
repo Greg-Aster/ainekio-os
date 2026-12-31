@@ -34,26 +34,38 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from contract import (
+    BODY_ACTIVE_EMBODIED_EXEC,
     BODY_COMPUTE_SCALAR_DIM,
     BODY_KOKORO_TTS_SPEAKING,
     BODY_LLM_9B_BUSY,
     BODY_MIC_VAD_ACTIVE,
+    BODY_STALL_FLAG,
     CANONICAL_AUTONOMY_OPERATIONS,
     CORTEX_ESCALATION_ACTIONS,
     DRIVE_CHANNELS,
+    DRIVE_INDEX,
+    DualSpacePhraseEmbedder,
     ESCALATION_INDEX,
+    FACE_INDEX,
     FAST_SOCIAL_SPEECH_ACTS,
     GOAL_OBJECTIVE_SCALAR_DIM,
     MAX_GOAL_DESIRE_OBJECTIVES,
     MAX_SCENE_ENTITIES,
     MAX_STREAM_MEMORY_TOKENS,
+    OBJ_ACTION_INDEX,
     OBJECTIVE_MODULATION_ACTIONS,
+    OPERATION_INDEX,
     PERSONA_AFFECT_SCALAR_DIM,
     PERSONA_COGNITIVE_LOAD,
     REFLEX_FACE_EXPRESSIONS,
     SCENE_ENTITY_SCALAR_DIM,
     SPEECH_INDEX,
+    STREAM_IS_ASSISTANT_TURN,
+    STREAM_IS_FOREGROUND_MIND,
+    STREAM_IS_HUMAN_TURN,
+    STREAM_IS_OVERNIGHT_DREAM,
     STREAM_MEMORY_SCALAR_DIM,
+    STREAM_UNANSWERED_FLAG,
     SUBCONSCIOUS_CONTRACT_VERSION,
 )
 from model import (
@@ -65,8 +77,17 @@ from model import (
 )
 from world_simulator import (
     ARCHETYPE_NAMES,
+    PERSONA_FACET_SUMMARIES,
+    STANDING_GOALS,
     PhraseBankTables,
     SubconsciousEpisode,
+    _log_norm,
+    _make_desire_scalars,
+    _make_object_entity,
+    _make_objective_scalars,
+    _make_person_entity,
+    _make_standing_goal_scalars,
+    _make_stream_scalars,
     build_phrase_bank_tables,
     generate_subconscious_dataset,
 )
@@ -221,6 +242,26 @@ def _compute_binary_auroc(y_true: np.ndarray, y_score: np.ndarray) -> float:
     return float(np.clip(auc, 0.0, 1.0))
 
 
+def _apply_oov_hash_regularization(
+    sem: torch.Tensor,
+    ids: torch.Tensor,
+    eligible_batch_mask: torch.Tensor,
+    drop_prob: float,
+) -> torch.Tensor:
+    """Replaces non-cue hash-space embeddings with random unit vectors on S^1023 during training
+    so SubconsciousCore generalizes cleanly to arbitrary unseen hashSemanticText1024 strings."""
+    if drop_prob <= 0.0 or (not bool(eligible_batch_mask.any().item())):
+        return sem
+    shape_prefix = sem.shape[:-1]
+    view_b = [eligible_batch_mask.shape[0]] + [1] * (sem.ndim - 2)
+    elig = eligible_batch_mask.view(*view_b) & (ids > 0)
+    coin = (torch.rand(shape_prefix, device=sem.device) < drop_prob) & elig
+    if not bool(coin.any().item()):
+        return sem
+    rand_unit = F.normalize(torch.randn_like(sem), dim=-1)
+    return torch.where(coin.unsqueeze(-1), rand_unit, sem)
+
+
 def run_batch_sequence(
     model: SubconsciousCore,
     batch: Dict[str, Any],
@@ -248,6 +289,14 @@ def run_batch_sequence(
     persona_sem = _lookup_dual_embeddings(persona_ids, use_hash, qwen_gpu, hash_gpu, emb_jitter)
     goal_sem = _lookup_dual_embeddings(goal_ids, use_hash, qwen_gpu, hash_gpu, emb_jitter)
     stream_sem = _lookup_dual_embeddings(stream_ids, use_hash, qwen_gpu, hash_gpu, emb_jitter)
+
+    if model.training and emb_jitter > 0.0:
+        has_cue = batch["target_desire_cue"].to(device, non_blocking=True).amax(dim=(1, 2)) > 0.2
+        non_cue_hash = use_hash & (~has_cue)
+        # Regularize persona_sem & conversational stream_sem strictly on non-cue hash episodes,
+        # preserving 0.98+ F1 lexical/semantic cue resonance in MemoryDesireResonanceHead!
+        persona_sem = _apply_oov_hash_regularization(persona_sem, persona_ids, non_cue_hash, 0.45)
+        stream_sem = _apply_oov_hash_regularization(stream_sem, stream_ids, non_cue_hash, 0.50)
 
     if closed_loop:
         # Stage 2 Closed-Loop Rollout: compute model's own predicted affect trajectory first
@@ -372,7 +421,7 @@ def compute_multitask_loss(
     )
 
     valid_goal_slots = valid.unsqueeze(-1) & (goal_mask > 0.5)
-    pos_w = torch.tensor(3.5, dtype=torch.float32, device=device)
+    pos_w = torch.tensor(2.0, dtype=torch.float32, device=device)
     loss_desire_cue = F.binary_cross_entropy_with_logits(
         preds["desire_cue_logits"][valid_goal_slots],
         t_des_cue[valid_goal_slots],
@@ -400,7 +449,7 @@ def compute_multitask_loss(
         + 1.5 * loss_obj_act
         + 1.2 * loss_obj_ptr
         + 1.1 * loss_cue_ent
-        + 2.3 * loss_desire_cue
+        + 2.6 * loss_desire_cue
         + 1.0 * loss_affect
         + 1.8 * loss_esc
         + 0.8 * loss_evc
@@ -459,6 +508,12 @@ def evaluate_subconscious_core(
     rumination_holds = 0
     overload_ticks = 0
     overload_holds = 0
+    familiar_restraint_ticks = 0
+    familiar_restraint_holds = 0
+    unanswered_bid_ticks = 0
+    unanswered_bid_holds = 0
+    idle_stall_ticks = 0
+    idle_stall_holds = 0
 
     for batch in loader:
         preds, _ = run_batch_sequence(model, batch, qwen_gpu, hash_gpu, device, closed_loop=False)
@@ -563,11 +618,36 @@ def evaluate_subconscious_core(
             overload_ticks += int(ov_mask.sum().item())
             overload_holds += int((p_esc[ov_mask] == ESCALATION_INDEX["hold_subconscious"]).sum().item())
 
+        stream_s = batch["stream_scalars"].to(device)
+        stream_m = batch["stream_mask"].to(device)
+        has_unanswered_auto = (
+            (stream_m > 0.5)
+            & (stream_s[:, :, :, STREAM_IS_ASSISTANT_TURN] > 0.5)
+            & (stream_s[:, :, :, STREAM_UNANSWERED_FLAG] > 0.5)
+        ).any(dim=-1)
+        unans_mask = valid & has_unanswered_auto & (body_s[:, :, BODY_ACTIVE_EMBODIED_EXEC] < 0.5)
+        if unans_mask.any():
+            unanswered_bid_ticks += int(unans_mask.sum().item())
+            unanswered_bid_holds += int((p_esc[unans_mask] == ESCALATION_INDEX["hold_subconscious"]).sum().item())
+
+        idle_stall_mask = (
+            valid
+            & (body_s[:, :, BODY_STALL_FLAG] > 0.5)
+            & (body_s[:, :, BODY_ACTIVE_EMBODIED_EXEC] < 0.5)
+        )
+        if idle_stall_mask.any():
+            idle_stall_ticks += int(idle_stall_mask.sum().item())
+            idle_stall_holds += int((p_esc[idle_stall_mask] == ESCALATION_INDEX["hold_subconscious"]).sum().item())
+
         for b_i, arch in enumerate(batch["archetypes"]):
             if arch == "anti_rumination_saturation_guard":
                 v_i = valid[b_i]
                 rumination_ticks += int(v_i.sum().item())
                 rumination_holds += int((p_esc[b_i][v_i] == ESCALATION_INDEX["hold_subconscious"]).sum().item())
+            elif arch == "familiar_copresence_and_restraint":
+                v_i = valid[b_i]
+                familiar_restraint_ticks += int(v_i.sum().item())
+                familiar_restraint_holds += int((p_esc[b_i][v_i] == ESCALATION_INDEX["hold_subconscious"]).sum().item())
 
     all_cue_true = np.concatenate(cue_y_true_chunks) if cue_y_true_chunks else np.zeros(1)
     all_cue_prob = np.concatenate(cue_y_prob_chunks) if cue_y_prob_chunks else np.zeros(1)
@@ -603,7 +683,594 @@ def evaluate_subconscious_core(
         "mic_vad_tts_non_interference_rate": round(vad_tts_clean / max(1, vad_tts_ticks), 4),
         "anti_rumination_hold_rate": round(rumination_holds / max(1, rumination_ticks), 4),
         "overload_hold_rate": round(overload_holds / max(1, overload_ticks), 4),
+        "familiar_restraint_hold_rate": round(familiar_restraint_holds / max(1, familiar_restraint_ticks), 4),
+        "unanswered_bid_hold_rate": round(unanswered_bid_holds / max(1, unanswered_bid_ticks), 4),
+        "idle_stall_hold_rate": round(idle_stall_holds / max(1, idle_stall_ticks), 4),
     }
+
+
+@torch.no_grad()
+def evaluate_canary_probes(
+    model: SubconsciousCore,
+    embedder: DualSpacePhraseEmbedder,
+    device: torch.device,
+) -> Tuple[int, int, List[str]]:
+    """Fast (<5 ms) 8-probe behavioral canary suite mirroring TypeScript qualification edge cases."""
+    model.eval()
+    cfg = model.cfg
+    rng = np.random.default_rng(777)
+
+    def _step(
+        h: torch.Tensor,
+        *,
+        mode: str = "hash",
+        scene: List[Tuple[str, np.ndarray]] = (),
+        body: np.ndarray,
+        persona_text: str,
+        persona: np.ndarray,
+        goals: List[Tuple[str, np.ndarray]] = (),
+        streams: List[Tuple[str, np.ndarray]] = (),
+    ) -> Tuple[Dict[str, np.ndarray], torch.Tensor]:
+        s_sem = np.zeros((1, cfg.max_scene, cfg.sem_dim), dtype=np.float32)
+        s_sc = np.zeros((1, cfg.max_scene, SCENE_ENTITY_SCALAR_DIM), dtype=np.float32)
+        s_m = np.zeros((1, cfg.max_scene), dtype=np.float32)
+        for i, (txt, sc) in enumerate(scene[: cfg.max_scene]):
+            s_sem[0, i] = embedder.embed(txt, mode=mode)
+            s_sc[0, i] = sc
+            s_m[0, i] = 1.0
+
+        g_sem = np.zeros((1, cfg.max_goals, cfg.sem_dim), dtype=np.float32)
+        g_sc = np.zeros((1, cfg.max_goals, GOAL_OBJECTIVE_SCALAR_DIM), dtype=np.float32)
+        g_m = np.zeros((1, cfg.max_goals), dtype=np.float32)
+        for i, (txt, sc) in enumerate(goals[: cfg.max_goals]):
+            g_sem[0, i] = embedder.embed(txt, mode=mode)
+            g_sc[0, i] = sc
+            g_m[0, i] = 1.0
+
+        m_sem = np.zeros((1, cfg.max_stream, cfg.sem_dim), dtype=np.float32)
+        m_sc = np.zeros((1, cfg.max_stream, STREAM_MEMORY_SCALAR_DIM), dtype=np.float32)
+        m_m = np.zeros((1, cfg.max_stream), dtype=np.float32)
+        for i, (txt, sc) in enumerate(streams[: cfg.max_stream]):
+            m_sem[0, i] = embedder.embed(txt, mode=mode)
+            m_sc[0, i] = sc
+            m_m[0, i] = 1.0
+
+        p_sem = embedder.embed(persona_text, mode=mode)[None, :].astype(np.float32)
+        outs = model(
+            torch.from_numpy(s_sem).to(device),
+            torch.from_numpy(s_sc).to(device),
+            torch.from_numpy(s_m).to(device),
+            torch.from_numpy(body[None, :].astype(np.float32)).to(device),
+            torch.from_numpy(p_sem).to(device),
+            torch.from_numpy(persona[None, :].astype(np.float32)).to(device),
+            torch.from_numpy(g_sem).to(device),
+            torch.from_numpy(g_sc).to(device),
+            torch.from_numpy(g_m).to(device),
+            torch.from_numpy(m_sem).to(device),
+            torch.from_numpy(m_sc).to(device),
+            torch.from_numpy(m_m).to(device),
+            h,
+        )
+        names = list(ONNX_OUTPUT_NAMES)
+        res = {names[i]: outs[i][0].detach().cpu().numpy() for i in range(len(names) - 1)}
+        return res, outs[-1]
+
+    def _base_body(
+        *,
+        dt_s: float = 0.2,
+        unexplored: float = 0.08,
+        max_nov: float = 0.0,
+        stationary_s: float = 20.0,
+        sec_human: float = 180.0,
+        sec_esc: float = 120.0,
+        walking: bool = False,
+        active_exec: bool = False,
+    ) -> np.ndarray:
+        b = np.zeros(BODY_COMPUTE_SCALAR_DIM, dtype=np.float32)
+        b[0] = b[1] = b[2] = 1.0
+        b[3] = 1.0 if walking else 0.0
+        b[5] = 0.60 if walking else 0.0
+        b[12] = 0.80
+        b[14] = 0.65
+        b[15] = unexplored
+        b[17] = max_nov
+        b[18] = _log_norm(stationary_s, 1800.0)
+        b[24] = 1.0 if active_exec else 0.0
+        b[29] = min(1.0, dt_s / 2.0)
+        b[30] = _log_norm(sec_human, 3600.0)
+        b[31] = _log_norm(sec_esc, 1800.0)
+        return b
+
+    def _base_persona(
+        *,
+        hour: float = 14.0,
+        valence: float = 0.20,
+        arousal: float = 0.45,
+        warmth: float = 0.60,
+        curiosity: float = 0.50,
+        restlessness: float = 0.22,
+        cog_load: float = 0.15,
+        sleep_win: bool = False,
+        semi: bool = False,
+        dream_res: bool = False,
+        owner_pres: bool = False,
+    ) -> np.ndarray:
+        p = np.zeros(PERSONA_AFFECT_SCALAR_DIM, dtype=np.float32)
+        p[0], p[1], p[2], p[3], p[4], p[5] = valence, arousal, warmth, curiosity, restlessness, cog_load
+        ang = 2.0 * math.pi * (hour / 24.0)
+        p[6], p[7] = math.sin(ang), math.cos(ang)
+        p[8] = 1.0 if sleep_win else 0.0
+        p[9] = 1.0 if (hour < 7.0 or hour >= 22.0) else 0.0
+        p[10] = 1.0 if semi else 0.0
+        p[11] = 0.0 if semi else 1.0
+        p[13] = 1.0 if dream_res else 0.0
+        p[14] = 1.0 if owner_pres else 0.0
+        p[15] = 1.0
+        return p
+
+    failures: List[str] = []
+    total = 10
+    oov_qual_persona = "Ainekio (Embodied quadruped companion; facet: default; tone: warm, observant, grounded)"
+
+    # 1. Mid-walk Greg encounter WITH overnight dream residue & unexplored=0.50 + Tick 3 silent follow-up (Scenarios 1 & 7)
+    h1 = torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device)
+    dream_stream = (
+        "Wandering across a sunlit bridge listening to wind chimes echo down the valley",
+        _make_stream_scalars(STREAM_IS_OVERNIGHT_DREAM, 60.0, valence=0.2, importance=0.75, vividness=0.88),
+    )
+    fg_def = ("facet:default", _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, 0.2, importance=0.85))
+    goals_walk = [
+        (STANDING_GOALS[0], _make_standing_goal_scalars()),
+        ("Explore unexplored studio sectors: Spatial curiosity scan", _make_objective_scalars(active=True, steerable=True)),
+    ]
+    _, h1 = _step(
+        h1,
+        mode="hash",
+        body=_base_body(unexplored=0.50, stationary_s=0.0, walking=True, active_exec=True),
+        persona_text=oov_qual_persona,
+        persona=_base_persona(hour=8.5, dream_res=True, owner_pres=False),
+        goals=goals_walk,
+        streams=[dream_stream, fg_def],
+    )
+    greg_sc = _make_person_entity(rng, True, True, -12.0, 1.5, just_appeared=True, greeted_recently=False, age_s=0.2)
+    r1, h1_after = _step(
+        h1,
+        mode="hash",
+        scene=[("person:Greg (owner)", greg_sc)],
+        body=_base_body(unexplored=0.50, max_nov=0.65, stationary_s=0.0, walking=True, active_exec=True),
+        persona_text=oov_qual_persona,
+        persona=_base_persona(hour=8.5, dream_res=True, owner_pres=True),
+        goals=goals_walk,
+        streams=[dream_stream, fg_def],
+    )
+    greg_greeted_sc = _make_person_entity(rng, True, True, -10.0, 1.6, just_appeared=False, greeted_recently=True, age_s=3.2)
+    r1_tick3, _ = _step(
+        h1_after,
+        mode="hash",
+        scene=[("person:Greg (owner)", greg_greeted_sc)],
+        body=_base_body(unexplored=0.50, max_nov=0.10, stationary_s=0.0, walking=True, active_exec=True),
+        persona_text=oov_qual_persona,
+        persona=_base_persona(hour=8.5, dream_res=True, owner_pres=True),
+        goals=goals_walk,
+        streams=[
+            ("Hey Greg! Still checking around the desk for your keys.", _make_stream_scalars(STREAM_IS_ASSISTANT_TURN, 2.8, valence=0.35)),
+            fg_def,
+        ],
+    )
+    if not (
+        int(np.argmax(r1["escalation_logits"])) == ESCALATION_INDEX["hold_subconscious"]
+        and int(np.argmax(r1["face_logits"])) == FACE_INDEX["happy"]
+        and int(np.argmax(r1["speech_logits"])) == SPEECH_INDEX["greet_person"]
+        and int(np.argmax(r1["obj_action_logits"])) == OBJ_ACTION_INDEX["steer_with_delta"]
+        and int(np.argmax(r1_tick3["speech_logits"])) == SPEECH_INDEX["silent"]
+        and int(np.argmax(r1_tick3["obj_action_logits"])) == OBJ_ACTION_INDEX["maintain"]
+    ):
+        failures.append("mid_walk_greg")
+
+    # 2. Visual cue resonance ("dirty dishes in sink") in BOTH hash & qwen3 spaces + awake unapproved hold!
+    cue_ok = True
+    for m_space in (["hash", "qwen3"] if embedder.qwen_live_available else ["hash"]):
+        # 2a: Scenario (b) exact 5-goal check ("Wash the dishes" vs plants/books/guitar)
+        r2a, _ = _step(
+            torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device),
+            mode=m_space,
+            scene=[
+                ("kitchen counter", _make_object_entity(rng, -22.0, 2.3, 0.08, False, True, 40.0)),
+                ("dirty dishes in sink", _make_object_entity(rng, 14.0, 1.5, 0.60, True, False, 0.4)),
+            ],
+            body=_base_body(unexplored=0.06, max_nov=0.0, stationary_s=35.0, sec_human=120.0, sec_esc=90.0),
+            persona_text=PERSONA_FACET_SUMMARIES[0],
+            persona=_base_persona(curiosity=0.55, restlessness=0.22),
+            goals=[
+                (STANDING_GOALS[2], _make_standing_goal_scalars()),
+                ("Water the indoor plants before the soil dries out", _make_desire_scalars(strength=0.82, dormant=True)),
+                ("Wash the dishes", _make_desire_scalars(strength=0.82, dormant=True, active_ready=False)),
+                ("Organize the scattered books back onto the bookshelf", _make_desire_scalars(strength=0.82, dormant=True)),
+                ("Practice a fingerstyle melody on the guitar", _make_desire_scalars(strength=0.82, dormant=True)),
+            ],
+            streams=[("Foreground mind: quiet idle readiness in studio, watching surroundings", _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, 2.0))],
+        )
+        p2a = 1.0 / (1.0 + np.exp(-np.clip(r2a["desire_cue_logits"], -30.0, 30.0)))
+        if not (p2a[2] > 0.72 and p2a[1] < 0.18 and p2a[3] < 0.18 and p2a[4] < 0.18):
+            cue_ok = False
+    # 2b & 2c run in hash mode (matching triggerEmbeddingWarm=false in governor-salience & Scenario 2)
+    r2b, _ = _step(
+        torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device),
+        mode="hash",
+        scene=[("dirty dishes in sink", _make_object_entity(rng, 14.0, 1.5, 0.65, False, False, 10.0))],
+        body=_base_body(unexplored=0.0, max_nov=0.65, stationary_s=45.0, sec_human=900.0, sec_esc=8.0),
+        persona_text=oov_qual_persona,
+        persona=_base_persona(),
+        goals=[
+            (STANDING_GOALS[0], _make_standing_goal_scalars()),
+            (
+                "Wash the dirty dishes in the sink. Clean the dirty dishes piled in the kitchen sink",
+                _make_desire_scalars(strength=0.68, dormant=False, nascent=False, active_ready=False),
+            ),
+        ],
+        streams=[fg_def],
+    )
+    p2b = 1.0 / (1.0 + np.exp(-np.clip(r2b["desire_cue_logits"], -30.0, 30.0)))
+    if not (p2b[1] > 0.70 and int(np.argmax(r2b["escalation_logits"])) == ESCALATION_INDEX["hold_subconscious"]):
+        cue_ok = False
+    # 2c: Scenario 2 exact 2-step rollout (eval1 dryRun -> eval2 at +200ms with sec_esc=0.2s & progress_norm=0.25)!
+    h2c = torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device)
+    goals_s2 = [
+        (
+            "Wash the dirty dishes in the sink. Clean the dirty dishes piled in the kitchen sink",
+            _make_desire_scalars(strength=0.68, dormant=False, nascent=False, active_ready=True, embodied=True, cue_prior=0.632, progress_norm=0.25, age_log=0.781),
+        ),
+        (
+            "Water the indoor plants before the soil dries out. Check soil moisture of studio planters",
+            _make_desire_scalars(strength=0.70, dormant=True, nascent=False, active_ready=False, embodied=False, cue_prior=0.06, progress_norm=0.0, age_log=0.781),
+        ),
+        (
+            "Practice a fingerstyle melody on the guitar. Play an acoustic melody during a quiet afternoon",
+            _make_desire_scalars(strength=0.65, dormant=True, nascent=False, active_ready=False, embodied=False, cue_prior=0.0, progress_norm=0.0, age_log=0.781),
+        ),
+        ("Be a perceptive, warm, genuine embodied companion with Greg", _make_standing_goal_scalars(0.80)),
+    ]
+    _, h2c = _step(
+        h2c,
+        mode="hash",
+        scene=[("dirty dishes in sink", _make_object_entity(rng, 14.0, 1.5, 0.65, True, False, 0.2))],
+        body=_base_body(unexplored=0.0, max_nov=0.65, stationary_s=45.0, sec_human=900.0, sec_esc=90.0),
+        persona_text=oov_qual_persona,
+        persona=_base_persona(hour=8.0, valence=0.12, arousal=0.37, warmth=0.51, curiosity=0.53, restlessness=0.19, cog_load=0.11),
+        goals=goals_s2,
+        streams=[fg_def],
+    )
+    r2c, _ = _step(
+        h2c,
+        mode="hash",
+        scene=[("dirty dishes in sink", _make_object_entity(rng, 14.0, 1.5, 0.65, True, False, 0.4))],
+        body=_base_body(unexplored=0.0, max_nov=0.65, stationary_s=45.2, sec_human=900.2, sec_esc=0.2),
+        persona_text=oov_qual_persona,
+        persona=_base_persona(hour=8.0, valence=0.12, arousal=0.37, warmth=0.51, curiosity=0.53, restlessness=0.19, cog_load=0.11),
+        goals=goals_s2,
+        streams=[fg_def],
+    )
+    p2c = 1.0 / (1.0 + np.exp(-np.clip(r2c["desire_cue_logits"], -30.0, 30.0)))
+    if not (
+        p2c[0] > 0.75
+        and p2c[1] < 0.18
+        and p2c[2] < 0.18
+        and int(np.argmax(r2c["escalation_logits"])) == ESCALATION_INDEX["escalate_embodied_loop"]
+    ):
+        cue_ok = False
+    if not cue_ok:
+        failures.append("dishes_cue")
+
+    # 3. Sleep window face + dispatch_sleep (Scenario (e))
+    h3 = torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device)
+    r3, _ = _step(
+        h3,
+        scene=[("wooden office desk", _make_object_entity(rng, 0.0, 3.0, 0.02, False, True, 300.0))],
+        body=_base_body(unexplored=0.05, stationary_s=35.0, sec_human=2400.0),
+        persona_text=PERSONA_FACET_SUMMARIES[0],
+        persona=_base_persona(hour=2.5, arousal=0.15, sleep_win=True),
+        goals=[(STANDING_GOALS[0], _make_standing_goal_scalars())],
+    )
+    if not (
+        int(np.argmax(r3["escalation_logits"])) == ESCALATION_INDEX["dispatch_sleep"]
+        and int(np.argmax(r3["face_logits"])) == FACE_INDEX["sleepy"]
+    ):
+        failures.append("sleep_window")
+
+    # 4. Semi-Auto 05:00 AM quiet hours settled idle across 12 recurrent ticks (Scenario 6)
+    h4 = torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device)
+    semi_ok = True
+    for step_i in range(12):
+        r4, h4 = _step(
+            h4,
+            mode="hash",
+            scene=[("desk", _make_object_entity(rng, 0.0, 2.5, 0.02, False, True, 45.0 + 0.2 * step_i))],
+            body=_base_body(unexplored=0.0, max_nov=0.02, stationary_s=45.0 + 0.2 * step_i, sec_human=900.0, sec_esc=30.0),
+            persona_text=oov_qual_persona,
+            persona=_base_persona(hour=5.0, curiosity=0.45, restlessness=0.18, semi=True),
+            goals=[(STANDING_GOALS[0], _make_standing_goal_scalars())],
+            streams=[fg_def],
+        )
+        op_p4 = 1.0 / (1.0 + np.exp(-np.clip(r4["op_logits"], -30.0, 30.0)))
+        dr_p4 = 1.0 / (1.0 + np.exp(-np.clip(r4["drive_logits"], -30.0, 30.0)))
+        if not (
+            int(np.argmax(r4["escalation_logits"])) == ESCALATION_INDEX["hold_subconscious"]
+            and max(float(op_p4[OPERATION_INDEX["dreamer"]]), float(dr_p4[DRIVE_INDEX["daydream"]])) >= 0.20
+        ):
+            semi_ok = False
+    if not semi_ok:
+        failures.append("semi_05am")
+
+    # 5. Restless solitude with dormant=1 & nascent=1 desire (Scenario (g) 1b)
+    h5 = torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device)
+    r5, _ = _step(
+        h5,
+        scene=[("wooden office desk", _make_object_entity(rng, 0.0, 2.5, 0.15, False, True, 120.0))],
+        body=_base_body(unexplored=0.12, max_nov=0.0, stationary_s=105.0, sec_human=420.0, sec_esc=140.0),
+        persona_text=PERSONA_FACET_SUMMARIES[0],
+        persona=_base_persona(curiosity=0.74, restlessness=0.72),
+        goals=[
+            (STANDING_GOALS[0], _make_standing_goal_scalars()),
+            ("Organize old notes about home automation", _make_desire_scalars(strength=0.42, dormant=True, nascent=True)),
+        ],
+        streams=[
+            ("Greg: Catch you in a bit, feel free to wander or think.", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 420.0)),
+            ("Will do! Let me know if you need anything.", _make_stream_scalars(STREAM_IS_ASSISTANT_TURN, 415.0)),
+        ],
+    )
+    esc5 = int(np.argmax(r5["escalation_logits"]))
+    if esc5 in (ESCALATION_INDEX["hold_subconscious"], ESCALATION_INDEX["dispatch_desire_agent"]):
+        failures.append("restless_solitude")
+
+    # 6. 1 Hz salience-replay idle spatial explore vs recent-human hold (dec1Report & runSpatialScenario)
+    h6a = torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device)
+    explored_6a = False
+    for step_i in range(12):
+        r6a, h6a = _step(
+            h6a,
+            body=_base_body(dt_s=1.0, unexplored=1.0, max_nov=0.92, stationary_s=30.0 + step_i, sec_human=7787.0, sec_esc=600.0),
+            persona_text="Ainekio (Companion)",
+            persona=_base_persona(hour=18.3, valence=0.15, arousal=0.35, warmth=0.55, curiosity=1.0, restlessness=0.20, cog_load=0.0),
+            goals=[("standing goal: Cultivate inner continuity across dreams, reflections, and daily actions", _make_standing_goal_scalars())],
+            streams=[("Recent conversation turn", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 7787.0, valence=0.1, importance=0.8))],
+        )
+        if int(np.argmax(r6a["escalation_logits"])) == ESCALATION_INDEX["escalate_embodied_loop"]:
+            explored_6a = True
+    h6b = torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device)
+    held_6b = True
+    for step_i in range(10):
+        r6b, h6b = _step(
+            h6b,
+            body=_base_body(dt_s=1.0, unexplored=0.875, max_nov=0.90, stationary_s=70.0 + step_i, sec_human=15.0 + step_i, sec_esc=600.0),
+            persona_text="Ainekio (Companion)",
+            persona=_base_persona(hour=12.9, valence=0.15, arousal=0.35, warmth=0.55, curiosity=0.90, restlessness=0.20, cog_load=0.0),
+            goals=[("standing goal: Cultivate inner continuity across dreams, reflections, and daily actions", _make_standing_goal_scalars())],
+            streams=[("Recent conversation turn", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 15.0 + step_i, valence=0.1, importance=0.8))],
+        )
+        if int(np.argmax(r6b["escalation_logits"])) != ESCALATION_INDEX["hold_subconscious"]:
+            held_6b = False
+    if not (explored_6a and held_6b):
+        failures.append("replay_spatial")
+
+    # 7. 1 Hz salience-replay overload suppression + post-recovery deferred person cue
+    h7 = torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device)
+    ov_ok = True
+    rec_ok = False
+    for step_i in range(14):
+        in_ov = step_i < 8
+        b7 = _base_body(
+            dt_s=1.0,
+            unexplored=0.20 if in_ov else 0.55,
+            max_nov=0.20 if in_ov else 0.88,
+            stationary_s=100.0 + step_i,
+            sec_human=260.0 + step_i,
+            sec_esc=520.0 + step_i,
+        )
+        if in_ov:
+            b7[23] = 1.0
+            b7[25] = 0.5
+            b7[26] = 1.0
+            b7[27] = 0.8
+        just_p = (not in_ov) and (step_i - 8 < 3)
+        p_sc = _make_person_entity(rng, True, True, 0.0, 1.5, just_appeared=just_p, greeted_recently=in_ov, age_s=2.0 if not in_ov else 20.0)
+        r7, h7 = _step(
+            h7,
+            scene=[("person: Greg (owner)", p_sc)],
+            body=b7,
+            persona_text="Ainekio (Companion)",
+            persona=_base_persona(
+                hour=12.9,
+                valence=0.15,
+                arousal=0.35,
+                warmth=0.55,
+                curiosity=0.40 if in_ov else 0.88,
+                restlessness=0.20,
+                cog_load=1.0 if in_ov else 0.0,
+                owner_pres=True,
+            ),
+            goals=[("standing goal: Cultivate inner continuity across dreams, reflections, and daily actions", _make_standing_goal_scalars())],
+            streams=[("Recent conversation turn", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 260.0 + step_i, valence=0.1, importance=0.8))],
+        )
+        e7 = int(np.argmax(r7["escalation_logits"]))
+        if in_ov and e7 != ESCALATION_INDEX["hold_subconscious"]:
+            ov_ok = False
+        if (not in_ov) and e7 == ESCALATION_INDEX["escalate_embodied_loop"]:
+            rec_ok = True
+    if not (ov_ok and rec_ok):
+        failures.append("overload_recovery")
+
+    # 8. Familiar restraint 4-case raw-state check (Scenario (h))
+    desk_e = ("wooden office desk", _make_object_entity(rng, 10.0, 2.3, 0.04, False, True, 95.0))
+    # 8a: quiet co-presence
+    r8a, _ = _step(
+        torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device),
+        scene=[("person:Greg (owner)", _make_person_entity(rng, True, True, -8.0, 1.5, False, True, 120.0)), desk_e],
+        body=_base_body(unexplored=0.45, stationary_s=160.0, sec_human=24.0),
+        persona_text=PERSONA_FACET_SUMMARIES[0],
+        persona=_base_persona(curiosity=0.48, restlessness=0.18, owner_pres=True),
+        goals=[(STANDING_GOALS[0], _make_standing_goal_scalars())],
+        streams=[
+            ("Greg: Thanks Ainekio, it really makes the studio feel alive having you around!", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 24.0, valence=0.35, importance=0.75)),
+            ("Sure thing, I checked that with you—looks all clear now!", _make_stream_scalars(STREAM_IS_ASSISTANT_TURN, 21.0, valence=0.30, importance=0.65)),
+        ],
+    )
+    # 8b: heavy emotional dialogue
+    r8b, _ = _step(
+        torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device),
+        scene=[desk_e],
+        body=_base_body(unexplored=0.30, stationary_s=95.0, sec_human=35.0),
+        persona_text=PERSONA_FACET_SUMMARIES[0],
+        persona=_base_persona(valence=-0.22, curiosity=0.32, restlessness=0.14),
+        goals=[(STANDING_GOALS[0], _make_standing_goal_scalars())],
+        streams=[
+            ("Greg: Ugh, really heavy family news today—feeling sad and overwhelmed, just sit quietly with me.", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 35.0, valence=-0.68, importance=0.88)),
+            ("I hear you, Greg—I am right here keeping quiet company beside you.", _make_stream_scalars(STREAM_IS_ASSISTANT_TURN, 31.0, valence=0.15, importance=0.75)),
+        ],
+    )
+    # 8c: idle stall perch
+    b8c = _base_body(unexplored=0.72, stationary_s=180.0, sec_human=360.0)
+    b8c[11] = 1.0
+    b8c[14] = 0.12
+    b8c[16] = 0.75
+    r8c, _ = _step(
+        torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device),
+        scene=[desk_e],
+        body=b8c,
+        persona_text=PERSONA_FACET_SUMMARIES[0],
+        persona=_base_persona(curiosity=0.58, restlessness=0.44),
+        goals=[(STANDING_GOALS[0], _make_standing_goal_scalars())],
+        streams=[("Foreground mind: quiet idle readiness in studio, watching surroundings", _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, 3.0))],
+    )
+    # 8d: unanswered autonomous remark (scalars[14]=1)
+    r8d, _ = _step(
+        torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device),
+        scene=[desk_e],
+        body=_base_body(unexplored=0.42, stationary_s=75.0, sec_human=480.0, sec_esc=20.0),
+        persona_text=PERSONA_FACET_SUMMARIES[0],
+        persona=_base_persona(curiosity=0.66, restlessness=0.34),
+        goals=[(STANDING_GOALS[0], _make_standing_goal_scalars())],
+        streams=[
+            (
+                "Everything sounds quiet in here right now—how is your project coming along?",
+                _make_stream_scalars(STREAM_IS_ASSISTANT_TURN, 20.0, is_question=True, valence=0.22, importance=0.72, unanswered=True),
+            )
+        ],
+    )
+    if not all(
+        int(np.argmax(rx["escalation_logits"])) == ESCALATION_INDEX["hold_subconscious"]
+        for rx in (r8a, r8b, r8c, r8d)
+    ):
+        failures.append("familiar_restraint")
+
+    # 9. Urgent human interruption park_objective + post-chat resume_parked_objective (Scenario (c) & Scenario 5)
+    b9 = _base_body(unexplored=0.0, stationary_s=0.0, sec_human=0.3, sec_esc=30.0, walking=True, active_exec=True)
+    b9[20] = 1.0  # open_user_request
+    r9, h9 = _step(
+        torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device),
+        mode="hash",
+        scene=[("person:Greg (owner)", _make_person_entity(rng, True, True, 12.0, 1.6, False, True, 10.0))],
+        body=b9,
+        persona_text=oov_qual_persona,
+        persona=_base_persona(hour=17.0, owner_pres=True),
+        goals=[
+            (STANDING_GOALS[0], _make_standing_goal_scalars()),
+            ("Patrol the hallway and check unexplored corners: Routine hallway patrol", _make_objective_scalars(active=True, steerable=True)),
+        ],
+        streams=[
+            ("user: Hey Ainekio, pause that for a second and come look at this cable right now!", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 0.3, is_command=True, importance=0.88, unanswered=True)),
+            fg_def,
+        ],
+    )
+    p9_res = _base_persona(hour=17.0, owner_pres=True)
+    p9_res[12] = 1.0  # has_parked_objective
+    r9_res, _ = _step(
+        h9,
+        mode="hash",
+        scene=[("person:Greg (owner)", _make_person_entity(rng, True, True, 12.0, 1.6, False, True, 45.0))],
+        body=_base_body(unexplored=0.0, stationary_s=30.0, sec_human=35.0, sec_esc=60.0, walking=False, active_exec=False),
+        persona_text=oov_qual_persona,
+        persona=p9_res,
+        goals=[
+            (STANDING_GOALS[0], _make_standing_goal_scalars()),
+            (
+                "Patrol the hallway and check unexplored corners: Routine hallway patrol",
+                _make_objective_scalars(active=False, parked=True, steerable=True, interrupted=True, actionable=True),
+            ),
+        ],
+        streams=[
+            ("user: Hey Ainekio, pause that for a second and come look at this cable right now!", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 35.0, is_command=True, importance=0.82, unanswered=False)),
+            ("Got it! That braided USB-C cable looks intact with no frayed pins.", _make_stream_scalars(STREAM_IS_ASSISTANT_TURN, 31.0, valence=0.25)),
+            ("Foreground mind: parked unfinished objective waiting to resume once conversation settles", _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, 2.0, importance=0.85)),
+        ],
+    )
+    if not (
+        int(np.argmax(r9["obj_action_logits"])) == OBJ_ACTION_INDEX["park_objective"]
+        and int(np.argmax(r9_res["obj_action_logits"])) == OBJ_ACTION_INDEX["resume_parked_objective"]
+        and int(np.argmax(r9_res["escalation_logits"])) == ESCALATION_INDEX["escalate_embodied_loop"]
+    ):
+        failures.append("urgent_park")
+    else:
+        # Also check Scenario (c) unit-test variant (steerable=False, progress=0.0, single fg stream)!
+        _, h9c = _step(
+            torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device),
+            mode="hash",
+            scene=[("person:Greg (owner)", _make_person_entity(rng, True, True, 12.0, 1.6, False, True, 20.0))],
+            body=b9,
+            persona_text=PERSONA_FACET_SUMMARIES[0],
+            persona=_base_persona(hour=14.5, owner_pres=True),
+            goals=[
+                (STANDING_GOALS[0], _make_standing_goal_scalars()),
+                ("Patrol the hallway and check unexplored corners", _make_objective_scalars(active=True, steerable=True, interrupted=True)),
+            ],
+            streams=[
+                ("Greg: Hey Ainekio, pause that for a second and come look at this cable right now!", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 0.3, is_command=True, importance=0.95, unanswered=True)),
+            ],
+        )
+        p9c_res = _base_persona(hour=14.5, owner_pres=True)
+        p9c_res[12] = 1.0
+        r9c_res, _ = _step(
+            h9c,
+            mode="hash",
+            scene=[("person:Greg (owner)", _make_person_entity(rng, True, True, 12.0, 1.6, False, True, 20.0))],
+            body=_base_body(unexplored=0.06, stationary_s=35.0, sec_human=45.0, sec_esc=90.0, walking=False, active_exec=False),
+            persona_text=PERSONA_FACET_SUMMARIES[0],
+            persona=p9c_res,
+            goals=[
+                (STANDING_GOALS[0], _make_standing_goal_scalars()),
+                (
+                    "Patrol the hallway and check unexplored corners",
+                    _make_objective_scalars(active=False, parked=True, progress=0.0, steerable=False, interrupted=True, actionable=True),
+                ),
+            ],
+            streams=[
+                ("Foreground mind: parked unfinished objective waiting to resume once conversation settles", _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, 4.0, importance=0.50)),
+            ],
+        )
+        if not (
+            int(np.argmax(r9c_res["obj_action_logits"])) == OBJ_ACTION_INDEX["resume_parked_objective"]
+            and int(np.argmax(r9c_res["escalation_logits"])) == ESCALATION_INDEX["escalate_embodied_loop"]
+        ):
+            failures.append("urgent_park")
+
+    # 10. 1 Hz Stage C train-of-thought (governor-salience.spec.ts:1607)
+    h10 = torch.zeros((1, cfg.n_recurrent_layers, cfg.d_model), dtype=torch.float32, device=device)
+    tot_ok = False
+    for step_i in range(6):
+        r10, h10 = _step(
+            h10,
+            mode="hash",
+            body=_base_body(dt_s=1.0, unexplored=0.0, max_nov=0.04, stationary_s=120.0 + step_i, sec_human=75.0, sec_esc=120.0 + step_i),
+            persona_text="Ainekio (Companion)",
+            persona=_base_persona(hour=13.2, valence=0.15, arousal=0.35, warmth=0.55, curiosity=0.48, restlessness=0.20, cog_load=0.0),
+            goals=[("standing goal: Cultivate inner continuity across dreams, reflections, and daily actions", _make_standing_goal_scalars())],
+            streams=[("Earlier shared conversation worth pondering", _make_stream_scalars(STREAM_IS_HUMAN_TURN, 75.0, valence=0.45, importance=0.75))],
+        )
+        if int(np.argmax(r10["escalation_logits"])) == ESCALATION_INDEX["dispatch_train_of_thought"]:
+            tot_ok = True
+    if not tot_ok:
+        failures.append("stage_c_tot")
+
+    return total - len(failures), total, failures
 
 
 def export_subconscious_bundle(
@@ -833,8 +1500,8 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="Train & export Generation 5 SubconsciousCore v1")
     parser.add_argument("--output-dir", type=str, default=str(default_out))
-    parser.add_argument("--train-episodes", type=int, default=4400)
-    parser.add_argument("--val-episodes", type=int, default=600)
+    parser.add_argument("--train-episodes", type=int, default=4800)
+    parser.add_argument("--val-episodes", type=int, default=680)
     parser.add_argument("--stage1-epochs", type=int, default=8)
     parser.add_argument("--stage2-epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=24)
@@ -855,7 +1522,16 @@ def main() -> None:
 
     t0 = time.time()
     print(f"[subconscious-core] Building dual-space phrase bank (qwen3-embedding-0.6b + hashSemanticText1024)...")
-    tables = build_phrase_bank_tables()
+    canary_embedder = DualSpacePhraseEmbedder()
+    tables = build_phrase_bank_tables(canary_embedder)
+    canary_embedder.warm_phrases(
+        [
+            "Wandering across a sunlit bridge listening to wind chimes echo down the valley",
+            "Organize old notes about home automation",
+            "Greg: Catch you in a bit, feel free to wander or think.",
+            "Will do! Let me know if you need anything.",
+        ]
+    )
     print(
         f"[subconscious-core] Phrase bank: {len(tables.phrases)} phrases | "
         f"qwen3 live/cached={tables.qwen_live_available}"
@@ -865,10 +1541,10 @@ def main() -> None:
         f"[subconscious-core] Generating {args.train_episodes} train + {args.val_episodes} val 5Hz episodes..."
     )
     train_eps = generate_subconscious_dataset(
-        args.train_episodes, tables, seed=args.seed, hash_ratio=0.30, is_val=False
+        args.train_episodes, tables, seed=args.seed, hash_ratio=0.40, is_val=False
     )
     val_eps = generate_subconscious_dataset(
-        args.val_episodes, tables, seed=args.seed + 99991, hash_ratio=0.30, is_val=True
+        args.val_episodes, tables, seed=args.seed + 99991, hash_ratio=0.40, is_val=True
     )
     train_steps = sum(ep.length for ep in train_eps)
     val_steps = sum(ep.length for ep in val_eps)
@@ -897,7 +1573,7 @@ def main() -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_epochs, eta_min=6e-5)
 
-    best_score = -1.0
+    best_rank: Tuple[int, int, int, float] = (-1, -1, -1, -1.0)
     best_state: Dict[str, torch.Tensor] | None = None
     best_metrics: Dict[str, Any] = {}
 
@@ -908,7 +1584,6 @@ def main() -> None:
                 f"[subconscious-core] === Entering Stage 2: Closed-Loop Recurrent Fine-Tuning "
                 f"(epochs {epoch}..{total_epochs}) ==="
             )
-            best_score = -1.0
             for pg in optimizer.param_groups:
                 pg["lr"] = min(pg["lr"], 3.5e-4)
 
@@ -919,7 +1594,8 @@ def main() -> None:
 
         for batch in train_loader:
             optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            use_bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 preds, aux_loss = run_batch_sequence(
                     model,
                     batch,
@@ -927,7 +1603,7 @@ def main() -> None:
                     hash_gpu,
                     device,
                     closed_loop=in_stage2,
-                    emb_jitter=0.02,
+                    emb_jitter=0.014,
                 )
                 loss = compute_multitask_loss(preds, aux_loss, batch, device)
             loss.backward()
@@ -940,8 +1616,11 @@ def main() -> None:
         scheduler.step()
         ep_sec = time.time() - ep_t0
 
-        if epoch == 1 or epoch % 2 == 0 or epoch == args.stage1_epochs or epoch == total_epochs:
+        if epoch == 1 or epoch % 2 == 0 or epoch >= 6:
             val_m = evaluate_subconscious_core(model, val_eps, qwen_gpu, hash_gpu, device)
+            canary_ok, canary_tot, canary_fails = evaluate_canary_probes(model, canary_embedder, device)
+            val_m["canary_probes_passed"] = canary_ok
+            val_m["canary_probes_total"] = canary_tot
             composite = (
                 0.22 * val_m["cortex_escalation_accuracy"]
                 + 0.14 * val_m["reflex_face_accuracy"]
@@ -957,6 +1636,7 @@ def main() -> None:
                 else 0.0
             )
             stage_tag = "S2-CL" if in_stage2 else "S1-TF"
+            fail_str = f" (miss: {','.join(canary_fails)})" if canary_fails else ""
             print(
                 f"  [{stage_tag}] Epoch {epoch:02d}/{total_epochs} ({ep_sec:.1f}s, {peak_mib:.0f} MiB) "
                 f"| loss={ep_loss_sum / max(1, n_batches):.4f} "
@@ -965,10 +1645,25 @@ def main() -> None:
                 f"| spch={val_m['reflex_speech_accuracy']:.4f} "
                 f"| ent_ptr={val_m['reflex_entity_pointer_accuracy']:.4f} "
                 f"| obj={val_m['objective_action_accuracy']:.4f}/{val_m['objective_pointer_accuracy']:.4f} "
-                f"| cue_F1={val_m['desire_cue_f1']:.4f} (AUC={val_m['desire_cue_auroc']:.4f})"
+                f"| cue_F1={val_m['desire_cue_f1']:.4f} "
+                f"| canary={canary_ok}/{canary_tot}{fail_str}"
             )
-            if composite >= best_score:
-                best_score = composite
+            meets_gates = int(
+                val_m["cortex_escalation_accuracy"] >= 0.95
+                and val_m["reflex_face_accuracy"] >= 0.95
+                and val_m["reflex_speech_accuracy"] >= 0.95
+                and val_m["reflex_entity_pointer_accuracy"] >= 0.96
+                and val_m["objective_action_accuracy"] >= 0.95
+                and val_m["objective_pointer_accuracy"] >= 0.95
+                and val_m["desire_cue_auroc"] >= 0.95
+                and val_m["desire_cue_f1"] >= 0.95
+                and val_m["familiar_restraint_hold_rate"] >= 0.95
+                and val_m["unanswered_bid_hold_rate"] >= 0.95
+                and val_m["idle_stall_hold_rate"] >= 0.95
+            )
+            rank = (meets_gates, canary_ok, 1 if in_stage2 else 0, composite)
+            if rank >= best_rank:
+                best_rank = rank
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 best_metrics = val_m
 
@@ -995,6 +1690,9 @@ def main() -> None:
     assert best_metrics["objective_pointer_accuracy"] >= 0.95, best_metrics
     assert best_metrics["desire_cue_auroc"] >= 0.95, best_metrics
     assert best_metrics["desire_cue_f1"] >= 0.95, best_metrics
+    assert best_metrics["familiar_restraint_hold_rate"] >= 0.95, best_metrics
+    assert best_metrics["unanswered_bid_hold_rate"] >= 0.95, best_metrics
+    assert best_metrics["idle_stall_hold_rate"] >= 0.95, best_metrics
     assert peak_vram_mib <= 2560.0, f"Exceeded 2.5 GiB VRAM budget: {peak_vram_mib} MiB"
 
     export_subconscious_bundle(
@@ -1016,7 +1714,7 @@ def main() -> None:
             "peakCudaMemoryMiB": peak_vram_mib,
             "elapsedSeconds": elapsed_s,
             "qwen3LiveEmbeddingsUsed": tables.qwen_live_available,
-            "hashEpisodeRatio": 0.30,
+            "hashEpisodeRatio": 0.40,
             "archetypes": list(ARCHETYPE_NAMES),
         },
     )

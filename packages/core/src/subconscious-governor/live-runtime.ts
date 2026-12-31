@@ -69,8 +69,10 @@ import {
   OVERNIGHT_DREAM_RESIDUE_MS,
   readForegroundMindState,
   recordCueRecalledDesires,
+  recordHumanPresenceInForegroundMind,
   recordParkedObjectiveInForegroundMind,
 } from './foreground-mind.js';
+import { deriveRobotPostureStance } from '../environment-interface/posture-intent.js';
 import {
   getDefaultSubconsciousCoreModel,
   SubconsciousCoreModel,
@@ -78,6 +80,7 @@ import {
 } from './neural-kernel.js';
 import {
   assembleStateTokenSet,
+  deriveHumanPresenceState,
   resetTokenBusSessionState,
 } from './token-bus.js';
 import {
@@ -687,6 +690,46 @@ export async function evaluateLiveSubconsciousGovernor(
       || maxAbsAffectDelta >= 0.08
     );
 
+  const preAffectState = readForegroundMindState(username);
+  const derivedPresence = deriveHumanPresenceState({
+    username,
+    foregroundMind: preAffectState,
+    sceneEntities: tokens.sceneEntities,
+    observation,
+    nowMs,
+  });
+  if (!params.dryRun && username !== 'anonymous' && derivedPresence) {
+    recordHumanPresenceInForegroundMind(username, derivedPresence, { persistToDisk: false });
+  }
+  const obsStateRec = observation?.state && typeof observation.state === 'object'
+    ? (observation.state as Record<string, unknown>)
+    : null;
+  const obsBodyRec = obsStateRec?.body && typeof obsStateRec.body === 'object'
+    ? (obsStateRec.body as Record<string, unknown>)
+    : null;
+  const obsImuRec = obsStateRec?.imu && typeof obsStateRec.imu === 'object'
+    ? (obsStateRec.imu as Record<string, unknown>)
+    : obsBodyRec;
+  const outputsReleased = obsBodyRec?.outputs_released === true;
+  const bodyStance = typeof obsBodyRec?.stance === 'string' && obsBodyRec.stance.trim()
+    ? obsBodyRec.stance.trim().toLowerCase()
+    : deriveRobotPostureStance(obsImuRec ?? null, outputsReleased);
+  const rawLastAction = obsStateRec?.lastAction && typeof obsStateRec.lastAction === 'object'
+    ? (obsStateRec.lastAction as Record<string, unknown>)
+    : null;
+  const lastMoveReceipt = (() => {
+    if (rawLastAction && typeof rawLastAction.status === 'string' && rawLastAction.status.trim()) {
+      const desc = typeof rawLastAction.description === 'string' && rawLastAction.description.trim()
+        ? rawLastAction.description.trim()
+        : (typeof rawLastAction.type === 'string' && rawLastAction.type.trim() ? rawLastAction.type.trim() : 'action');
+      return `${desc} (${rawLastAction.status.trim()})`;
+    }
+    const latestOutcome = preAffectState.recentShortTermOutcomes?.[0];
+    if (latestOutcome) {
+      return `${latestOutcome.status} ("${latestOutcome.summary.slice(0, 64)}")`;
+    }
+    return null;
+  })();
   const activeWorkForAffect = (
     (tokens.bodyAndCompute.scalars[24] ?? 0) >= 0.5
     || gate.inFlightOperationIds.length > 0
@@ -702,7 +745,6 @@ export async function evaluateLiveSubconsciousGovernor(
     {
       persistToDisk: shouldPersistAffect,
       bodyConnected: bodyConn.connected,
-      secondsStationary: obsEvidence.bodyFields.secondsStationary ?? null,
       activeWork: activeWorkForAffect,
     },
   );
@@ -1269,6 +1311,11 @@ export async function evaluateLiveSubconsciousGovernor(
     recentDaydreamSummary,
     parkedObjective: foregroundMind.parkedObjectiveSummary ? { ...foregroundMind.parkedObjectiveSummary } : null,
     ...(foregroundMind.environmentContext ? { environmentContext: { ...foregroundMind.environmentContext } } : {}),
+    ...((foregroundMind.humanPresence ?? derivedPresence)
+      ? { humanPresence: { ...(foregroundMind.humanPresence ?? derivedPresence)! } }
+      : {}),
+    bodyStance,
+    ...(lastMoveReceipt ? { lastMoveReceipt } : {}),
   };
 
   const salience: SalienceGovernorRecommendation = {

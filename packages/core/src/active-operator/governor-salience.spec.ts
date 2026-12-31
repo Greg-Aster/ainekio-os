@@ -963,9 +963,10 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     sectorBrief.instruction,
-    'Internal attention shift (drive: spatial_exploration; focus: 3 unexplored nearby sectors (novelty 0.90, bearing 45°), stationary 12s; affect: steady baseline; recent context: quiet for 300s).',
+    'Autonomous state snapshot (human: none in view (last heard 300s ago, unanswered autonomous utterances: 0); body: stance stand, stationary 12s, last move receipt: none; affect: steady baseline; spatial: visible entities: none, sectors 5/8 observed, 3/8 unobserved; context: quiet for 300s).',
   )
   assert.equal(sectorBrief.instruction.includes('sector_1_45deg'), false)
+  assert.equal(sectorBrief.instruction.includes('novelty 0.90'), false)
   assert.doesNotMatch(sectorBrief.instruction, /\b(?:Decide|Choose|Pick|Explore|Drift)\b/i)
   assert.match(sectorBrief.reason, /affordance sector_1_45deg, novelty 0\.90/)
 
@@ -1001,7 +1002,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     objectInspectionBrief.instruction,
-    'Internal attention shift (drive: object_inspection; focus: remote (novelty 0.96, bearing -12°, 1.1m), Greg also in view, stationary 18s; affect: steady baseline; recent context: quiet for 120s).',
+    'Autonomous state snapshot (human: Greg visible (last heard 120s ago, unanswered autonomous utterances: 0); body: stance stand, stationary 18s, last move receipt: none; affect: steady baseline; spatial: visible entities: remote (bearing -12°, 1.1m), sectors 6/8 observed, 2/8 unobserved; context: quiet for 120s).',
   )
 
   const settledBrief = buildGroundedSalienceBrief({
@@ -1027,7 +1028,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     settledBrief.instruction,
-    'Internal attention shift (drive: open_attention; focus: all nearby sectors recently observed, stationary 30s; affect: steady baseline; recent context: quiet for 600s).',
+    'Autonomous state snapshot (human: none in view (last heard 600s ago, unanswered autonomous utterances: 0); body: stance stand, stationary 30s, last move receipt: none; affect: steady baseline; spatial: visible entities: none, sectors 8/8 observed, 0/8 unobserved; context: quiet for 600s).',
   )
 
   const baseSocialEvidence = {
@@ -1055,7 +1056,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     socialPersonAndTurnBrief.instruction,
-    'Internal attention shift (drive: social_engagement; focus: Greg in view, stationary 8s; affect: steady baseline; recent context: last human turn "come back to base!" (45s ago)).',
+    'Autonomous state snapshot (human: Greg visible (last heard 45s ago, unanswered autonomous utterances: 0); body: stance stand, stationary 8s, last move receipt: none; affect: steady baseline; spatial: visible entities: none, sectors 6/8 observed, 2/8 unobserved; context: last human turn "come back to base!" (45s ago)).',
   )
 
   const socialPersonOnlyBrief = buildGroundedSalienceBrief({
@@ -1069,7 +1070,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     socialPersonOnlyBrief.instruction,
-    'Internal attention shift (drive: social_engagement; focus: Greg in view, stationary 8s; affect: steady baseline; recent context: quiet for 45s).',
+    'Autonomous state snapshot (human: Greg visible (last heard 45s ago, unanswered autonomous utterances: 0); body: stance stand, stationary 8s, last move receipt: none; affect: steady baseline; spatial: visible entities: none, sectors 6/8 observed, 2/8 unobserved; context: quiet for 45s).',
   )
 
   const socialRecentTurnBrief = buildGroundedSalienceBrief({
@@ -1083,7 +1084,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     socialRecentTurnBrief.instruction,
-    'Internal attention shift (drive: social_engagement; focus: social presence and recent conversational context, stationary 8s; affect: steady baseline; recent context: last human turn "come back to base!" (45s ago)).',
+    'Autonomous state snapshot (human: none in view (last heard 45s ago, unanswered autonomous utterances: 0); body: stance stand, stationary 8s, last move receipt: none; affect: steady baseline; spatial: visible entities: none, sectors 6/8 observed, 2/8 unobserved; context: last human turn "come back to base!" (45s ago)).',
   )
 
   const socialDriveOnlyBrief = buildGroundedSalienceBrief({
@@ -1098,7 +1099,7 @@ test('Salience Governor exploration brief, stale sector affordance filtering, an
   })
   assert.equal(
     socialDriveOnlyBrief.instruction,
-    'Internal attention shift (drive: social_engagement; focus: social presence and recent conversational context, stationary 8s; affect: steady baseline; recent context: quiet for 45s).',
+    'Autonomous state snapshot (human: none in view (last heard 45s ago, unanswered autonomous utterances: 0); body: stance stand, stationary 8s, last move receipt: none; affect: steady baseline; spatial: visible entities: none, sectors 6/8 observed, 2/8 unobserved; context: quiet for 45s).',
   )
 
   // 2. extractObservationSalienceEvidence ignores explore_sector affordances for recently seen sectors (lastSeenSecAgo <= 180)
@@ -1876,7 +1877,7 @@ test('autonomy briefs and system dispatch summaries omit raw desire IDs, status 
   })
   assert.equal(
     brief.instruction,
-    'Internal attention shift (drive: desire_pursuit; focus: approved cue-recalled desire "Check pet water bowl in kitchen" cued by water bowl; affect: steady baseline; recent context: no active dialogue thread).',
+    'Autonomous state snapshot (human: none in view (unanswered autonomous utterances: 0); body: stance stand, last move receipt: none; affect: steady baseline; spatial: visible entities: none, sectors unknown; context: approved cue-recalled desire "Check pet water bowl in kitchen" cued by water bowl; no active dialogue thread).',
   )
   assert.doesNotMatch(brief.instruction, /id=desire-|status=|\(\d+%\)/)
 
@@ -1886,7 +1887,7 @@ test('autonomy briefs and system dispatch summaries omit raw desire IDs, status 
   })
   assert.equal(
     dispatchContent,
-    'Internal attention shift (drive: desire_pursuit; focus: approved cue-recalled desire "Check pet water bowl in kitchen" cued by water bowl; affect: steady baseline; recent context: no active dialogue thread).',
+    'Autonomous state snapshot (human: none in view (unanswered autonomous utterances: 0); body: stance stand, last move receipt: none; affect: steady baseline; spatial: visible entities: none, sectors unknown; context: approved cue-recalled desire "Check pet water bowl in kitchen" cued by water bowl; no active dialogue thread).',
   )
   assert.doesNotMatch(dispatchContent, /Intention:|Reason:|SubconsciousCore|conf=|EVC=|drive=|id=desire-/)
 
@@ -2109,7 +2110,7 @@ test('Agency approval boundary: unapproved cue-recalled desires never dispatch r
   assert.equal(approvedOut.assessment.selected[0]?.operationId, 'robot-autonomy-executor')
   assert.equal(
     approvedOut.assessment.selected[0]?.instruction,
-    'Internal attention shift (drive: desire_pursuit; focus: approved cue-recalled desire "Check pet water bowl in kitchen" cued by water bowl; affect: balanced; recent context: no active dialogue thread).',
+    'Autonomous state snapshot (human: none in view (unanswered autonomous utterances: 0); body: stance stand, last move receipt: none; affect: balanced; spatial: visible entities: none, sectors unknown; context: approved cue-recalled desire "Check pet water bowl in kitchen" cued by water bowl; no active dialogue thread).',
   )
   assert.equal(approvedOut.salience.cueRecalledDesires?.[0]?.desireId, approvedCue.desireId)
 

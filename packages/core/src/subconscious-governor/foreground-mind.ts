@@ -20,31 +20,18 @@ import type { ExecutionStore } from '../durable-execution/store.js';
 import type { EnvironmentObservation } from '../environment-interface/types.js';
 import { isImplausibleCompanionAffordanceLabel, sanitizePlausibleSceneSummary } from '../types/environment.js';
 import type {
-  CueRecalledDesire,
-  ForegroundEnvironmentContext,
-  ForegroundMindState,
-  ForegroundShortTermGoalOutcome,
-  ForegroundSocialEncounter,
-  HomeostaticAffectState,
+  CueRecalledDesire, ForegroundEnvironmentContext,
+  ForegroundHumanPresenceState, ForegroundMindState, ForegroundShortTermGoalOutcome,
+  ForegroundSocialEncounter, HomeostaticAffectState,
 } from './types.js';
 
 export interface EmbodiedExecutionScope {
-  sessionId: string | null;
-  robotId: string | null;
-  environmentId?: string | null;
-  isSimulated?: boolean;
+  sessionId: string | null; robotId: string | null; environmentId?: string | null; isSimulated?: boolean;
 }
-
 export interface EmbodiedBodyProvenance {
-  robotId?: string;
-  environmentSessionId?: string;
-  environmentId?: string;
-  isSimulated: boolean;
+  robotId?: string; environmentSessionId?: string; environmentId?: string; isSimulated: boolean;
 }
-
-type ScopedForegroundMindState = ForegroundMindState & {
-  activeInnerThreadScope?: EmbodiedExecutionScope | null;
-};
+type ScopedForegroundMindState = ForegroundMindState & { activeInnerThreadScope?: EmbodiedExecutionScope | null };
 
 export function resolveObservationRobotId(
   observation?: Pick<EnvironmentObservation, 'state'> | null,
@@ -95,20 +82,10 @@ export function matchesEmbodiedScope(
   target: EmbodiedExecutionScope,
   current: EmbodiedExecutionScope,
 ): boolean {
-  if (target.sessionId && current.sessionId && target.sessionId !== current.sessionId) {
-    return false;
-  }
-  if (target.robotId && current.robotId && target.robotId !== current.robotId) {
-    return false;
-  }
-  if (target.environmentId && current.environmentId && target.environmentId !== current.environmentId) {
-    return false;
-  }
-  if (
-    typeof target.isSimulated === 'boolean'
-    && typeof current.isSimulated === 'boolean'
-    && target.isSimulated !== current.isSimulated
-  ) {
+  if (target.sessionId && current.sessionId && target.sessionId !== current.sessionId) return false;
+  if (target.robotId && current.robotId && target.robotId !== current.robotId) return false;
+  if (target.environmentId && current.environmentId && target.environmentId !== current.environmentId) return false;
+  if (typeof target.isSimulated === 'boolean' && typeof current.isSimulated === 'boolean' && target.isSimulated !== current.isSimulated) {
     return false;
   }
   return true;
@@ -135,52 +112,28 @@ function sanitizeEmbodiedScope(raw: unknown): EmbodiedExecutionScope | null {
 }
 
 const OPERATIONAL_STATUS_DIALOGUE_SOURCES = new Set([
-  'robot-autonomy-controller',
-  'agency-system',
-  'desire-planner',
-  'desire-executor',
-  'desire-thought',
-  'curator',
-  'organizer',
-  'environment-training-curator',
+  'robot-autonomy-controller', 'agency-system', 'desire-planner', 'desire-executor',
+  'desire-thought', 'curator', 'organizer', 'environment-training-curator',
 ]);
-
 const OPERATIONAL_STATUS_AGENT_IDS = new Set([
-  'robot-autonomy-controller',
-  'desire-generator',
-  'desire-planner',
-  'desire-executor',
-  'curator',
-  'organizer',
-  'environment-training-curator',
+  'robot-autonomy-controller', 'desire-generator', 'desire-planner', 'desire-executor',
+  'curator', 'organizer', 'environment-training-curator',
 ]);
-
 const OPERATIONAL_STATUS_META_TYPES = new Set([
-  'desire_generation',
-  'desire_plan_review',
-  'desire_execution_status',
-  'desire_checkin_start',
-  'desire_checkin',
-  'desire_outcome_review',
-  'desire_thought',
-  'autonomy_intention',
-  'autonomy_dispatch',
+  'desire_generation', 'desire_plan_review', 'desire_execution_status', 'desire_checkin_start',
+  'desire_checkin', 'desire_outcome_review', 'desire_thought', 'autonomy_intention', 'autonomy_dispatch',
 ]);
-
 const OPERATIONAL_STATUS_TAGS = new Set([
-  'autonomy-intention',
-  'autonomy-dispatch',
-  'agency',
-  'desire-generation',
-  'desire-thought',
+  'autonomy-intention', 'autonomy-dispatch', 'agency', 'desire-generation', 'desire-thought',
 ]);
 
 const OPERATIONAL_STATUS_TEXT_PATTERNS: readonly RegExp[] = [
   /^Desire Agent reviewed\s+\d+\s+new evidence items:/i,
   /Pending work is tracked by Agency;\s*only an approved plan may execute\.?$/i,
   /^Intention:\s+[\s\S]*\bReason:\s*SubconsciousCore\b/i,
-  /^Intention:\s+(?:Pursue cue-recalled desire|Nurture and evaluate desire|Full Auto (?:curiosity wakeup|social check-in|wakeup):|Explore one genuine self-directed question in private inner dialogue|Drift through a calm waking daydream|Formulate one concise, natural text-only conversational question|Follow an associative private train of thought|Assess current companion mood and persona facet|Internal attention shift\s*\(drive:)/i,
+  /^Intention:\s+(?:Pursue cue-recalled desire|Nurture and evaluate desire|Full Auto (?:curiosity wakeup|social check-in|wakeup):|Explore one genuine self-directed question in private inner dialogue|Drift through a calm waking daydream|Formulate one concise, natural text-only conversational question|Follow an associative private train of thought|Assess current companion mood and persona facet|Internal attention shift\s*\(drive:|Autonomous state snapshot\s*\()/i,
   /^Internal attention shift\s*\(drive:/i,
+  /^Autonomous state snapshot\s*\(/i,
   /^Nurture and evaluate desire\s+"[^"]+"\s+against current context\.?$/i,
   /^Full Auto (?:curiosity wakeup|social check-in|wakeup):\s+/i,
   /^(?:📚\s*)?Curated\s+\d+\s+memories\b/i,
@@ -241,7 +194,6 @@ export function isOperationalStatusInnerEntry(
 
 const FOREGROUND_MIND_FILENAME = 'foreground-mind.json';
 const HOMEOSTATIC_TAU_SECONDS = 300; // 5-minute smooth relaxation horizon toward calm baseline
-const STILLNESS_BOREDOM_TAU_SECONDS = 40; // Smooth physical stillness boredom/curiosity recovery horizon
 const MAX_RECENT_ENCOUNTERS = 32;
 const MAX_CUE_RECALLED_DESIRES = 12;
 const MAX_RECENT_SHORT_TERM_OUTCOMES = 6;
@@ -296,34 +248,21 @@ function flushForegroundMindToDisk(key: string): void {
 }
 
 function clamp(val: number, min: number, max: number): number {
-  if (!Number.isFinite(val)) return min;
-  return Math.max(min, Math.min(max, val));
+  return !Number.isFinite(val) ? min : Math.max(min, Math.min(max, val));
 }
-
-function clamp01(val: number): number {
-  return clamp(val, 0, 1);
-}
+function clamp01(val: number): number { return clamp(val, 0, 1); }
 
 function compactSummary(raw: unknown, maxChars = MAX_SUMMARY_CHARS): string {
   if (typeof raw !== 'string') return '';
-  const cleaned = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
-    .replace(/<\/?think>/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  return `${cleaned.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
+  const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, ' ').replace(/<\/?think>/gi, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
 }
 
 function normalizeIsoTimestamp(raw?: string | number | null): string {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return new Date(raw).toISOString();
-  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return new Date(raw).toISOString();
   if (typeof raw === 'string' && raw.trim()) {
     const parsed = Date.parse(raw);
-    if (Number.isFinite(parsed)) {
-      return new Date(parsed).toISOString();
-    }
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
   }
   return new Date().toISOString();
 }
@@ -387,9 +326,10 @@ function cloneForegroundMindState(state: ScopedForegroundMindState): ScopedForeg
         }
       : {}),
     ...(state.recentShortTermOutcomes !== undefined
-      ? {
-          recentShortTermOutcomes: state.recentShortTermOutcomes.map(item => ({ ...item })),
-        }
+      ? { recentShortTermOutcomes: state.recentShortTermOutcomes.map(item => ({ ...item })) }
+      : {}),
+    ...(state.humanPresence !== undefined
+      ? { humanPresence: state.humanPresence ? { ...state.humanPresence } : null }
       : {}),
     affect: { ...state.affect },
     activeFacet: state.activeFacet,
@@ -590,13 +530,10 @@ function normalizeLoadedState(raw: unknown, fallbackFacet: string): ScopedForegr
     }
   }
 
+  const humanPresence = sanitizeHumanPresenceState(obj.humanPresence);
   const rawActiveInnerThread = compactSummary(obj.activeInnerThread);
-  const activeInnerThread = isOperationalStatusSummaryText(rawActiveInnerThread)
-    ? ''
-    : rawActiveInnerThread;
-  const activeInnerThreadScope = activeInnerThread
-    ? sanitizeEmbodiedScope(obj.activeInnerThreadScope)
-    : null;
+  const activeInnerThread = isOperationalStatusSummaryText(rawActiveInnerThread) ? '' : rawActiveInnerThread;
+  const activeInnerThreadScope = activeInnerThread ? sanitizeEmbodiedScope(obj.activeInnerThreadScope) : null;
 
   return {
     version: 1,
@@ -611,6 +548,7 @@ function normalizeLoadedState(raw: unknown, fallbackFacet: string): ScopedForegr
     parkedObjectiveSummary,
     ...(environmentContext ? { environmentContext } : {}),
     ...(recentShortTermOutcomes.length > 0 ? { recentShortTermOutcomes } : {}),
+    ...(humanPresence ? { humanPresence } : {}),
     affect: sanitizeAffect(obj.affect as Partial<HomeostaticAffectState> | undefined),
     activeFacet: typeof obj.activeFacet === 'string' && obj.activeFacet.trim() ? obj.activeFacet.trim() : fallbackFacet,
   };
@@ -1076,11 +1014,73 @@ export function recordParkedObjectiveInForegroundMind(
   return persistAndEmitForegroundMind(username, current);
 }
 
+function wrapSignedPresenceDeg(deg: number): number {
+  let d = deg % 360;
+  if (d > 180) d -= 360;
+  if (d <= -180) d += 360;
+  return Object.is(d, -0) ? 0 : d;
+}
+
+export function sanitizeHumanPresenceState(raw: unknown): ForegroundHumanPresenceState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const personName = compactSummary(rec.personName, 64);
+  if (!personName) return null;
+  const relationship = rec.relationship === 'owner' || rec.relationship === 'known' || rec.relationship === 'unknown'
+    ? rec.relationship : 'known';
+  const parseIso = (v: unknown): string | undefined => {
+    if (typeof v !== 'string' || !v.trim()) return undefined;
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : undefined;
+  };
+  const lastSeenAt = parseIso(rec.lastSeenAt);
+  const lastHeardAt = parseIso(rec.lastHeardAt);
+  const lastAutoAt = parseIso(rec.lastAutonomousSpeechAt);
+  const rawUnanswered = typeof rec.unansweredAutonomousCount === 'number' && Number.isFinite(rec.unansweredAutonomousCount)
+    ? rec.unansweredAutonomousCount
+    : (typeof rec.unansweredBidCount === 'number' && Number.isFinite(rec.unansweredBidCount) ? rec.unansweredBidCount : 0);
+  return {
+    personName, relationship, currentlyVisible: rec.currentlyVisible === true,
+    ...(lastSeenAt ? { lastSeenAt } : {}), ...(lastHeardAt ? { lastHeardAt } : {}),
+    ...(typeof rec.secondsSinceLastSeen === 'number' && Number.isFinite(rec.secondsSinceLastSeen)
+      ? { secondsSinceLastSeen: Math.max(0, Math.round(rec.secondsSinceLastSeen)) } : {}),
+    ...(typeof rec.secondsSinceLastHeard === 'number' && Number.isFinite(rec.secondsSinceLastHeard)
+      ? { secondsSinceLastHeard: Math.max(0, Math.round(rec.secondsSinceLastHeard)) } : {}),
+    ...(typeof rec.egocentricBearingDeg === 'number' && Number.isFinite(rec.egocentricBearingDeg)
+      ? { egocentricBearingDeg: Number(wrapSignedPresenceDeg(rec.egocentricBearingDeg).toFixed(1)) } : {}),
+    ...(typeof rec.worldDirectionDeg === 'number' && Number.isFinite(rec.worldDirectionDeg)
+      ? { worldDirectionDeg: Number((((rec.worldDirectionDeg % 360) + 360) % 360).toFixed(1)) } : {}),
+    ...(typeof rec.rangeMeters === 'number' && Number.isFinite(rec.rangeMeters)
+      ? { rangeMeters: Number(rec.rangeMeters.toFixed(2)) } : {}),
+    unansweredAutonomousCount: Math.max(0, Math.floor(rawUnanswered)),
+    ...(lastAutoAt ? { lastAutonomousSpeechAt: lastAutoAt } : {}),
+    ...(typeof rec.secondsSinceLastAutonomousSpeech === 'number' && Number.isFinite(rec.secondsSinceLastAutonomousSpeech)
+      ? { secondsSinceLastAutonomousSpeech: Math.max(0, Math.round(rec.secondsSinceLastAutonomousSpeech)) } : {}),
+  };
+}
+
+export function recordHumanPresenceInForegroundMind(
+  username: string,
+  humanPresence: ForegroundHumanPresenceState | null,
+  options?: { persistToDisk?: boolean },
+): ForegroundMindState {
+  const current = readForegroundMindState(username);
+  current.humanPresence = humanPresence ? sanitizeHumanPresenceState(humanPresence) : null;
+  current.updatedAt = new Date().toISOString();
+  if (options?.persistToDisk === false) {
+    const key = username.trim() || 'anonymous';
+    const storedCopy = cloneForegroundMindState(current);
+    foregroundMindCache.set(key, { state: storedCopy, diskMtimeMs: foregroundMindCache.get(key)?.diskMtimeMs });
+    return cloneForegroundMindState(storedCopy);
+  }
+  return persistAndEmitForegroundMind(username, current);
+}
+
 /**
  * Smoothly integrates homeostatic affect over `dtSeconds` with continuous-time rate scaling
- * (`dtScale`), exponential relaxation toward `DEFAULT_HOMEOSTATIC_AFFECT` (or a stillness-driven
- * boredom/curiosity equilibrium while an awake connected body stands idle), clamps `valence` to
- * `[-1, 1]` and all other channels to `[0, 1]`, and persists the updated `ForegroundMindState`.
+ * (`dtScale`) and exponential relaxation toward `DEFAULT_HOMEOSTATIC_AFFECT`, clamping
+ * `valence` to `[-1, 1]` and all other channels to `[0, 1]`. Physical stillness is passed
+ * strictly as a raw scalar in `bodyAndCompute` rather than driving a hardcoded boredom ramp.
  */
 export function evolveHomeostaticAffect(
   username: string,
@@ -1092,6 +1092,7 @@ export function evolveHomeostaticAffect(
     bodyConnected?: boolean;
     secondsStationary?: number | null;
     activeWork?: boolean;
+    nowMs?: number;
   },
 ): ForegroundMindState {
   const current = readForegroundMindState(username);
@@ -1101,63 +1102,28 @@ export function evolveHomeostaticAffect(
 
   const activeWork = options?.activeWork === true;
   const alphaWork = activeWork ? 1 - Math.exp(-safeDt / 25) : alpha;
-  const stillnessActive = Boolean(
-    options?.bodyConnected === true
-    && !activeWork
-    && typeof options?.secondsStationary === 'number'
-    && Number.isFinite(options.secondsStationary)
-    && options.secondsStationary > 15,
-  );
-  const stillness01 = stillnessActive
-    ? clamp01((options!.secondsStationary! - 15) / 95)
-    : 0;
-  const alphaStill = stillness01 > 0
-    ? 1 - Math.exp(-safeDt / STILLNESS_BOREDOM_TAU_SECONDS)
-    : alpha;
-  const targetRestlessness = DEFAULT_HOMEOSTATIC_AFFECT.restlessness + 0.56 * stillness01;
-  const targetCuriosity = activeWork ? 0.42 : DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive + 0.28 * stillness01;
-  const targetCognitiveLoad = activeWork
-    ? Math.max(current.affect.cognitiveLoad, 0.42)
-    : DEFAULT_HOMEOSTATIC_AFFECT.cognitiveLoad;
+  const targetRestlessness = DEFAULT_HOMEOSTATIC_AFFECT.restlessness;
+  const targetCuriosity = activeWork ? 0.42 : DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive;
+  const targetCognitiveLoad = activeWork ? Math.max(current.affect.cognitiveLoad, 0.42) : DEFAULT_HOMEOSTATIC_AFFECT.cognitiveLoad;
 
-  const relax = (
-    curr: number,
-    target: number,
-    d: number | undefined,
-    channelAlpha = alpha,
-  ): number => {
+  const relax = (curr: number, target: number, d: number | undefined, channelAlpha = alpha): number => {
     const decayed = curr + (target - curr) * channelAlpha;
     const step = typeof d === 'number' && Number.isFinite(d) ? d * dtScale : 0;
     return decayed + step;
   };
 
-  const curiosityAlpha = activeWork ? alphaWork : (stillness01 > 0 && current.affect.curiosityDrive < targetCuriosity ? alphaStill : alpha);
-  const restlessnessAlpha = activeWork ? alphaWork : (stillness01 > 0 && current.affect.restlessness < targetRestlessness ? alphaStill : alpha);
+  const workAlpha = activeWork ? alphaWork : alpha;
   const curiosityDelta = activeWork ? Math.min(0, delta.curiosityDrive ?? 0) : delta.curiosityDrive;
   const restlessnessDelta = activeWork ? Math.min(0, delta.restlessness ?? 0) : delta.restlessness;
   const cognitiveLoadDelta = activeWork ? Math.max(0, delta.cognitiveLoad ?? 0) : delta.cognitiveLoad;
 
   current.affect = {
-    valence: clamp(
-      relax(current.affect.valence, DEFAULT_HOMEOSTATIC_AFFECT.valence, delta.valence),
-      -1,
-      1,
-    ),
-    arousal: clamp01(
-      relax(current.affect.arousal, DEFAULT_HOMEOSTATIC_AFFECT.arousal, delta.arousal),
-    ),
-    socialWarmth: clamp01(
-      relax(current.affect.socialWarmth, DEFAULT_HOMEOSTATIC_AFFECT.socialWarmth, delta.socialWarmth),
-    ),
-    curiosityDrive: clamp01(
-      relax(current.affect.curiosityDrive, targetCuriosity, curiosityDelta, curiosityAlpha),
-    ),
-    restlessness: clamp01(
-      relax(current.affect.restlessness, targetRestlessness, restlessnessDelta, restlessnessAlpha),
-    ),
-    cognitiveLoad: clamp01(
-      relax(current.affect.cognitiveLoad, targetCognitiveLoad, cognitiveLoadDelta, activeWork ? alphaWork : alpha),
-    ),
+    valence: clamp(relax(current.affect.valence, DEFAULT_HOMEOSTATIC_AFFECT.valence, delta.valence), -1, 1),
+    arousal: clamp01(relax(current.affect.arousal, DEFAULT_HOMEOSTATIC_AFFECT.arousal, delta.arousal)),
+    socialWarmth: clamp01(relax(current.affect.socialWarmth, DEFAULT_HOMEOSTATIC_AFFECT.socialWarmth, delta.socialWarmth)),
+    curiosityDrive: clamp01(relax(current.affect.curiosityDrive, targetCuriosity, curiosityDelta, workAlpha)),
+    restlessness: clamp01(relax(current.affect.restlessness, targetRestlessness, restlessnessDelta, workAlpha)),
+    cognitiveLoad: clamp01(relax(current.affect.cognitiveLoad, targetCognitiveLoad, cognitiveLoadDelta, workAlpha)),
   };
 
   if (typeof activeFacet === 'string' && activeFacet.trim()) {
@@ -1208,6 +1174,7 @@ export interface SubconsciousCompanionContextSummary {
   parkedObjective: ForegroundMindState['parkedObjectiveSummary'];
   environmentContext?: ForegroundEnvironmentContext | null;
   recentShortTermOutcomes?: ForegroundShortTermGoalOutcome[];
+  humanPresence?: ForegroundHumanPresenceState | null;
 }
 
 export function resolveObservationEnvironmentIdentity(
@@ -1456,21 +1423,11 @@ export function recordShortTermGoalOutcomeInForegroundMind(
  * companion's ongoing working mind for `Environment Mode` `messages[1]`,
  * `Reflector`, and `Desire Agent`.
  */
-function isFreshResidueTimestamp(
-  recordedAt: string | undefined,
-  referenceNowMs: number | undefined,
-  maxAgeMs: number,
-): boolean {
-  if (typeof referenceNowMs !== 'number' || !Number.isFinite(referenceNowMs)) {
-    return true;
-  }
-  if (typeof recordedAt !== 'string' || !recordedAt.trim()) {
-    return false;
-  }
+function isFreshResidueTimestamp(recordedAt: string | undefined, referenceNowMs: number | undefined, maxAgeMs: number): boolean {
+  if (typeof referenceNowMs !== 'number' || !Number.isFinite(referenceNowMs)) return true;
+  if (typeof recordedAt !== 'string' || !recordedAt.trim()) return false;
   const recordedMs = Date.parse(recordedAt);
-  if (!Number.isFinite(recordedMs)) {
-    return false;
-  }
+  if (!Number.isFinite(recordedMs)) return false;
   const ageMs = referenceNowMs - recordedMs;
   return ageMs >= -60_000 && ageMs <= maxAgeMs;
 }
@@ -1549,25 +1506,19 @@ export function buildSubconsciousCompanionContext(
     parkedObjective: scopedParked,
     ...(state.environmentContext ? { environmentContext: { ...state.environmentContext } } : {}),
     ...(scopedOutcomes.length > 0 ? { recentShortTermOutcomes: scopedOutcomes.map(item => ({ ...item })) } : {}),
+    ...(state.humanPresence ? { humanPresence: { ...state.humanPresence } } : {}),
   };
 }
 
-/**
- * Clears the in-memory `ForegroundMindState` cache (for process-restart tests or profile switch).
- */
+/** Clears the in-memory `ForegroundMindState` cache (for process-restart tests or profile switch). */
 export function clearForegroundEnvironmentContext(username?: string): void {
   if (username !== undefined) {
-    const key = username.trim() || 'anonymous';
-    const entry = foregroundMindCache.get(key);
-    if (entry?.state.environmentContext) {
-      delete entry.state.environmentContext;
-    }
+    const entry = foregroundMindCache.get(username.trim() || 'anonymous');
+    if (entry?.state.environmentContext) delete entry.state.environmentContext;
     return;
   }
   for (const entry of foregroundMindCache.values()) {
-    if (entry.state.environmentContext) {
-      delete entry.state.environmentContext;
-    }
+    if (entry.state.environmentContext) delete entry.state.environmentContext;
   }
 }
 
@@ -1575,20 +1526,13 @@ export function resetForegroundMindCache(username?: string): void {
   if (username !== undefined) {
     const key = username.trim() || 'anonymous';
     const pending = pendingDiskFlushes.get(key);
-    if (pending) {
-      clearImmediate(pending);
-      pendingDiskFlushes.delete(key);
-    }
+    if (pending) { clearImmediate(pending); pendingDiskFlushes.delete(key); }
     foregroundMindCache.delete(key);
   } else {
-    for (const handle of pendingDiskFlushes.values()) {
-      clearImmediate(handle);
-    }
+    for (const handle of pendingDiskFlushes.values()) clearImmediate(handle);
     pendingDiskFlushes.clear();
     foregroundMindCache.clear();
   }
 }
 
-registerForegroundMindHooks({
-  recordParkedObjective: recordParkedObjectiveInForegroundMind,
-});
+registerForegroundMindHooks({ recordParkedObjective: recordParkedObjectiveInForegroundMind });

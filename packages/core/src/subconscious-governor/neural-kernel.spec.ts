@@ -1404,7 +1404,8 @@ test('Scenario (g): Realistic conversation buffer + passive nascent desires do n
     `5 Hz dt-scaled integration must not collapse restlessness to 0 (got ${state.affect.restlessness})`,
   );
 
-  // 2b. Prolonged physical stillness (`secondsStationary = 90s`, `bodyConnected = true`, `activeWork = false`) raises restlessness and curiosityDrive above baseline
+  // 2b. Physical stillness (`secondsStationary = 90s`) does NOT artificially ramp restlessness/curiosityDrive above baseline via a hardcoded boredom timer
+  const afterDipCuriosity = state.affect.curiosityDrive;
   for (let tick = 0; tick < 450; tick += 1) {
     state = evolveHomeostaticAffect(
       testUser,
@@ -1415,12 +1416,258 @@ test('Scenario (g): Realistic conversation buffer + passive nascent desires do n
     );
   }
   assert.ok(
-    state.affect.restlessness > DEFAULT_HOMEOSTATIC_AFFECT.restlessness + 0.15,
-    `Prolonged stillness must raise restlessness well above baseline ${DEFAULT_HOMEOSTATIC_AFFECT.restlessness} (got ${state.affect.restlessness})`,
+    state.affect.restlessness <= DEFAULT_HOMEOSTATIC_AFFECT.restlessness + 0.01,
+    `Zero-delta stillness must never ramp restlessness above baseline ${DEFAULT_HOMEOSTATIC_AFFECT.restlessness} (got ${state.affect.restlessness})`,
   );
   assert.ok(
-    state.affect.curiosityDrive > DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive + 0.08,
-    `Prolonged stillness must raise curiosityDrive above baseline ${DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive} (got ${state.affect.curiosityDrive})`,
+    state.affect.curiosityDrive > afterDipCuriosity
+      && state.affect.curiosityDrive <= DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive + 0.01,
+    `Zero-delta stillness must relax smoothly toward baseline ${DEFAULT_HOMEOSTATIC_AFFECT.curiosityDrive} without exceeding it (got ${state.affect.curiosityDrive})`,
   );
   resetForegroundMindCache();
+});
+
+test('Scenario (h): Learned raw-state familiar restraint holds subconscious on quiet co-presence, heavy emotional dialogue, idle slip/stall, and unanswered autonomous bids while escalating organically on receptive social context', () => {
+  const model = loadSubconsciousCoreFromDir();
+  const standGoal = makeGoalToken({
+    id: 'stand-familiar',
+    kind: 'standing_goal',
+    title: 'Standing goal: Be a perceptive, warm, genuine embodied companion with Greg',
+  });
+  const deskEntity = makeSceneEntity({
+    trackId: 'desk-familiar',
+    label: 'desk',
+    semanticText: 'wooden office desk',
+    bearingDeg: 10,
+    rangeMeters: 2.3,
+    novelty: 0.04,
+    inspected: true,
+    ageSeconds: 95,
+  });
+
+  // 1. Quiet co-presence with recently seen/heard owner (even at 160s stationary with unexplored sectors behind)
+  const copresenceBody = makeBodyToken({
+    connected: true,
+    unexploredRatio: 0.45,
+    secondsStationary: 160,
+    secSinceHumanSpeech: 24,
+  });
+  const copresenceOut = new SubconsciousGovernorSession(model).step(
+    makeTokenSet({
+      sceneEntities: [
+        makeSceneEntity({
+          trackId: 'greg-copresence',
+          label: 'person',
+          personName: 'Greg',
+          semanticText: 'person:Greg (owner)',
+          isPerson: true,
+          isOwner: true,
+          isKnown: true,
+          bearingDeg: -8,
+          rangeMeters: 1.5,
+          justAppeared: false,
+          greetedRecently: true,
+          ageSeconds: 120,
+        }),
+        deskEntity,
+      ],
+      bodyAndCompute: copresenceBody,
+      personaAffect: makePersonaToken({
+        ownerPresent: true,
+        curiosityDrive: 0.48,
+        restlessness: 0.18,
+      }),
+      goalsDesiresObjectives: [standGoal],
+      streamMemories: [
+        makeStreamToken({
+          id: 'copres-u',
+          sourceKind: 'human_turn',
+          speaker: 'Greg',
+          text: 'Greg: Thanks Ainekio, it really makes the studio feel alive having you around!',
+          ageSeconds: 24,
+          valence: 0.35,
+          importance: 0.75,
+        }),
+        makeStreamToken({
+          id: 'copres-a',
+          sourceKind: 'assistant_turn',
+          speaker: 'self',
+          text: 'Sure thing, I checked that with you—looks all clear now!',
+          ageSeconds: 21,
+          valence: 0.3,
+          importance: 0.65,
+          unanswered: false,
+        }),
+      ],
+    }),
+  );
+  assert.equal(copresenceOut.cortexEscalation.action, 'hold_subconscious');
+  assert.equal(copresenceOut.parallelReflex.fastSocialSpeech, 'silent');
+
+  // 2. Heavy emotional dialogue recency -> hold_subconscious
+  const heavyBody = makeBodyToken({
+    connected: true,
+    unexploredRatio: 0.3,
+    secondsStationary: 95,
+    secSinceHumanSpeech: 35,
+  });
+  const heavyOut = new SubconsciousGovernorSession(model).step(
+    makeTokenSet({
+      sceneEntities: [deskEntity],
+      bodyAndCompute: heavyBody,
+      personaAffect: makePersonaToken({
+        ownerPresent: false,
+        valence: -0.22,
+        curiosityDrive: 0.32,
+        restlessness: 0.14,
+      }),
+      goalsDesiresObjectives: [standGoal],
+      streamMemories: [
+        makeStreamToken({
+          id: 'heavy-u',
+          sourceKind: 'human_turn',
+          speaker: 'Greg',
+          text: 'Greg: Ugh, really heavy family news today—feeling sad and overwhelmed, just sit quietly with me.',
+          ageSeconds: 35,
+          valence: -0.68,
+          importance: 0.88,
+        }),
+        makeStreamToken({
+          id: 'heavy-a',
+          sourceKind: 'assistant_turn',
+          speaker: 'self',
+          text: 'I hear you, Greg—I am right here keeping quiet company beside you.',
+          ageSeconds: 31,
+          valence: 0.15,
+          importance: 0.75,
+          unanswered: false,
+        }),
+      ],
+    }),
+  );
+  assert.equal(heavyOut.cortexEscalation.action, 'hold_subconscious');
+  assert.equal(heavyOut.parallelReflex.fastSocialSpeech, 'silent');
+
+  // 3. High locomotion slip / stall telemetry while idle on an unsuitable perch -> hold_subconscious
+  const stallPerchBody = makeBodyToken({
+    connected: true,
+    activeEmbodiedExec: false,
+    unexploredRatio: 0.72,
+    secondsStationary: 180,
+    secSinceHumanSpeech: 360,
+  });
+  stallPerchBody.scalars[11] = 1; // stall_flag
+  stallPerchBody.scalars[14] = 0.12; // low center clearance / soft perch
+  stallPerchBody.scalars[16] = 0.75; // high blocked_sector_ratio
+  const stallPerchOut = new SubconsciousGovernorSession(model).step(
+    makeTokenSet({
+      sceneEntities: [deskEntity],
+      bodyAndCompute: stallPerchBody,
+      personaAffect: makePersonaToken({
+        ownerPresent: false,
+        curiosityDrive: 0.58,
+        restlessness: 0.44,
+      }),
+      goalsDesiresObjectives: [standGoal],
+      streamMemories: [
+        makeStreamToken({
+          id: 'perch-fg',
+          sourceKind: 'foreground_mind',
+          speaker: 'self',
+          text: 'Foreground mind: quiet idle readiness in studio, watching surroundings',
+          ageSeconds: 3,
+        }),
+      ],
+    }),
+  );
+  assert.equal(stallPerchOut.cortexEscalation.action, 'hold_subconscious');
+
+  // 4. Unanswered autonomous remark (StreamMemoryToken.scalars[14] = 1 on assistant_turn) -> hold_subconscious
+  const unansweredBody = makeBodyToken({
+    connected: true,
+    unexploredRatio: 0.42,
+    secondsStationary: 75,
+    secSinceHumanSpeech: 480,
+  });
+  unansweredBody.scalars[31] = logNorm(20, 1800);
+  const unansweredOut = new SubconsciousGovernorSession(model).step(
+    makeTokenSet({
+      sceneEntities: [deskEntity],
+      bodyAndCompute: unansweredBody,
+      personaAffect: makePersonaToken({
+        ownerPresent: false,
+        curiosityDrive: 0.66,
+        restlessness: 0.34,
+      }),
+      goalsDesiresObjectives: [standGoal],
+      streamMemories: [
+        makeStreamToken({
+          id: 'unans-auto-1',
+          sourceKind: 'assistant_turn',
+          speaker: 'self',
+          text: 'Everything sounds quiet in here right now—how is your project coming along?',
+          ageSeconds: 20,
+          isQuestion: true,
+          valence: 0.22,
+          importance: 0.72,
+          unanswered: true,
+        }),
+      ],
+    }),
+  );
+  assert.equal(
+    unansweredOut.cortexEscalation.action,
+    'hold_subconscious',
+    'Unanswered autonomous remark (scalars[14]=1) must hold subconscious rather than firing daydream or patrol churn',
+  );
+
+  // 5. Receptive social context (owner nearby & greeted, several minutes of calm quiet, zero unanswered bid) -> organic check-in escalation
+  const checkinBody = makeBodyToken({
+    connected: true,
+    unexploredRatio: 0.04,
+    secondsStationary: 150,
+    secSinceHumanSpeech: 420,
+  });
+  checkinBody.scalars[31] = logNorm(420, 1800);
+  const checkinPersona = makePersonaToken({
+    ownerPresent: true,
+    valence: 0.28,
+    curiosityDrive: 0.52,
+    restlessness: 0.25,
+  });
+  checkinPersona.scalars[2] = 0.84; // high social_warmth
+  const checkinOut = new SubconsciousGovernorSession(model).step(
+    makeTokenSet({
+      sceneEntities: [
+        makeSceneEntity({
+          trackId: 'greg-receptive',
+          label: 'person',
+          personName: 'Greg',
+          semanticText: 'person:Greg (owner)',
+          isPerson: true,
+          isOwner: true,
+          isKnown: true,
+          bearingDeg: 6,
+          rangeMeters: 1.7,
+          justAppeared: false,
+          greetedRecently: true,
+          ageSeconds: 300,
+        }),
+      ],
+      bodyAndCompute: checkinBody,
+      personaAffect: checkinPersona,
+      goalsDesiresObjectives: [standGoal],
+      streamMemories: [
+        makeStreamToken({
+          id: 'fg-receptive',
+          sourceKind: 'foreground_mind',
+          speaker: 'self',
+          text: 'Foreground mind: quiet idle readiness in studio, watching surroundings',
+          ageSeconds: 5,
+        }),
+      ],
+    }),
+  );
+  assert.equal(checkinOut.cortexEscalation.action, 'escalate_embodied_loop');
+  assert.equal(checkinOut.cortexEscalation.selectedOperationId, 'robot-autonomy-executor');
 });

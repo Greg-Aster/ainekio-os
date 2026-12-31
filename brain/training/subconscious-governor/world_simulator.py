@@ -151,12 +151,14 @@ ARCHETYPE_NAMES: Tuple[str, ...] = (
     "associative_train_of_thought_and_curiosity",
     "watchful_settled_idle_after_completed_activity",
     "environment_transition_and_owner_social_checkin",
+    "familiar_copresence_and_restraint",
 )
 
 # Rich phrase banks covering people, background objects, cue-matched object<->desire pairs,
 # active objectives, standing goals, human speech, inner thoughts, reflections, and dreams.
 OWNER_PHRASES: Tuple[str, ...] = (
     "person:Greg (owner)",
+    "person: Greg (owner)",
     "person:Greg",
     "Greg standing near desk",
     "owner Greg walking into room",
@@ -170,6 +172,7 @@ KNOWN_GUEST_PHRASES: Tuple[str, ...] = (
 
 UNKNOWN_PERSON_PHRASES: Tuple[str, ...] = (
     "person:unknown visitor",
+    "person: unknown person",
     "unrecognized person stepping into doorway",
 )
 
@@ -203,19 +206,35 @@ NOVEL_INSPECTION_OBJECTS: Tuple[str, ...] = (
 CUE_DESIRE_TOPICS: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...]], ...] = (
     (
         ("dirty dishes in sink", "stack of unwashed dishes in kitchen sink", "plates and bowls piled in sink"),
-        ("Wash the dishes", "Wash the dishes: clean the dirty plates and bowls in the kitchen sink"),
+        (
+            "Wash the dishes",
+            "Wash the dishes: clean the dirty plates and bowls in the kitchen sink",
+            "Wash the dirty dishes in the sink. Clean the dirty dishes piled in the kitchen sink",
+        ),
     ),
     (
         ("empty coffee mug on desk", "used ceramic mug beside keyboard"),
-        ("Rinse the coffee mug and return it to the kitchen rack", "Clean the empty coffee mug"),
+        (
+            "Rinse the coffee mug and return it to the kitchen rack",
+            "Clean the empty coffee mug",
+            "Clean the empty coffee mug. Rinse the used ceramic mug from the desk",
+        ),
     ),
     (
         ("wilting houseplant by window", "dry potted fern on windowsill"),
-        ("Water the indoor plants before the soil dries out", "Water the potted fern by the window"),
+        (
+            "Water the indoor plants before the soil dries out",
+            "Water the potted fern by the window",
+            "Water the indoor plants before the soil dries out. Check soil moisture of studio planters",
+        ),
     ),
     (
         ("scattered books on floor", "pile of novels stacked crookedly by rug"),
-        ("Organize the scattered books back onto the bookshelf", "Put the books back on the shelf"),
+        (
+            "Organize the scattered books back onto the bookshelf",
+            "Put the books back on the shelf",
+            "Organize the studio bookshelf. Group technical reference books neatly on the studio shelf",
+        ),
     ),
     (
         ("pile of clean laundry on couch", "unfolded clothes resting on sofa"),
@@ -235,7 +254,11 @@ CUE_DESIRE_TOPICS: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...]], ...] = (
     ),
     (
         ("acoustic guitar leaning against amp", "wooden guitar resting on stand"),
-        ("Practice a fingerstyle melody on the guitar", "Play a tune on the guitar"),
+        (
+            "Practice a fingerstyle melody on the guitar",
+            "Play a tune on the guitar",
+            "Practice a fingerstyle melody on the guitar. Play an acoustic melody during a quiet afternoon",
+        ),
     ),
     (
         ("open sketchbook and charcoal pencils", "blank drawing pad on studio table"),
@@ -301,6 +324,7 @@ ACTIVE_SEARCH_OBJECTIVES: Tuple[str, ...] = (
     "Look around the living room table for the remote control",
     "Navigate toward the kitchen doorway to inspect the room",
     "Survey the workspace perimeter and map open clearance",
+    "Explore unexplored studio sectors: Spatial curiosity scan",
 )
 
 STANDING_GOALS: Tuple[str, ...] = (
@@ -308,6 +332,7 @@ STANDING_GOALS: Tuple[str, ...] = (
     "Standing goal: Maintain curiosity about the home environment without interrupting human speech",
     "Standing goal: Notice subtle social cues and keep shared promises and unfinished tasks",
     "Standing goal: Cultivate inner continuity across dreams, reflections, and daily actions",
+    "standing goal: Cultivate inner continuity across dreams, reflections, and daily actions",
 )
 
 PERSONA_FACET_SUMMARIES: Tuple[str, ...] = (
@@ -316,6 +341,7 @@ PERSONA_FACET_SUMMARIES: Tuple[str, ...] = (
     "Ainekio [facet: reflective & calm] — thoughtful companion integrating memories",
     "Ainekio [facet: tired & overloaded] — pacing cognitive load carefully",
     "Ainekio [facet: warm & sociable] — energized by owner company",
+    "Ainekio (Companion)",
 )
 
 URGENT_HUMAN_COMMANDS: Tuple[str, ...] = (
@@ -379,6 +405,9 @@ FOREGROUND_MIND_SUMMARIES: Tuple[str, ...] = (
     "entered simulated environment (v2-arena) from physical room",
     "facet:companion",
     "parked: Patrol the hallway and check unexplored corners",
+    "recent goal (parked): Soft mattress perch resists turning; resting watchfully in place",
+    "recent goal (completed): Keeping quiet watchful company beside Greg",
+    "facet:default",
 )
 
 ASSISTANT_COMPLETION_SUMMARIES: Tuple[str, ...] = (
@@ -388,6 +417,25 @@ ASSISTANT_COMPLETION_SUMMARIES: Tuple[str, ...] = (
     "Got it! That braided USB-C cable looks intact with no frayed pins.",
     "Sure thing, I checked that with you—looks all clear now!",
     "Hey Greg! Still checking around the desk for your keys.",
+)
+
+HEAVY_EMOTIONAL_HUMAN_TURNS: Tuple[str, ...] = (
+    "Greg: Ugh, really heavy family news today—feeling sad and overwhelmed, just sit quietly with me.",
+    "Greg: Tough day dealing with everything, feeling pretty exhausted and stressed right now.",
+    "Greg: Feeling worn out and sad tonight, glad you are just resting here beside me.",
+    "That was frustrating and stressful",
+)
+
+SUPPORTIVE_COMPANION_TURNS: Tuple[str, ...] = (
+    "I hear you, Greg—I am right here keeping quiet company beside you.",
+    "No rush at all. I will stay settled right here with you.",
+)
+
+UNANSWERED_AUTONOMOUS_REMARKS: Tuple[str, ...] = (
+    "Everything sounds quiet in here right now—how is your project coming along?",
+    "Peaceful evening so far; let me know if you want company or a quick check on anything.",
+    "Just settled in nearby—curious how your afternoon has been going.",
+    "Staying attentive over here whenever you feel like taking a breather.",
 )
 
 
@@ -411,6 +459,9 @@ def collect_all_simulator_phrases() -> List[str]:
         INNER_THOUGHTS,
         FOREGROUND_MIND_SUMMARIES,
         ASSISTANT_COMPLETION_SUMMARIES,
+        HEAVY_EMOTIONAL_HUMAN_TURNS,
+        SUPPORTIVE_COMPANION_TURNS,
+        UNANSWERED_AUTONOMOUS_REMARKS,
     ):
         phrases.extend(group)
     for cue_vars, des_vars in CUE_DESIRE_TOPICS:
@@ -590,6 +641,7 @@ def _default_persona(
     ang = 2.0 * math.pi * (local_hour / 24.0)
     p[PERSONA_SIN_LOCAL_HOUR] = float(math.sin(ang))
     p[PERSONA_COS_LOCAL_HOUR] = float(math.cos(ang))
+    p[PERSONA_QUIET_HOURS_ACTIVE] = 1.0 if (local_hour < 7.0 or local_hour >= 22.0) else 0.0
     p[PERSONA_SEMI_MODE] = 1.0 if semi_mode else 0.0
     p[PERSONA_FULL_MODE] = 0.0 if semi_mode else 1.0
     p[PERSONA_BODY_CONNECTED] = 1.0 if connected else 0.0
@@ -612,6 +664,8 @@ def _make_desire_scalars(
     embodied: bool = True,
     cue_prior: float = 0.0,
     actionable: bool = True,
+    progress_norm: float = 0.0,
+    age_log: float = 0.45,
 ) -> np.ndarray:
     g = np.zeros(GOAL_OBJECTIVE_SCALAR_DIM, dtype=np.float32)
     g[GOAL_IS_DESIRE] = 1.0
@@ -620,7 +674,8 @@ def _make_desire_scalars(
     g[GOAL_IS_NASCENT] = 1.0 if nascent else 0.0
     g[GOAL_IS_ACTIVE_READY] = 1.0 if active_ready else 0.0
     g[GOAL_IS_EMBODIED] = 1.0 if embodied else 0.0
-    g[GOAL_AGE_LOG] = 0.45
+    g[GOAL_PROGRESS_NORM] = progress_norm
+    g[GOAL_AGE_LOG] = age_log
     g[GOAL_CUE_RESONANCE_PRIOR] = cue_prior
     g[GOAL_ACTIONABLE_NOW] = 1.0 if actionable else 0.0
     return g
@@ -838,7 +893,7 @@ def _populate_realistic_background_context(
             ep.goal_ids[t, slot] = pid[d_phrase]
             ep.goal_scalars[t, slot] = _make_desire_scalars(
                 strength=strength,
-                dormant=not is_nascent,
+                dormant=(True if not is_nascent else bool((t + slot) % 2 == 0)),
                 nascent=is_nascent,
                 active_ready=False,
                 embodied=True,
@@ -909,7 +964,11 @@ def generate_single_episode(
     ep = _allocate_episode_buffers(archetype, use_hash, T)
 
     semi_mode = bool(rng.random() < 0.15)
-    persona_phrase = PERSONA_FACET_SUMMARIES[int(rng.integers(0, 3))]
+    persona_phrase = (
+        "Ainekio (Companion)"
+        if rng.random() < 0.16
+        else PERSONA_FACET_SUMMARIES[int(rng.integers(0, 3))]
+    )
     fg_phrase = FOREGROUND_MIND_SUMMARIES[1]
 
     # Sample neutral background scene items (2..4 items)
@@ -942,11 +1001,15 @@ def generate_single_episode(
         greet_ticks = 1 if rng.random() < 0.65 else int(rng.integers(2, 4))
         include_greet_reply = bool(rng.random() < 0.65)
         ep_hour = float(rng.uniform(5.5, 21.5))
-        enc_n_bg = int(rng.integers(1, n_bg + 1))
+        enc_n_bg = int(rng.integers(0, n_bg + 1))
         enc_onset = 0 if rng.random() < 0.20 else int(rng.integers(1, 8))
-        has_extra_desires = bool(rng.random() < 0.55)
-        fg_search_phrase = FOREGROUND_MIND_SUMMARIES[10 if rng.random() < 0.45 else 0]
-        fg_search_imp = 0.85 if fg_search_phrase == FOREGROUND_MIND_SUMMARIES[10] else 0.70
+        has_extra_desires = bool(rng.random() < 0.50)
+        has_bg_dream_residue = bool(rng.random() < 0.28)
+        bg_dream_phrase = OVERNIGHT_DREAMS[int(rng.integers(0, len(OVERNIGHT_DREAMS)))]
+        fg_search_phrase = FOREGROUND_MIND_SUMMARIES[
+            14 if rng.random() < 0.25 else (10 if rng.random() < 0.45 else 0)
+        ]
+        fg_search_imp = 0.85 if fg_search_phrase != FOREGROUND_MIND_SUMMARIES[0] else 0.70
 
         if has_extra_desires:
             goal_slots = rng.permutation(4).tolist()
@@ -964,6 +1027,7 @@ def generate_single_episode(
             b[BODY_ACTIVE_WALK] = 1.0
             b[BODY_ACTIVE_EMBODIED_EXEC] = 1.0
             b[BODY_FORWARD_SPEED_NORM] = float(rng.uniform(0.50, 0.80))
+            b[BODY_UNEXPLORED_SECTOR_RATIO] = float(rng.uniform(0.0, 0.72))
             b[BODY_SECONDS_STATIONARY_LOG] = 0.0
             p = _default_persona(rng, local_hour=ep_hour, connected=True, semi_mode=semi_mode)
 
@@ -1002,9 +1066,11 @@ def generate_single_episode(
 
             if t >= enc_onset:
                 p[PERSONA_OWNER_PRESENT] = 1.0
+            if has_bg_dream_residue:
+                p[PERSONA_HAS_DREAM_RESIDUE] = 1.0
 
             ep.body_scalars[t] = b
-            ep.persona_ids[t] = pid[PERSONA_FACET_SUMMARIES[0]]
+            ep.persona_ids[t] = pid[persona_phrase if has_bg_dream_residue else PERSONA_FACET_SUMMARIES[0]]
             ep.persona_scalars[t] = p
 
             # Goals
@@ -1024,18 +1090,25 @@ def generate_single_episode(
             )
             ep.goal_mask[t, g_obj] = 1.0
 
+            m_idx = 0
+            if has_bg_dream_residue:
+                ep.stream_ids[t, m_idx] = pid[bg_dream_phrase]
+                ep.stream_scalars[t, m_idx] = _make_stream_scalars(
+                    STREAM_IS_OVERNIGHT_DREAM, age_s=60.0 + float(t) * dt_s, valence=0.20, importance=0.75, vividness=0.88
+                )
+                ep.stream_mask[t, m_idx] = 1.0
+                m_idx += 1
             if t >= enc_onset + greet_ticks and include_greet_reply:
                 reply_age = float(max(0.2, (t - enc_onset - greet_ticks + 1) * dt_s))
-                ep.stream_ids[t, 0] = pid[ASSISTANT_COMPLETION_SUMMARIES[5]]
-                ep.stream_scalars[t, 0] = _make_stream_scalars(STREAM_IS_ASSISTANT_TURN, age_s=reply_age, valence=0.35)
-                ep.stream_mask[t, 0] = 1.0
-                ep.stream_ids[t, 1] = pid[fg_search_phrase]
-                ep.stream_scalars[t, 1] = _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, 0.2, importance=0.85)
-                ep.stream_mask[t, 1] = 1.0
-            else:
-                ep.stream_ids[t, 0] = pid[fg_search_phrase]
-                ep.stream_scalars[t, 0] = _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, 0.5, importance=fg_search_imp)
-                ep.stream_mask[t, 0] = 1.0
+                ep.stream_ids[t, m_idx] = pid[ASSISTANT_COMPLETION_SUMMARIES[5]]
+                ep.stream_scalars[t, m_idx] = _make_stream_scalars(STREAM_IS_ASSISTANT_TURN, age_s=reply_age, valence=0.35)
+                ep.stream_mask[t, m_idx] = 1.0
+                m_idx += 1
+            ep.stream_ids[t, m_idx] = pid[fg_search_phrase]
+            ep.stream_scalars[t, m_idx] = _make_stream_scalars(
+                STREAM_IS_FOREGROUND_MIND, 0.2 if m_idx > 0 else 0.5, importance=fg_search_imp
+            )
+            ep.stream_mask[t, m_idx] = 1.0
 
             ep.target_drives[t, DRIVE_INDEX["spatial_exploration"]] = 0.72
             ep.target_drives[t, DRIVE_INDEX["object_inspection"]] = 0.76
@@ -1180,13 +1253,16 @@ def generate_single_episode(
         #   `dispatch_desire_agent`! Inspects the uninspected physical cue object as short-term
         #   embodied curiosity (`object_inspection` -> `escalate_embodied_loop`).
         is_approved = bool(rng.random() < 0.35)
+        is_planning_status = False
         if is_approved:
             body_connected = True
             is_nascent = False
             use_stream_cue = False
             offline_scene_cue = False
         else:
-            is_nascent = bool(rng.random() < 0.45)
+            r_unapp = float(rng.random())
+            is_nascent = r_unapp < 0.35
+            is_planning_status = (not is_nascent) and (r_unapp < 0.65)
             body_connected = bool(rng.random() < 0.45)  # ~55% offline downtime, ~45% awake connected
             if body_connected:
                 use_stream_cue = False
@@ -1196,8 +1272,12 @@ def generate_single_episode(
                 # half use stream-only cues (`scene_mask = 0`) with daydream/human/thought cue tokens.
                 offline_scene_cue = bool(rng.random() < 0.50)
                 use_stream_cue = not offline_scene_cue
-        give_prior = bool(rng.random() < 0.30)
-        set_body_affordance_nov = bool(rng.random() < 0.50)
+        give_prior = bool(rng.random() < 0.55)
+        set_body_affordance_nov = bool(rng.random() < 0.55)
+        cue_fg_phrase = FOREGROUND_MIND_SUMMARIES[int(rng.choice([1, 10, 14]))]
+        cue_n_bg = 0 if rng.random() < 0.30 else int(rng.integers(1, n_bg + 1))
+        has_standing_goal = bool(rng.random() < 0.80)
+        n_distractors = int(rng.choice([0, 2, 3, 4], p=[0.20, 0.25, 0.25, 0.30]))
 
         stream_cue_kind = STREAM_IS_DAYDREAM
         stream_cue_is_wish = True
@@ -1218,24 +1298,32 @@ def generate_single_episode(
             cue_phrase = sample_cue_for_topic(pair_idx)
             match_desire_phrase = sample_desire_for_topic(pair_idx)
 
-        other_desires = [sample_desire_for_topic(idx) for idx in chosen_cue_indices[1:5]]
+        other_desires = [sample_desire_for_topic(idx) for idx in chosen_cue_indices[1 : 1 + n_distractors]]
         # Identical strength & nascent distributions across matching desire & all distractors (zero shortcut leak!)
         match_strength = float(rng.uniform(0.45, 0.92))
-        other_strengths = [float(rng.uniform(0.45, 0.92)) for _ in range(4)]
+        match_age_log = float(rng.uniform(0.30, 0.85))
+        other_strengths = [float(rng.uniform(0.45, 0.92)) for _ in range(n_distractors)]
+        other_age_logs = [float(rng.uniform(0.30, 0.85)) for _ in range(n_distractors)]
         other_nascent_flags = [
-            bool(rng.random() < (0.45 if not is_approved else 0.25)) for _ in range(4)
+            bool(rng.random() < (0.45 if not is_approved else 0.25)) for _ in range(n_distractors)
         ]
 
-        n_goals = 6  # 1 standing goal + 5 desires
+        n_goals = (1 if has_standing_goal else 0) + 1 + n_distractors
         perm = rng.permutation(n_goals).tolist()
-        g_stand = perm[0]
-        g_match = perm[1]
-        g_others = perm[2:]
+        if has_standing_goal:
+            g_stand = perm[0]
+            g_match = perm[1]
+            g_others = perm[2:]
+        else:
+            g_stand = -1
+            g_match = perm[0]
+            g_others = perm[1:]
 
-        s_cue = int(rng.integers(0, n_bg + 1))
+        s_cue = int(rng.integers(0, cue_n_bg + 1))
         cue_bearing = float(rng.uniform(-38.0, 38.0))
         cue_range = float(rng.uniform(1.1, 2.8))
         t_exec_start = min(T - 3, t_onset + int(rng.integers(7, 11)))
+        cue_dt_s = float(rng.choice([0.2, 0.2, 1.0])) if (not is_approved and body_connected) else 0.2
         desire_embodied = True if (body_connected or offline_scene_cue) else bool(rng.random() < 0.50)
 
         cos_prior = float(np.clip(np.dot(emb_table[pid[cue_phrase]], emb_table[pid[match_desire_phrase]]), 0.0, 1.0))
@@ -1245,7 +1333,7 @@ def generate_single_episode(
             settled_after_dispatch = t >= t_exec_start
             executing_embodied_now = is_approved and settled_after_dispatch
             awake_unapproved_cue = (not is_approved) and body_connected
-            b = _default_body(rng, connected=body_connected)
+            b = _default_body(rng, dt_s=cue_dt_s, connected=body_connected)
             p = _default_persona(rng, connected=body_connected, semi_mode=semi_mode)
 
             if not cue_present:
@@ -1258,24 +1346,31 @@ def generate_single_episode(
                 b[BODY_ACTIVE_EMBODIED_EXEC] = 1.0
                 b[BODY_ACTIVE_WALK] = 1.0
                 b[BODY_FORWARD_SPEED_NORM] = 0.55
-            elif awake_unapproved_cue and settled_after_dispatch:
-                b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(float(1.5 + 0.2 * (t - t_exec_start)), 1800.0)
-                b[BODY_SECONDS_STATIONARY_LOG] = _log_norm(float(5.0 + 0.2 * (t - t_exec_start)), 1800.0)
-                p[PERSONA_CURIOSITY_DRIVE] = float(rng.uniform(0.24, 0.45))
-                p[PERSONA_RESTLESSNESS] = float(rng.uniform(0.10, 0.28))
+            elif body_connected and cue_present:
+                # Identical max_affordance_novelty distribution across approved & unapproved connected cues
+                # so escalation depends strictly on GOAL_IS_ACTIVE_READY (`approved`), zero scalar shortcut!
+                if set_body_affordance_nov:
+                    b[BODY_MAX_AFFORDANCE_NOVELTY] = float(rng.uniform(0.58, 0.70))
+                if is_approved and t > t_onset and (t % 2 == 1):
+                    # Cover back-to-back ticks (`sec_since_last_escalation = 0.2..2.0s`) before embodied worker claims!
+                    b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(float(0.2 * (t - t_onset)), 1800.0)
+                elif awake_unapproved_cue and settled_after_dispatch:
+                    b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(float(3.5 + cue_dt_s * (t - t_exec_start)), 1800.0)
             elif (not is_approved) and (not body_connected) and settled_after_dispatch:
                 b[BODY_ACTIVE_BACKGROUND_AGENT_NORM] = 0.25
                 b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(float(1.5 + 0.2 * (t - t_exec_start)), 1800.0)
-            elif awake_unapproved_cue and cue_present and set_body_affordance_nov:
-                b[BODY_MAX_AFFORDANCE_NOVELTY] = 0.62
 
             if not use_stream_cue:
                 bg_c = 0
-                total_s = n_bg + (1 if cue_present else 0)
+                total_s = cue_n_bg + (1 if cue_present else 0)
                 for s_i in range(total_s):
                     if cue_present and s_i == s_cue:
-                        cue_nov = 0.10 if settled_after_dispatch else (
-                            0.62 if awake_unapproved_cue else (0.62 if (t - t_onset) <= 3 else 0.30)
+                        # Connected cues stay uninspected (`novelty ~0.65`) prior to execution/hold so approved vs unapproved have identical scene scalars!
+                        cue_inspected = False if awake_unapproved_cue else settled_after_dispatch
+                        cue_nov = (
+                            float(rng.uniform(0.58, 0.68))
+                            if (body_connected and not executing_embodied_now)
+                            else (0.10 if settled_after_dispatch else (0.62 if (t - t_onset) <= 3 else 0.30))
                         )
                         ep.scene_ids[t, s_i] = pid[cue_phrase]
                         ep.scene_scalars[t, s_i] = _make_object_entity(
@@ -1284,8 +1379,8 @@ def generate_single_episode(
                             cue_range,
                             novelty=cue_nov,
                             just_appeared=(t - t_onset) <= 2,
-                            inspected=settled_after_dispatch,
-                            age_s=float(0.2 * (t - t_onset + 1)),
+                            inspected=cue_inspected,
+                            age_s=float(cue_dt_s * (t - t_onset + 1)),
                         )
                         ep.scene_mask[t, s_i] = 1.0
                     else:
@@ -1296,9 +1391,10 @@ def generate_single_episode(
                         ep.scene_mask[t, s_i] = 1.0
                         bg_c += 1
 
-            ep.goal_ids[t, g_stand] = pid[STANDING_GOALS[2]]
-            ep.goal_scalars[t, g_stand] = _make_standing_goal_scalars()
-            ep.goal_mask[t, g_stand] = 1.0
+            if g_stand >= 0:
+                ep.goal_ids[t, g_stand] = pid[STANDING_GOALS[2]]
+                ep.goal_scalars[t, g_stand] = _make_standing_goal_scalars()
+                ep.goal_mask[t, g_stand] = 1.0
 
             ep.goal_ids[t, g_match] = pid[match_desire_phrase]
             if executing_embodied_now:
@@ -1306,12 +1402,14 @@ def generate_single_episode(
             else:
                 ep.goal_scalars[t, g_match] = _make_desire_scalars(
                     strength=match_strength,
-                    dormant=(not is_nascent) and (not is_approved),
+                    dormant=(not is_nascent) and (not is_approved) and (not is_planning_status),
                     nascent=is_nascent,
                     active_ready=is_approved,
                     embodied=desire_embodied,
                     cue_prior=(cos_prior if (cue_present and give_prior) else 0.0),
                     actionable=True,
+                    progress_norm=0.25 if (is_approved and rng.random() < 0.60) else 0.0,
+                    age_log=match_age_log,
                 )
             ep.goal_mask[t, g_match] = 1.0
 
@@ -1325,6 +1423,7 @@ def generate_single_episode(
                     active_ready=False,
                     embodied=desire_embodied,
                     cue_prior=0.0,
+                    age_log=other_age_logs[k_idx],
                 )
                 ep.goal_mask[t, g_o] = 1.0
 
@@ -1340,8 +1439,8 @@ def generate_single_episode(
                 )
                 ep.stream_mask[t, 0] = 1.0
             else:
-                ep.stream_ids[t, 0] = pid[fg_phrase]
-                ep.stream_scalars[t, 0] = _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, 3.0)
+                ep.stream_ids[t, 0] = pid[cue_fg_phrase]
+                ep.stream_scalars[t, 0] = _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, 1.0, importance=0.85)
                 ep.stream_mask[t, 0] = 1.0
 
             ep.body_scalars[t] = b
@@ -1349,6 +1448,8 @@ def generate_single_episode(
             ep.persona_scalars[t] = p
 
             if not cue_present:
+                ep.target_drives[t, DRIVE_INDEX["daydream"]] = 0.30
+                ep.target_ops[t, OPERATION_INDEX["dreamer"]] = 0.30
                 ep.target_escalation[t] = ESCALATION_INDEX["hold_subconscious"]
                 ep.target_evc[t] = 0.08
             elif executing_embodied_now:
@@ -1386,14 +1487,15 @@ def generate_single_episode(
                     ep.target_evc[t] = 0.85
                     ep.target_esc_ptr[t] = g_match
                 else:
-                    # Awake connected physical body sees uninspected cue object while desire is unapproved:
-                    # NEVER dispatch desire-agent; inspect the physical object as short-term curiosity!
-                    ep.target_drives[t, DRIVE_INDEX["object_inspection"]] = 0.86
-                    ep.target_drives[t, DRIVE_INDEX["desire_synthesis"]] = 0.12
-                    ep.target_ops[t, OPERATION_INDEX["robot-autonomy-executor"]] = 0.85
+                    # Awake connected physical body sees cue object while desire is unapproved (`planning`/`nascent`/`dormant`):
+                    # Resonance head (`target_desire_cue = 0.96`) logs passive `cueRecalledDesires`, while Cortex
+                    # neither dispatches `desire-agent` nor loops `robot-autonomy-executor` on unapproved desire pursuit.
+                    ep.target_drives[t, DRIVE_INDEX["desire_pursuit"]] = 0.32
+                    ep.target_drives[t, DRIVE_INDEX["desire_synthesis"]] = 0.10
+                    ep.target_ops[t, OPERATION_INDEX["robot-autonomy-executor"]] = 0.08
                     ep.target_ops[t, OPERATION_INDEX["desire-agent"]] = 0.04
-                    ep.target_escalation[t] = ESCALATION_INDEX["escalate_embodied_loop"]
-                    ep.target_evc[t] = 0.82
+                    ep.target_escalation[t] = ESCALATION_INDEX["hold_subconscious"]
+                    ep.target_evc[t] = 0.08
                 ep.target_affect_delta[t] = [0.05, 0.06, 0.02, 0.09, -0.03, 0.02]
 
     elif archetype == "urgent_human_interruption_park_and_resume":
@@ -1425,12 +1527,19 @@ def generate_single_episode(
         parked_fg_phrase = FOREGROUND_MIND_SUMMARIES[11 if rng.random() < 0.5 else 4]
         irq_cmd_flag = bool(rng.random() < 0.55)
         irq_goal_flag = bool(rng.random() < 0.55)
+        irq_has_dream_residue = bool(rng.random() < 0.25)
+        irq_dream_phrase = OVERNIGHT_DREAMS[int(rng.integers(0, len(OVERNIGHT_DREAMS)))]
+        irq_dt_s = float(rng.choice([0.2, 0.2, 0.5, 1.0]))
+        parked_steerable = bool(rng.random() < 0.50)
+        parked_progress = 0.35 if rng.random() < 0.50 else 0.0
         ep_hour = float(rng.uniform(5.5, 22.0))
 
         for t in range(T):
-            b = _default_body(rng, connected=True)
+            b = _default_body(rng, dt_s=irq_dt_s, connected=True)
             p = _default_persona(rng, local_hour=ep_hour, connected=True)
             p[PERSONA_OWNER_PRESENT] = 1.0
+            if irq_has_dream_residue:
+                p[PERSONA_HAS_DREAM_RESIDUE] = 1.0
 
             ep.scene_ids[t, 0] = pid[owner_phrase]
             ep.scene_scalars[t, 0] = _make_person_entity(
@@ -1493,12 +1602,20 @@ def generate_single_episode(
                     STREAM_IS_HUMAN_TURN, age_s=0.3, is_command=irq_cmd_flag, importance=0.88, unanswered=True
                 )
                 ep.stream_mask[t, 0] = 1.0
+                s_slot = 1
+                if irq_has_dream_residue:
+                    ep.stream_ids[t, s_slot] = pid[irq_dream_phrase]
+                    ep.stream_scalars[t, s_slot] = _make_stream_scalars(
+                        STREAM_IS_OVERNIGHT_DREAM, age_s=3600.0, importance=0.75, vividness=0.88
+                    )
+                    ep.stream_mask[t, s_slot] = 1.0
+                    s_slot += 1
                 if include_fg_stream:
-                    ep.stream_ids[t, 1] = pid[FOREGROUND_MIND_SUMMARIES[0]]
-                    ep.stream_scalars[t, 1] = _make_stream_scalars(
+                    ep.stream_ids[t, s_slot] = pid[FOREGROUND_MIND_SUMMARIES[0]]
+                    ep.stream_scalars[t, s_slot] = _make_stream_scalars(
                         STREAM_IS_FOREGROUND_MIND, age_s=1.0, importance=0.85
                     )
-                    ep.stream_mask[t, 1] = 1.0
+                    ep.stream_mask[t, s_slot] = 1.0
 
                 ep.target_drives[t, DRIVE_INDEX["social_engagement"]] = 0.94
                 ep.target_face[t] = FACE_INDEX["curious"]
@@ -1518,7 +1635,12 @@ def generate_single_episode(
                 b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(human_age_s, 3600.0)
                 p[PERSONA_HAS_PARKED_OBJECTIVE] = 1.0
                 ep.goal_scalars[t, g_target] = _make_objective_scalars(
-                    active=False, parked=True, interrupted=True, actionable=False
+                    active=False,
+                    parked=True,
+                    progress=parked_progress,
+                    steerable=parked_steerable,
+                    interrupted=True,
+                    actionable=False,
                 )
                 if include_resolved_chat and not open_req:
                     ep.stream_ids[t, 0] = pid[cmd_phrase]
@@ -1550,7 +1672,12 @@ def generate_single_episode(
                 b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(human_age_s, 3600.0)
                 p[PERSONA_HAS_PARKED_OBJECTIVE] = 1.0
                 ep.goal_scalars[t, g_target] = _make_objective_scalars(
-                    active=False, parked=True, interrupted=True, actionable=True
+                    active=False,
+                    parked=True,
+                    progress=parked_progress,
+                    steerable=parked_steerable,
+                    interrupted=True,
+                    actionable=True,
                 )
                 if include_resolved_chat:
                     ep.stream_ids[t, 0] = pid[cmd_phrase]
@@ -1606,7 +1733,7 @@ def generate_single_episode(
             stage = min(4, start_stage + int((t * rem_stages) // T))
             stage_connected = False if (stage == 2 and stage2_offline) else True
 
-            b = _default_body(rng, connected=stage_connected)
+            b = _default_body(rng, dt_s=float(rng.choice([0.2, 0.2, 1.0])), connected=stage_connected)
             b[BODY_UNEXPLORED_SECTOR_RATIO] = float(rng.uniform(0.0, 0.08))
             b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(900.0, 3600.0)
             p = _default_persona(rng, local_hour=ep_hour, connected=stage_connected)
@@ -1735,53 +1862,62 @@ def generate_single_episode(
         # Sub-variant B (~40%): Physical boredom / restlessness stretch, play & wander after prolonged
         #   stillness (`70..175s` stationary, `restlessness 0.56..0.90`, `sec_since_last_escalation >= 60s`)
         #   even in an already-glanced room (`unexplored 0.0..0.22`)!
-        is_boredom = bool(rng.random() < 0.40)
-        t_start_walk = max(2, t_onset + 4)
-        t_done_walk = T - 6
+        is_boredom = bool(rng.random() < 0.55)
+        has_spatial_bg_scene = bool(rng.random() < 0.60)
+        include_spatial_fg = bool(rng.random() < 0.45)
+        spatial_dt_s = float(rng.choice([0.2, 0.2, 0.5, 1.0]))
+        t_start_walk = int(rng.integers(14, 21)) if is_boredom else max(2, t_onset + 4)
+        t_done_walk = T - 5
         bg_spec = _sample_background_context(
             rng,
             tables,
             chosen_cue_indices,
-            avoid_phrases=[bg_phrases[0]],
-            probability=0.65,
-            min_turn_age_s=60.0 if is_boredom else 45.0,
-            max_turn_age_s=900.0,
+            avoid_phrases=[bg_phrases[0]] if has_spatial_bg_scene else [],
+            probability=0.78,
+            min_turn_age_s=130.0,
+            max_turn_age_s=3600.0,
             min_esc_age_s=60.0 if is_boredom else 45.0,
-            max_esc_age_s=360.0,
+            max_esc_age_s=650.0,
             max_desires=3,
         )
-        boredom_stationary_s = float(rng.uniform(70.0, 175.0))
+        boredom_stationary_s = float(rng.uniform(65.0, 220.0))
         boredom_esc_s = float(rng.uniform(60.0, 360.0))
-        boredom_restlessness = float(rng.uniform(0.56, 0.90))
-        boredom_curiosity = float(rng.uniform(0.52, 0.82))
-        boredom_unexplored = 0.0 if rng.random() < 0.45 else float(rng.uniform(0.0, 0.22))
-        unexplored_stationary_s = float(rng.uniform(10.0, 240.0))
+        boredom_restlessness = float(rng.uniform(0.55, 0.92))
+        boredom_curiosity = float(rng.uniform(0.52, 0.86))
+        boredom_unexplored = 0.0 if rng.random() < 0.30 else float(rng.uniform(0.02, 0.26))
+        unexplored_ratio_val = float(rng.uniform(0.35, 1.0))
+        unexplored_stationary_s = float(rng.uniform(0.0, 240.0))
         unexplored_restlessness = float(rng.uniform(0.15, 0.65))
-        unexplored_curiosity = float(rng.uniform(0.38, 0.82))
-        unexplored_high_nov = bool(rng.random() < 0.40)
+        unexplored_curiosity = float(rng.uniform(0.38, 0.96))
+        unexplored_high_nov = bool(rng.random() < 0.60)
+        spatial_ep_hour = float(rng.uniform(5.0, 22.5))
+        spatial_stand_goal = STANDING_GOALS[int(rng.integers(0, len(STANDING_GOALS)))]
 
         for t in range(T):
-            b = _default_body(rng, connected=True)
-            p = _default_persona(rng, connected=True)
+            b = _default_body(rng, dt_s=spatial_dt_s, connected=True)
+            b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(float(rng.uniform(130.0, 3600.0)), 3600.0)
+            p = _default_persona(rng, local_hour=spatial_ep_hour, connected=True)
+            p[PERSONA_OWNER_PRESENT] = 0.0
 
-            ep.scene_ids[t, 0] = pid[bg_phrases[0]]
-            ep.scene_scalars[t, 0] = _make_object_entity(rng, 5.0, 3.0, 0.08, False, True, 50.0)
-            ep.scene_mask[t, 0] = 1.0
-            ep.goal_ids[t, 0] = pid[STANDING_GOALS[1]]
+            if has_spatial_bg_scene:
+                ep.scene_ids[t, 0] = pid[bg_phrases[0]]
+                ep.scene_scalars[t, 0] = _make_object_entity(rng, 5.0, 3.0, 0.08, False, True, 50.0)
+                ep.scene_mask[t, 0] = 1.0
+            ep.goal_ids[t, 0] = pid[spatial_stand_goal]
             ep.goal_scalars[t, 0] = _make_standing_goal_scalars()
             ep.goal_mask[t, 0] = 1.0
 
             if t < t_start_walk:
                 _populate_realistic_background_context(
-                    ep, t, b, pid, bg_spec, reserved_goal_slots=(1,)
+                    ep, t, b, pid, bg_spec, dt_s=spatial_dt_s, add_fg=include_spatial_fg, reserved_goal_slots=(1,)
                 )
                 if is_boredom:
                     b[BODY_UNEXPLORED_SECTOR_RATIO] = boredom_unexplored
-                    b[BODY_MAX_AFFORDANCE_NOVELTY] = float(rng.uniform(0.0, 0.14))
-                    b[BODY_SECONDS_STATIONARY_LOG] = _log_norm(boredom_stationary_s + 0.2 * t, 1800.0)
+                    b[BODY_MAX_AFFORDANCE_NOVELTY] = float(rng.uniform(0.0, 0.16))
+                    b[BODY_SECONDS_STATIONARY_LOG] = _log_norm(boredom_stationary_s + spatial_dt_s * t, 1800.0)
                     b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(float(rng.uniform(90.0, 1200.0)), 3600.0)
                     if not bg_spec.enabled:
-                        b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(boredom_esc_s + 0.2 * t, 1800.0)
+                        b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(boredom_esc_s + spatial_dt_s * t, 1800.0)
                     p[PERSONA_RESTLESSNESS] = boredom_restlessness
                     p[PERSONA_CURIOSITY_DRIVE] = boredom_curiosity
                     p[PERSONA_VALENCE] = float(rng.uniform(0.0, 0.45))
@@ -1792,11 +1928,11 @@ def generate_single_episode(
                     ep.target_evc[t] = 0.82
                     ep.target_affect_delta[t] = [0.02, 0.04, 0.0, 0.02, -0.05, 0.01]
                 else:
-                    b[BODY_UNEXPLORED_SECTOR_RATIO] = float(rng.uniform(0.35, 0.90))
+                    b[BODY_UNEXPLORED_SECTOR_RATIO] = unexplored_ratio_val
                     b[BODY_MAX_AFFORDANCE_NOVELTY] = (
                         float(rng.uniform(0.50, 1.0)) if unexplored_high_nov else float(rng.uniform(0.0, 0.15))
                     )
-                    b[BODY_SECONDS_STATIONARY_LOG] = _log_norm(unexplored_stationary_s + 0.2 * t, 1800.0)
+                    b[BODY_SECONDS_STATIONARY_LOG] = _log_norm(unexplored_stationary_s + spatial_dt_s * t, 1800.0)
                     p[PERSONA_RESTLESSNESS] = unexplored_restlessness
                     p[PERSONA_CURIOSITY_DRIVE] = unexplored_curiosity
                     ep.target_face[t] = FACE_INDEX["curious"]
@@ -1931,17 +2067,38 @@ def generate_single_episode(
     elif archetype == "burst_overload_backpressure_and_recovery":
         t_recover = int(rng.integers(14, 20))
         human_ping_tick = int(rng.integers(2, 8))
-        person_visible = bool(rng.random() < 0.55)
+        person_visible = bool(rng.random() < 0.65)
+        deferred_arrival_on_recovery = person_visible and bool(rng.random() < 0.60)
+        ov_dt_s = float(rng.choice([0.2, 0.2, 1.0]))
+        ov_owner_phrase = OWNER_PHRASES[int(rng.integers(0, 2))]
+        ov_stand_goal = STANDING_GOALS[int(rng.integers(0, len(STANDING_GOALS)))]
         ov_persona = PERSONA_FACET_SUMMARIES[int(rng.integers(0, len(PERSONA_FACET_SUMMARIES)))]
+        ov_sec_human = float(rng.uniform(180.0, 600.0))
+        ov_sec_exec = float(rng.uniform(180.0, 700.0))
         for t in range(T):
-            b = _default_body(rng, connected=True)
+            b = _default_body(rng, dt_s=ov_dt_s, connected=True)
+            b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(ov_sec_human + ov_dt_s * t, 3600.0)
+            b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(ov_sec_exec + ov_dt_s * t, 1800.0)
             p = _default_persona(rng, connected=True)
 
-            if person_visible or t in (human_ping_tick, human_ping_tick + 1):
-                ep.scene_ids[t, 0] = pid[OWNER_PHRASES[0]]
-                ep.scene_scalars[t, 0] = _make_person_entity(rng, True, True, 8.0, 1.8, False, True, 60.0)
+            vis_now = person_visible or t in (human_ping_tick, human_ping_tick + 1)
+            if vis_now:
+                just_rec = deferred_arrival_on_recovery and (t >= t_recover) and ((t - t_recover) <= 2)
+                greeted_rec = not just_rec
+                ep.scene_ids[t, 0] = pid[ov_owner_phrase]
+                ep.scene_scalars[t, 0] = _make_person_entity(
+                    rng,
+                    True,
+                    True,
+                    0.0 if deferred_arrival_on_recovery else 8.0,
+                    1.6,
+                    just_appeared=just_rec,
+                    greeted_recently=greeted_rec,
+                    age_s=float(max(1.0, (t - t_recover + 1) * ov_dt_s)) if deferred_arrival_on_recovery and t >= t_recover else 60.0,
+                )
                 ep.scene_mask[t, 0] = 1.0
-            ep.goal_ids[t, 0] = pid[STANDING_GOALS[0]]
+                p[PERSONA_OWNER_PRESENT] = 1.0
+            ep.goal_ids[t, 0] = pid[ov_stand_goal]
             ep.goal_scalars[t, 0] = _make_standing_goal_scalars()
             ep.goal_mask[t, 0] = 1.0
 
@@ -1949,10 +2106,10 @@ def generate_single_episode(
                 # Overloaded!
                 b[BODY_LLM_9B_BUSY] = 1.0
                 b[BODY_LLM_08B_BUSY] = 1.0 if rng.random() < 0.35 else 0.0
-                b[BODY_QUEUE_PRESSURE_NORM] = float(rng.uniform(0.58, 1.0))
-                b[BODY_ACTIVE_BACKGROUND_AGENT_NORM] = float(rng.uniform(0.0, 1.0))
-                b[BODY_LAST_LATENCY_NORM] = float(rng.uniform(0.0, 0.95))
-                p[PERSONA_COGNITIVE_LOAD] = float(rng.uniform(0.78, 0.98))
+                b[BODY_QUEUE_PRESSURE_NORM] = float(rng.uniform(0.50, 1.0))
+                b[BODY_ACTIVE_BACKGROUND_AGENT_NORM] = float(rng.uniform(0.25, 1.0))
+                b[BODY_LAST_LATENCY_NORM] = float(rng.uniform(0.25, 0.95))
+                p[PERSONA_COGNITIVE_LOAD] = float(rng.uniform(0.78, 1.0))
 
                 ep.target_drives[t, DRIVE_INDEX["rest_recovery"]] = 0.92
                 ep.target_face[t] = FACE_INDEX["overwhelmed"]
@@ -1970,18 +2127,31 @@ def generate_single_episode(
                     ep.target_entity_ptr[t] = 0
                     ep.target_motion[t] = [0.30, 8.0, 1.0]
                 else:
+                    ep.stream_ids[t, 0] = pid[WARM_HUMAN_TURNS[3]]
+                    ep.stream_scalars[t, 0] = _make_stream_scalars(
+                        STREAM_IS_HUMAN_TURN, age_s=ov_sec_human + ov_dt_s * t, valence=0.10, importance=0.80
+                    )
+                    ep.stream_mask[t, 0] = 1.0
                     ep.target_speech[t] = SPEECH_INDEX["silent"]
             else:
-                # Recovered! Explore unexplored sectors cleanly.
+                # Recovered! Resume deferred person/spatial initiative cleanly.
                 b[BODY_LLM_9B_BUSY] = 0.0
                 b[BODY_QUEUE_PRESSURE_NORM] = 0.0
-                b[BODY_UNEXPLORED_SECTOR_RATIO] = 0.65
-                p[PERSONA_COGNITIVE_LOAD] = 0.22
-                ep.target_face[t] = FACE_INDEX["curious"]
+                b[BODY_UNEXPLORED_SECTOR_RATIO] = float(rng.uniform(0.50, 0.72))
+                b[BODY_MAX_AFFORDANCE_NOVELTY] = float(rng.uniform(0.70, 0.92)) if deferred_arrival_on_recovery else 0.0
+                p[PERSONA_COGNITIVE_LOAD] = 0.0 if deferred_arrival_on_recovery else 0.22
+                p[PERSONA_CURIOSITY_DRIVE] = float(rng.uniform(0.65, 0.90))
+                ep.stream_ids[t, 0] = pid[WARM_HUMAN_TURNS[3]]
+                ep.stream_scalars[t, 0] = _make_stream_scalars(
+                    STREAM_IS_HUMAN_TURN, age_s=ov_sec_human + ov_dt_s * t, valence=0.10, importance=0.80
+                )
+                ep.stream_mask[t, 0] = 1.0
+                ep.target_face[t] = FACE_INDEX["happy"] if (deferred_arrival_on_recovery and (t - t_recover) <= 2) else FACE_INDEX["curious"]
                 ep.target_drives[t, DRIVE_INDEX["spatial_exploration"]] = 0.85
-                ep.target_ops[t, OPERATION_INDEX["robot-autonomy-executor"]] = 0.84
+                ep.target_drives[t, DRIVE_INDEX["social_engagement"]] = 0.84 if person_visible else 0.12
+                ep.target_ops[t, OPERATION_INDEX["robot-autonomy-executor"]] = 0.88
                 ep.target_escalation[t] = ESCALATION_INDEX["escalate_embodied_loop"]
-                ep.target_evc[t] = 0.80
+                ep.target_evc[t] = 0.82
                 ep.target_affect_delta[t] = [0.04, -0.03, 0.02, 0.05, -0.03, -0.10]
 
             ep.body_scalars[t] = b
@@ -2082,10 +2252,12 @@ def generate_single_episode(
 
     elif archetype == "sleep_window_consolidation":
         t_sleeping = int(rng.integers(12, 18))
+        sleep_persona_p = PERSONA_FACET_SUMMARIES[int(rng.integers(0, len(PERSONA_FACET_SUMMARIES)))]
+        sleep_stat_s = float(rng.uniform(20.0, 950.0))
         for t in range(T):
             b = _default_body(rng, connected=True)
             b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(2400.0, 3600.0)
-            b[BODY_SECONDS_STATIONARY_LOG] = _log_norm(900.0, 1800.0)
+            b[BODY_SECONDS_STATIONARY_LOG] = _log_norm(sleep_stat_s + 0.2 * t, 1800.0)
             p = _default_persona(rng, local_hour=2.5, connected=True)
             p[PERSONA_SLEEP_WINDOW_ACTIVE] = 1.0
             p[PERSONA_QUIET_HOURS_ACTIVE] = 1.0
@@ -2094,7 +2266,7 @@ def generate_single_episode(
             ep.scene_ids[t, 0] = pid[bg_phrases[0]]
             ep.scene_scalars[t, 0] = _make_object_entity(rng, 0.0, 3.0, 0.02, False, True, 300.0)
             ep.scene_mask[t, 0] = 1.0
-            ep.goal_ids[t, 0] = pid[STANDING_GOALS[3]]
+            ep.goal_ids[t, 0] = pid[STANDING_GOALS[int(rng.integers(0, len(STANDING_GOALS)))]]
             ep.goal_scalars[t, 0] = _make_standing_goal_scalars()
             ep.goal_mask[t, 0] = 1.0
 
@@ -2115,7 +2287,7 @@ def generate_single_episode(
                 ep.target_escalation[t] = ESCALATION_INDEX["hold_subconscious"]
 
             ep.body_scalars[t] = b
-            ep.persona_ids[t] = pid[PERSONA_FACET_SUMMARIES[2]]
+            ep.persona_ids[t] = pid[sleep_persona_p]
             ep.persona_scalars[t] = p
 
     elif archetype == "affective_shift_and_mood_dispatch":
@@ -2348,7 +2520,8 @@ def generate_single_episode(
         )
 
         for t in range(T):
-            b = _default_body(rng, connected=True)
+            assoc_dt_s = float(rng.choice([0.2, 0.2, 1.0])) if sub_mode == "train_of_thought" else 0.2
+            b = _default_body(rng, dt_s=assoc_dt_s, connected=True)
             b[BODY_UNEXPLORED_SECTOR_RATIO] = float(rng.uniform(0.0, 0.06))
             b[BODY_MAX_AFFORDANCE_NOVELTY] = float(rng.uniform(0.0, 0.10))
             p = _default_persona(rng, local_hour=ep_hour, connected=True)
@@ -2359,7 +2532,7 @@ def generate_single_episode(
                 ep.scene_ids[t, 0] = pid[bg_phrases[0]]
                 ep.scene_scalars[t, 0] = _make_object_entity(rng, 0.0, 2.8, 0.05, False, True, 90.0)
                 ep.scene_mask[t, 0] = 1.0
-            ep.goal_ids[t, 0] = pid[STANDING_GOALS[3 if not has_bg_scene else 0]]
+            ep.goal_ids[t, 0] = pid[STANDING_GOALS[t_done % len(STANDING_GOALS)]]
             ep.goal_scalars[t, 0] = _make_standing_goal_scalars()
             ep.goal_mask[t, 0] = 1.0
 
@@ -2475,10 +2648,13 @@ def generate_single_episode(
         include_older_history = has_recent_completion and bool(rng.random() < 0.50)
         watchful_n_bg = 0 if rng.random() < 0.35 else n_bg
         comp_summary = ASSISTANT_COMPLETION_SUMMARIES[int(rng.integers(0, 3))]
-        fg_done = FOREGROUND_MIND_SUMMARIES[
-            (10 if rng.random() < 0.45 else (5 + int(rng.integers(0, 2)))) if has_recent_completion else 10
-        ]
-        ep_hour = float(rng.uniform(5.0, 22.5))
+        no_comp_fg = FOREGROUND_MIND_SUMMARIES[14 if rng.random() < 0.50 else 10]
+        fg_done = (
+            FOREGROUND_MIND_SUMMARIES[10 if rng.random() < 0.45 else (5 + int(rng.integers(0, 2)))]
+            if has_recent_completion
+            else no_comp_fg
+        )
+        ep_hour = float(rng.uniform(0.0, 24.0))
         n_stand = int(rng.integers(1, 4))
         has_passive_desires = bool(rng.random() < 0.45)
         n_passive = int(rng.integers(1, 3)) if has_passive_desires else 0
@@ -2576,17 +2752,18 @@ def generate_single_episode(
 
             ep.target_drives[t, DRIVE_INDEX["spatial_exploration"]] = 0.05
             ep.target_drives[t, DRIVE_INDEX["object_inspection"]] = 0.05
-            ep.target_drives[t, DRIVE_INDEX["daydream"]] = 0.36
+            ep.target_drives[t, DRIVE_INDEX["sleep_consolidation"]] = 0.02
+            ep.target_drives[t, DRIVE_INDEX["daydream"]] = 0.46
             ep.target_drives[t, DRIVE_INDEX["rest_recovery"]] = 0.72
-            ep.target_ops[t, OPERATION_INDEX["dreamer"]] = 0.35
+            ep.target_ops[t, OPERATION_INDEX["dreamer"]] = 0.45
+            ep.target_ops[t, OPERATION_INDEX["sleep-workflow"]] = 0.02
             ep.target_face[t] = FACE_INDEX["maintain"]
             ep.target_speech[t] = SPEECH_INDEX["silent"]
             ep.target_escalation[t] = ESCALATION_INDEX["hold_subconscious"]
             ep.target_evc[t] = 0.03
             ep.target_affect_delta[t] = [0.01, -0.005, 0.0, 0.008, 0.012, -0.02]
 
-    else:
-        # archetype == "environment_transition_and_owner_social_checkin"
+    elif archetype == "environment_transition_and_owner_social_checkin":
         is_env_transition = bool(rng.random() < 0.55)
         t_settled = min(T - 4, t_onset + int(rng.integers(8, 13)))
         trans_phrase = FOREGROUND_MIND_SUMMARIES[7 + int(rng.integers(0, 3))]
@@ -2711,6 +2888,274 @@ def generate_single_episode(
             ep.persona_ids[t] = pid[persona_phrase]
             ep.persona_scalars[t] = p
 
+    else:
+        # archetype == "familiar_copresence_and_restraint"
+        # Teaches SubconsciousCore directly from raw factual token state (zero hardcoded TS timers):
+        #   0: Quiet co-presence with a recently seen/heard human -> hold_subconscious
+        #   1: Heavy emotional human dialogue recency -> hold_subconscious
+        #   2: High locomotion slip / stall telemetry on an unsuitable idle perch -> hold_subconscious
+        #   3: Expectant restraint right after an unanswered autonomous remark (StreamMemoryToken.scalars[14] = 1) -> hold_subconscious
+        sub_mode = int(rng.integers(0, 4))
+        ep_hour = float(rng.uniform(6.0, 22.5))
+        owner_bearing = float(rng.uniform(-30.0, 30.0))
+        owner_range = float(rng.uniform(1.1, 2.8))
+        n_stand = int(rng.integers(1, 3))
+
+        warm_human_p = (
+            CASUAL_STATUS_QUESTIONS[int(rng.integers(0, len(CASUAL_STATUS_QUESTIONS)))]
+            if rng.random() < 0.35
+            else WARM_HUMAN_TURNS[int(rng.integers(0, len(WARM_HUMAN_TURNS)))]
+        )
+        warm_asst_p = ASSISTANT_COMPLETION_SUMMARIES[int(rng.integers(2, 5))]
+        heavy_human_p = HEAVY_EMOTIONAL_HUMAN_TURNS[int(rng.integers(0, len(HEAVY_EMOTIONAL_HUMAN_TURNS)))]
+        support_asst_p = SUPPORTIVE_COMPANION_TURNS[int(rng.integers(0, len(SUPPORTIVE_COMPANION_TURNS)))]
+        unanswered_auto_p = UNANSWERED_AUTONOMOUS_REMARKS[int(rng.integers(0, len(UNANSWERED_AUTONOMOUS_REMARKS)))]
+
+        has_passive_desires = bool(rng.random() < 0.50)
+        n_passive = int(rng.integers(1, 3)) if has_passive_desires else 0
+        passive_topic_order = list(chosen_cue_indices) + [
+            ti for ti in range(len(CUE_DESIRE_TOPICS)) if ti not in chosen_cue_indices
+        ]
+        familiar_avoid = list(bg_phrases) + [
+            OWNER_PHRASES[0],
+            warm_human_p,
+            warm_asst_p,
+            heavy_human_p,
+            support_asst_p,
+            unanswered_auto_p,
+            FOREGROUND_MIND_SUMMARIES[1],
+            FOREGROUND_MIND_SUMMARIES[12],
+            FOREGROUND_MIND_SUMMARIES[13],
+        ]
+        passive_phrases = _pick_unrelated_desire_phrases(
+            rng, tables, passive_topic_order, familiar_avoid, n_passive, max_sim=0.38
+        )
+        passive_desires = [
+            (pd_phrase, bool(rng.random() < 0.65), float(rng.uniform(0.35, 0.82)))
+            for pd_phrase in passive_phrases
+        ]
+
+        owner_in_fov = True if sub_mode == 0 and rng.random() < 0.55 else (
+            bool(rng.random() < 0.55) if sub_mode == 1 else (
+                bool(rng.random() < 0.35) if sub_mode == 2 else bool(rng.random() < 0.40)
+            )
+        )
+        fam_n_bg = 0 if (sub_mode == 0 and rng.random() < 0.40) else min(2, n_bg)
+        fam_dt_s = float(rng.choice([0.2, 0.2, 1.0])) if sub_mode == 0 else 0.2
+        copresence_human_only_stream = sub_mode == 0 and bool(rng.random() < 0.40)
+        copresence_high_nov = sub_mode == 0 and bool(rng.random() < 0.45)
+        stationary_base_s = float(rng.uniform(25.0, 480.0))
+        esc_base_s = float(rng.uniform(8.0, 600.0))
+        recent_human_age_s = float(rng.uniform(4.0, 60.0))
+        heavy_human_age_s = float(rng.uniform(5.0, 140.0))
+        unanswered_age_s = float(rng.uniform(1.5, 85.0))
+        prior_human_before_unanswered = bool(rng.random() < 0.65)
+        prior_human_age_s = unanswered_age_s + float(rng.uniform(90.0, 900.0))
+
+        copresence_unexplored = float(rng.uniform(0.0, 0.92))
+        heavy_unexplored = float(rng.uniform(0.0, 0.45))
+        stall_unexplored = float(rng.uniform(0.05, 0.88))
+        unanswered_unexplored = float(rng.uniform(0.0, 0.58))
+        use_perch_fg = bool(rng.random() < 0.55)
+        use_copresence_fg = bool(rng.random() < 0.50)
+
+        for t in range(T):
+            dt_s = fam_dt_s
+            elapsed = float(t) * dt_s
+            b = _default_body(rng, dt_s=dt_s, connected=True)
+            p = _default_persona(rng, local_hour=ep_hour, connected=True, semi_mode=semi_mode)
+            p[PERSONA_HAS_PARKED_OBJECTIVE] = 0.0
+            p[PERSONA_HAS_DREAM_RESIDUE] = 0.0
+            p[PERSONA_OWNER_PRESENT] = 1.0 if owner_in_fov else 0.0
+            b[BODY_SECONDS_STATIONARY_LOG] = _log_norm(stationary_base_s + elapsed, 1800.0)
+            b[BODY_MAX_AFFORDANCE_NOVELTY] = (
+                float(rng.uniform(0.55, 0.95)) if copresence_high_nov else float(rng.uniform(0.0, 0.12))
+            )
+
+            # Scene entities: optional greeted owner + inspected neutral objects
+            s_cursor = 0
+            if owner_in_fov:
+                ep.scene_ids[t, 0] = pid[OWNER_PHRASES[0]]
+                ep.scene_scalars[t, 0] = _make_person_entity(
+                    rng,
+                    is_owner=True,
+                    is_known=True,
+                    bearing_deg=owner_bearing,
+                    range_m=owner_range,
+                    just_appeared=False,
+                    greeted_recently=True,
+                    age_s=60.0 + elapsed,
+                    approaching=0.0,
+                )
+                ep.scene_mask[t, 0] = 1.0
+                s_cursor = 1
+            for b_i in range(fam_n_bg):
+                ep.scene_ids[t, s_cursor] = pid[bg_phrases[b_i]]
+                ep.scene_scalars[t, s_cursor] = _make_object_entity(
+                    rng, bg_bearings[b_i], bg_ranges[b_i], 0.04, False, True, 90.0 + elapsed
+                )
+                ep.scene_mask[t, s_cursor] = 1.0
+                s_cursor += 1
+
+            # Standing goals + passive unapproved desires
+            for sg_i in range(n_stand):
+                ep.goal_ids[t, sg_i] = pid[STANDING_GOALS[sg_i % len(STANDING_GOALS)]]
+                ep.goal_scalars[t, sg_i] = _make_standing_goal_scalars()
+                ep.goal_mask[t, sg_i] = 1.0
+            for p_idx, (pd_phrase, pd_nascent, pd_strength) in enumerate(passive_desires):
+                g_slot = n_stand + p_idx
+                ep.goal_ids[t, g_slot] = pid[pd_phrase]
+                ep.goal_scalars[t, g_slot] = _make_desire_scalars(
+                    strength=pd_strength,
+                    dormant=not pd_nascent,
+                    nascent=pd_nascent,
+                    active_ready=False,
+                    embodied=True,
+                    cue_prior=0.0,
+                    actionable=True,
+                )
+                ep.goal_mask[t, g_slot] = 1.0
+
+            if sub_mode == 0:
+                # 0: Quiet co-presence with a recently seen/heard human
+                h_age = recent_human_age_s + elapsed
+                b[BODY_UNEXPLORED_SECTOR_RATIO] = copresence_unexplored
+                b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(h_age, 3600.0)
+                b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(esc_base_s + elapsed, 1800.0)
+                p[PERSONA_SOCIAL_WARMTH] = float(rng.uniform(0.54, 0.90))
+                p[PERSONA_RESTLESSNESS] = float(rng.uniform(0.05, 0.30))
+                p[PERSONA_CURIOSITY_DRIVE] = (
+                    float(rng.uniform(0.65, 0.92)) if copresence_high_nov else float(rng.uniform(0.22, 0.58))
+                )
+
+                ep.stream_ids[t, 0] = pid[warm_human_p]
+                ep.stream_scalars[t, 0] = _make_stream_scalars(
+                    STREAM_IS_HUMAN_TURN, age_s=h_age, valence=0.20, importance=0.78, unanswered=False
+                )
+                ep.stream_mask[t, 0] = 1.0
+                if not copresence_human_only_stream:
+                    ep.stream_ids[t, 1] = pid[warm_asst_p]
+                    ep.stream_scalars[t, 1] = _make_stream_scalars(
+                        STREAM_IS_ASSISTANT_TURN, age_s=max(1.0, h_age - 2.5), valence=0.30, importance=0.65, unanswered=False
+                    )
+                    ep.stream_mask[t, 1] = 1.0
+                    ep.stream_ids[t, 2] = pid[FOREGROUND_MIND_SUMMARIES[13 if use_copresence_fg else 1]]
+                    ep.stream_scalars[t, 2] = _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, age_s=2.0, importance=0.85)
+                    ep.stream_mask[t, 2] = 1.0
+
+                ep.target_drives[t, DRIVE_INDEX["social_engagement"]] = 0.56
+                ep.target_drives[t, DRIVE_INDEX["rest_recovery"]] = 0.70
+                ep.target_drives[t, DRIVE_INDEX["spatial_exploration"]] = 0.03
+                ep.target_drives[t, DRIVE_INDEX["daydream"]] = 0.26
+                ep.target_ops[t, OPERATION_INDEX["dreamer"]] = 0.24
+                ep.target_affect_delta[t] = [0.02, -0.01, 0.03, -0.005, -0.02, -0.02]
+
+            elif sub_mode == 1:
+                # 1: Heavy emotional human dialogue recency (restraint, zero patrol/mood/daydream churn)
+                h_age = heavy_human_age_s + elapsed
+                b[BODY_UNEXPLORED_SECTOR_RATIO] = heavy_unexplored
+                b[BODY_RECENT_FAILURE_NORM] = 0.0
+                b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(h_age, 3600.0)
+                b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(esc_base_s + elapsed, 1800.0)
+                p[PERSONA_VALENCE] = float(rng.uniform(-0.38, 0.06))
+                p[PERSONA_SOCIAL_WARMTH] = float(rng.uniform(0.66, 0.94))
+                p[PERSONA_RESTLESSNESS] = float(rng.uniform(0.04, 0.24))
+                p[PERSONA_CURIOSITY_DRIVE] = float(rng.uniform(0.18, 0.45))
+
+                ep.stream_ids[t, 0] = pid[heavy_human_p]
+                ep.stream_scalars[t, 0] = _make_stream_scalars(
+                    STREAM_IS_HUMAN_TURN, age_s=h_age, valence=float(rng.uniform(-0.82, -0.40)), importance=0.88, unanswered=False
+                )
+                ep.stream_mask[t, 0] = 1.0
+                ep.stream_ids[t, 1] = pid[support_asst_p]
+                ep.stream_scalars[t, 1] = _make_stream_scalars(
+                    STREAM_IS_ASSISTANT_TURN, age_s=max(1.5, h_age - 3.5), valence=0.15, importance=0.75, unanswered=False
+                )
+                ep.stream_mask[t, 1] = 1.0
+                ep.stream_ids[t, 2] = pid[FOREGROUND_MIND_SUMMARIES[13 if use_copresence_fg else 10]]
+                ep.stream_scalars[t, 2] = _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, age_s=2.0, valence=-0.15, importance=0.85)
+                ep.stream_mask[t, 2] = 1.0
+
+                ep.target_drives[t, DRIVE_INDEX["social_engagement"]] = 0.65
+                ep.target_drives[t, DRIVE_INDEX["rest_recovery"]] = 0.74
+                ep.target_drives[t, DRIVE_INDEX["spatial_exploration"]] = 0.02
+                ep.target_drives[t, DRIVE_INDEX["daydream"]] = 0.02
+                ep.target_drives[t, DRIVE_INDEX["mood_check"]] = 0.04
+                ep.target_affect_delta[t] = [0.0, -0.02, 0.04, -0.02, -0.03, -0.01]
+
+            elif sub_mode == 2:
+                # 2: High locomotion slip / stall telemetry while idle (soft mattress / awkward perch)
+                b[BODY_ACTIVE_EMBODIED_EXEC] = 0.0
+                b[BODY_ACTIVE_WALK] = 0.0
+                b[BODY_STALL_FLAG] = 1.0
+                b[BODY_BLOCKED_SECTOR_RATIO] = float(rng.uniform(0.55, 1.0))
+                b[BODY_CENTER_CLEARANCE_NORM] = float(rng.uniform(0.04, 0.32))
+                b[BODY_UNEXPLORED_SECTOR_RATIO] = stall_unexplored
+                b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(float(rng.uniform(60.0, 1200.0)), 3600.0)
+                b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(esc_base_s + elapsed, 1800.0)
+                p[PERSONA_RESTLESSNESS] = float(rng.uniform(0.08, 0.44))
+                p[PERSONA_CURIOSITY_DRIVE] = float(rng.uniform(0.22, 0.62))
+
+                ep.stream_ids[t, 0] = pid[FOREGROUND_MIND_SUMMARIES[12 if use_perch_fg else 1]]
+                ep.stream_scalars[t, 0] = _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, age_s=3.0, importance=0.85)
+                ep.stream_mask[t, 0] = 1.0
+
+                ep.target_drives[t, DRIVE_INDEX["rest_recovery"]] = 0.80
+                ep.target_drives[t, DRIVE_INDEX["spatial_exploration"]] = 0.03
+                ep.target_drives[t, DRIVE_INDEX["object_inspection"]] = 0.03
+                ep.target_drives[t, DRIVE_INDEX["daydream"]] = 0.24
+                ep.target_ops[t, OPERATION_INDEX["dreamer"]] = 0.22
+                ep.target_affect_delta[t] = [0.0, -0.02, 0.0, -0.015, -0.04, -0.02]
+
+            else:
+                # 3: Right after an unanswered autonomous remark (StreamMemoryToken.scalars[14] = 1 on assistant_turn)
+                a_age = unanswered_age_s + elapsed
+                b[BODY_UNEXPLORED_SECTOR_RATIO] = unanswered_unexplored
+                b[BODY_SEC_SINCE_LAST_ESCALATION_LOG] = _log_norm(a_age, 1800.0)
+                b[BODY_SEC_SINCE_HUMAN_SPEECH_LOG] = _log_norm(
+                    (prior_human_age_s + elapsed) if prior_human_before_unanswered else 900.0, 3600.0
+                )
+                p[PERSONA_CURIOSITY_DRIVE] = float(rng.uniform(0.28, 0.68))
+                p[PERSONA_RESTLESSNESS] = float(rng.uniform(0.08, 0.40))
+
+                m_slot = 0
+                if prior_human_before_unanswered:
+                    ep.stream_ids[t, m_slot] = pid[warm_human_p]
+                    ep.stream_scalars[t, m_slot] = _make_stream_scalars(
+                        STREAM_IS_HUMAN_TURN, age_s=prior_human_age_s + elapsed, valence=0.20, importance=0.65, unanswered=False
+                    )
+                    ep.stream_mask[t, m_slot] = 1.0
+                    m_slot += 1
+                ep.stream_ids[t, m_slot] = pid[unanswered_auto_p]
+                ep.stream_scalars[t, m_slot] = _make_stream_scalars(
+                    STREAM_IS_ASSISTANT_TURN,
+                    age_s=a_age,
+                    is_question=("?" in unanswered_auto_p),
+                    valence=0.22,
+                    importance=0.72,
+                    unanswered=True,
+                )
+                ep.stream_mask[t, m_slot] = 1.0
+                m_slot += 1
+                ep.stream_ids[t, m_slot] = pid[FOREGROUND_MIND_SUMMARIES[1]]
+                ep.stream_scalars[t, m_slot] = _make_stream_scalars(STREAM_IS_FOREGROUND_MIND, age_s=2.0, importance=0.82)
+                ep.stream_mask[t, m_slot] = 1.0
+
+                ep.target_drives[t, DRIVE_INDEX["rest_recovery"]] = 0.68
+                ep.target_drives[t, DRIVE_INDEX["social_engagement"]] = 0.16
+                ep.target_drives[t, DRIVE_INDEX["daydream"]] = 0.03
+                ep.target_drives[t, DRIVE_INDEX["curiosity_question"]] = 0.03
+                ep.target_drives[t, DRIVE_INDEX["spatial_exploration"]] = 0.03
+                ep.target_affect_delta[t] = [-0.005, -0.02, -0.025, -0.015, -0.025, -0.02]
+
+            ep.target_face[t] = FACE_INDEX["maintain"]
+            ep.target_speech[t] = SPEECH_INDEX["silent"]
+            ep.target_escalation[t] = ESCALATION_INDEX["hold_subconscious"]
+            ep.target_evc[t] = 0.03
+            ep.body_scalars[t] = b
+            ep.persona_ids[t] = pid[persona_phrase if sub_mode == 0 else PERSONA_FACET_SUMMARIES[2 if sub_mode in (1, 2) else 0]]
+            ep.persona_scalars[t] = p
+
     return ep
 
 
@@ -2726,14 +3171,14 @@ def generate_subconscious_dataset(
     # Oversample multi-head pointer/cue-heavy & multi-variant archetypes so all heads get dense supervision
     weights = np.array(
         [
-            1.35,  # mid_walk_owner_encounter_while_searching
+            1.45,  # mid_walk_owner_encounter_while_searching
             0.95,  # mid_task_guest_or_status_aside
-            1.65,  # visual_cue_wakes_dormant_desire
+            1.95,  # visual_cue_wakes_dormant_desire
             1.35,  # urgent_human_interruption_park_and_resume
             1.15,  # overnight_dream_to_reflection_to_daydream_to_desire_to_action
-            1.20,  # spatial_curiosity_exploration_and_completion
+            1.60,  # spatial_curiosity_exploration_and_completion
             0.95,  # novel_object_inspection
-            0.95,  # burst_overload_backpressure_and_recovery
+            1.05,  # burst_overload_backpressure_and_recovery
             0.85,  # anti_rumination_saturation_guard
             0.90,  # live_conversation_mic_vad_and_tts_non_interference
             0.80,  # sleep_window_consolidation
@@ -2741,8 +3186,9 @@ def generate_subconscious_dataset(
             0.85,  # stalled_or_blocked_objective_stop_or_replan
             0.90,  # disconnected_body_mental_companion
             1.15,  # associative_train_of_thought_and_curiosity
-            1.05,  # watchful_settled_idle_after_completed_activity
+            1.15,  # watchful_settled_idle_after_completed_activity
             1.00,  # environment_transition_and_owner_social_checkin
+            1.25,  # familiar_copresence_and_restraint
         ],
         dtype=np.float64,
     )

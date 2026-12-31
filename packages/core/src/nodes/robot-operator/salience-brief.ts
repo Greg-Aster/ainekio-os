@@ -147,11 +147,87 @@ function summarizeRecentContext(params: {
     parts.push(`last human turn "${params.recentUserSnippet}"${hasSec ? ` (${Math.round(sec!)}s ago)` : ''}`)
   }
   const innerThread = params.recentInnerSnippet || trimSnippet(params.activeInnerThread, 100)
-  if (innerThread && !/^Internal attention shift\s*\(drive:/i.test(innerThread)) {
+  if (innerThread && !/^(?:Internal attention shift\s*\(drive:|Autonomous state snapshot\s*\()/i.test(innerThread)) {
     parts.push(`inner thread "${innerThread}"`)
   }
   if (parts.length > 0) return parts.join('; ')
   return hasSec ? `quiet for ${Math.round(sec!)}s` : 'no active dialogue thread'
+}
+
+function formatFactualHumanSnapshot(params: {
+  matchedName: string | null
+  visibleBearingDeg?: number | null
+  visibleRangeMeters?: number | null
+  evidence: SalienceLiveEvidenceSummary | null
+  foregroundMind?: ForegroundMindState | null
+  subconsciousSituation?: SubconsciousSituationPacket | null
+  nowMs: number
+}): string {
+  const hp = params.subconsciousSituation?.humanPresence ?? params.foregroundMind?.humanPresence ?? null
+  const unanswered = hp?.unansweredAutonomousCount ?? 0
+  const heardSec = typeof hp?.secondsSinceLastHeard === 'number' && Number.isFinite(hp.secondsSinceLastHeard)
+    ? Math.max(0, Math.round(hp.secondsSinceLastHeard))
+    : (hp?.lastHeardAt && Number.isFinite(Date.parse(hp.lastHeardAt))
+        ? Math.max(0, Math.round((params.nowMs - Date.parse(hp.lastHeardAt)) / 1000))
+        : (typeof params.evidence?.secondsSinceHumanTurn === 'number' && Number.isFinite(params.evidence.secondsSinceHumanTurn) && params.evidence.secondsSinceHumanTurn >= 0
+            ? Math.round(params.evidence.secondsSinceHumanTurn)
+            : null))
+
+  if (params.matchedName) {
+    const details: string[] = []
+    const bearing = typeof params.visibleBearingDeg === 'number' && Number.isFinite(params.visibleBearingDeg)
+      ? params.visibleBearingDeg
+      : hp?.egocentricBearingDeg
+    const range = typeof params.visibleRangeMeters === 'number' && Number.isFinite(params.visibleRangeMeters)
+      ? params.visibleRangeMeters
+      : hp?.rangeMeters
+    if (typeof bearing === 'number' && Number.isFinite(bearing)) details.push(`bearing ${Number(bearing.toFixed(1))}°`)
+    if (typeof range === 'number' && Number.isFinite(range)) details.push(`${Number(range.toFixed(2))}m`)
+    if (heardSec !== null) details.push(`last heard ${heardSec}s ago`)
+    details.push(`unanswered autonomous utterances: ${unanswered}`)
+    return `${params.matchedName} visible (${details.join(', ')})`
+  }
+
+  if (hp && (hp.currentlyVisible || typeof hp.secondsSinceLastSeen === 'number' || hp.lastSeenAt || typeof hp.egocentricBearingDeg === 'number')) {
+    const details: string[] = []
+    const seenSec = typeof hp.secondsSinceLastSeen === 'number' && Number.isFinite(hp.secondsSinceLastSeen)
+      ? Math.max(0, Math.round(hp.secondsSinceLastSeen))
+      : (hp.lastSeenAt && Number.isFinite(Date.parse(hp.lastSeenAt))
+          ? Math.max(0, Math.round((params.nowMs - Date.parse(hp.lastSeenAt)) / 1000))
+          : null)
+    if (seenSec !== null) details.push(`last seen ${seenSec}s ago`)
+    if (typeof hp.egocentricBearingDeg === 'number' && Number.isFinite(hp.egocentricBearingDeg)) {
+      details.push(`last-seen bearing ${Number(hp.egocentricBearingDeg.toFixed(1))}°`)
+    }
+    if (heardSec !== null) details.push(`last heard ${heardSec}s ago`)
+    details.push(`unanswered autonomous utterances: ${unanswered}`)
+    return `${hp.personName} not in view (${details.join(', ')})`
+  }
+
+  const details: string[] = []
+  if (heardSec !== null) details.push(`last heard ${heardSec}s ago`)
+  details.push(`unanswered autonomous utterances: ${unanswered}`)
+  return `none in view (${details.join(', ')})`
+}
+
+function formatFactualBodySnapshot(params: {
+  evidence: SalienceLiveEvidenceSummary | null
+  foregroundMind?: ForegroundMindState | null
+  subconsciousSituation?: SubconsciousSituationPacket | null
+}): string {
+  const stance = (params.subconsciousSituation?.bodyStance || 'stand').trim()
+  const stationarySec = params.evidence?.secondsStationary
+  const statClause = typeof stationarySec === 'number' && Number.isFinite(stationarySec) && stationarySec >= 0
+    ? `, stationary ${Math.round(stationarySec)}s`
+    : ''
+  const latestOutcome = params.foregroundMind?.recentShortTermOutcomes?.[0]
+  const receipt = params.subconsciousSituation?.lastMoveReceipt?.trim()
+    || (latestOutcome
+        ? `${latestOutcome.status} ("${trimSnippet(latestOutcome.summary, 64)}")`
+        : ((params.evidence?.recentFailureCount ?? 0) > 0
+            ? `recent failures: ${params.evidence!.recentFailureCount}`
+            : 'none'))
+  return `stance ${stance}${statClause}, last move receipt: ${receipt}`
 }
 
 function resolveSpecificObjectAffordanceFocus(params: {
@@ -240,100 +316,91 @@ export function buildGroundedSalienceBrief(params: {
     `Internal attention shift (drive: ${drive}; focus: ${focus}; affect: ${affectSummary}; recent context: ${recentContextSummary}).`
 
   if (operationId === 'robot-autonomy-executor') {
-    if (resumedObjective) {
-      if (overrideInstruction?.trim()) {
-        return { instruction: overrideInstruction.trim(), reason: salienceReason, target: explicitTarget !== undefined ? explicitTarget : null }
-      }
-      const nextHint = resumedObjective.nextHint?.trim()
-      const focus = nextHint
-        ? `parked objective "${resumedObjective.objective}" (${nextHint})`
-        : `parked objective "${resumedObjective.objective}"`
-      return {
-        instruction: shift(dominantDrive || 'goal_continuation', focus),
-        reason: salienceReason,
-        target: explicitTarget !== undefined ? explicitTarget : null,
-      }
-    }
+    const target: AutonomyTarget | null = resumedObjective
+      ? (explicitTarget !== undefined ? explicitTarget : null)
+      : (explicitTarget !== undefined
+        ? explicitTarget
+        : (steerableExecutionIds.length > 0 ? { kind: 'execution', executionId: steerableExecutionIds[0]! } : null))
 
-    const target: AutonomyTarget | null = explicitTarget !== undefined
-      ? explicitTarget
-      : (steerableExecutionIds.length > 0 ? { kind: 'execution', executionId: steerableExecutionIds[0]! } : null)
     if (overrideInstruction?.trim()) {
       return { instruction: overrideInstruction.trim(), reason: salienceReason, target }
-    }
-    if (topApprovedCueDesire) {
-      const cueLabel = extractNaturalCueLabel(topApprovedCueDesire.cueSource)
-      const focus = cueLabel
-        ? `approved cue-recalled desire "${topApprovedCueDesire.title}" cued by ${cueLabel}`
-        : `approved cue-recalled desire "${topApprovedCueDesire.title}"`
-      return {
-        instruction: shift(dominantDrive || 'desire_pursuit', focus),
-        reason: `${salienceReason} (cue-recalled desire: "${topApprovedCueDesire.title}")`,
-        target,
-      }
     }
 
     const visiblePerson = subconsciousSituation?.visiblePeople?.find(p => p.name && p.name !== 'unknown')
     const matchedName = evidence?.matchedPersonNames?.[0] ?? visiblePerson?.name ?? null
-    const personLoc = visiblePerson && visiblePerson.name === matchedName
-      ? formatLocationClause(visiblePerson.bearingDeg, visiblePerson.rangeMeters)
-      : ''
+    const humanSnapshot = formatFactualHumanSnapshot({
+      matchedName,
+      visibleBearingDeg: visiblePerson && visiblePerson.name === matchedName ? visiblePerson.bearingDeg : null,
+      visibleRangeMeters: visiblePerson && visiblePerson.name === matchedName ? visiblePerson.rangeMeters : null,
+      evidence,
+      foregroundMind,
+      subconsciousSituation,
+      nowMs,
+    })
+    const bodySnapshot = formatFactualBodySnapshot({ evidence, foregroundMind, subconsciousSituation })
+
+    let reason = salienceReason
+    const contextExtras: string[] = []
+    if (resumedObjective) {
+      const nextHint = resumedObjective.nextHint?.trim()
+      contextExtras.push(
+        nextHint
+          ? `parked objective "${trimSnippet(resumedObjective.objective, 96)}" (${trimSnippet(nextHint, 80)})`
+          : `parked objective "${trimSnippet(resumedObjective.objective, 96)}"`,
+      )
+    } else if (topApprovedCueDesire) {
+      const cueLabel = extractNaturalCueLabel(topApprovedCueDesire.cueSource)
+      contextExtras.push(
+        cueLabel
+          ? `approved cue-recalled desire "${topApprovedCueDesire.title}" cued by ${cueLabel}`
+          : `approved cue-recalled desire "${topApprovedCueDesire.title}"`,
+      )
+      reason = `${salienceReason} (cue-recalled desire: "${topApprovedCueDesire.title}")`
+    }
+
     const objectAffordance = resolveSpecificObjectAffordanceFocus({ evidence, subconsciousSituation, dominantDrive })
-
-    if (objectAffordance && (dominantDrive === 'object_inspection' || (!matchedName && dominantDrive !== 'social_engagement'))) {
-      const coPresentNote = matchedName ? `, ${matchedName} also in view` : ''
-      const reasonSuffix = objectAffordance.noveltyScore !== null
-        ? ` (affordance ${objectAffordance.targetLabel}, novelty ${objectAffordance.noveltyScore.toFixed(2)})`
-        : ` (affordance ${objectAffordance.targetLabel})`
-      return {
-        instruction: shift(dominantDrive || 'object_inspection', `${objectAffordance.focus}${coPresentNote}${stationaryClause}`),
-        reason: `${salienceReason}${reasonSuffix}`,
-        target,
-      }
-    }
-    if (matchedName) {
-      const nearbyObjNote = objectAffordance ? `, ${objectAffordance.focus} nearby` : ''
-      return {
-        instruction: shift(dominantDrive || 'social_engagement', `${matchedName} in view${personLoc}${nearbyObjNote}${stationaryClause}`),
-        reason: `${salienceReason} (recognized ${matchedName} in view)`,
-        target,
-      }
-    }
-    if (dominantDrive === 'social_engagement') {
-      return {
-        instruction: shift('social_engagement', `social presence and recent conversational context${stationaryClause}`),
-        reason: salienceReason,
-        target,
-      }
-    }
-
     const topAff = evidence?.topAffordance ?? null
     const unexploredCount = Array.isArray(evidence?.unexploredSectors) ? evidence!.unexploredSectors.length : null
-    if (topAff && topAff.noveltyScore >= 0.45 && topAff.target) {
-      const sectorLoc = formatLocationClause(topAff.bearingDeg, topAff.rangeMeters)
-      const countPrefix = unexploredCount && unexploredCount > 0
-        ? `${unexploredCount} unexplored nearby ${unexploredCount === 1 ? 'sector' : 'sectors'}`
-        : 'unexplored nearby sector'
-      return {
-        instruction: shift(dominantDrive || 'spatial_exploration', `${countPrefix} (novelty ${topAff.noveltyScore.toFixed(2)}${sectorLoc})${stationaryClause}`),
-        reason: `${salienceReason} (affordance ${topAff.target}, novelty ${topAff.noveltyScore.toFixed(2)})`,
-        target,
+
+    const visibleEntities: string[] = []
+    if (objectAffordance) {
+      const cleanObj = objectAffordance.focus.replace(/\bnovelty\s+\d+(?:\.\d+)?(?:,\s*)?/i, '').replace(/\(\s*\)/g, '').trim()
+      visibleEntities.push(cleanObj)
+      if (!topApprovedCueDesire && (dominantDrive === 'object_inspection' || !matchedName)) {
+        reason = objectAffordance.noveltyScore !== null
+          ? `${salienceReason} (affordance ${objectAffordance.targetLabel}, novelty ${objectAffordance.noveltyScore.toFixed(2)})`
+          : `${salienceReason} (affordance ${objectAffordance.targetLabel})`
       }
     }
-    if (unexploredCount !== null && unexploredCount > 0) {
-      return {
-        instruction: shift(
-          dominantDrive || 'spatial_exploration',
-          `${unexploredCount} unexplored nearby ${unexploredCount === 1 ? 'sector' : 'sectors'} (${evidence!.unexploredSectors.join(', ')})${stationaryClause}`,
-        ),
-        reason: `${salienceReason} (unexplored sectors: ${evidence!.unexploredSectors.join(', ')})`,
-        target,
+    if (Array.isArray(evidence?.visibleObjectLabels)) {
+      for (const rawLabel of evidence!.visibleObjectLabels) {
+        const l = typeof rawLabel === 'string' ? rawLabel.trim() : ''
+        if (!l || l.toLowerCase() === 'person' || /^sector_\d+/i.test(l)) continue
+        if (objectAffordance && l.toLowerCase() === objectAffordance.targetLabel.toLowerCase()) continue
+        if (!visibleEntities.includes(l)) visibleEntities.push(l)
+        if (visibleEntities.length >= 4) break
       }
     }
-    const focus = unexploredCount === 0
-      ? `all nearby sectors recently observed${stationaryClause}`
-      : `ambient room state${stationaryClause}`
-    return { instruction: shift(dominantDrive || 'open_attention', focus), reason: salienceReason, target }
+
+    if (matchedName && !topApprovedCueDesire && !objectAffordance) {
+      reason = `${salienceReason} (recognized ${matchedName} in view)`
+    } else if (!topApprovedCueDesire && !objectAffordance && topAff && topAff.noveltyScore >= 0.45 && topAff.target) {
+      reason = `${salienceReason} (affordance ${topAff.target}, novelty ${topAff.noveltyScore.toFixed(2)})`
+    } else if (!topApprovedCueDesire && !objectAffordance && unexploredCount !== null && unexploredCount > 0) {
+      reason = `${salienceReason} (unexplored sectors: ${evidence!.unexploredSectors.join(', ')})`
+    }
+
+    const clampedUnobserved = unexploredCount !== null ? Math.min(8, Math.max(0, unexploredCount)) : null
+    const sectorCountsText = clampedUnobserved !== null
+      ? `sectors ${8 - clampedUnobserved}/8 observed, ${clampedUnobserved}/8 unobserved`
+      : 'sectors unknown'
+    const spatialSnapshot = `visible entities: ${visibleEntities.length > 0 ? visibleEntities.join(', ') : 'none'}, ${sectorCountsText}`
+    const fullContextSummary = contextExtras.length > 0
+      ? `${contextExtras.join('; ')}; ${recentContextSummary}`
+      : recentContextSummary
+
+    const instruction = `Autonomous state snapshot (human: ${humanSnapshot}; body: ${bodySnapshot}; affect: ${affectSummary}; spatial: ${spatialSnapshot}; context: ${fullContextSummary}).`
+    return { instruction, reason, target }
   }
 
   if (operationId === 'desire-agent') {

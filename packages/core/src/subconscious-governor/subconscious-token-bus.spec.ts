@@ -1547,3 +1547,164 @@ test('Upstream perception ingestion filters implausible COCO hallucinations (toi
   // scalars[17] is maxAffordanceNovelty: must reflect suitcase (0.42), never toilet (1.0) or aeroplane (0.99)
   assert.ok(Math.abs((tokens.bodyAndCompute.scalars[17] ?? 0) - 0.42) < 0.01, `got ${tokens.bodyAndCompute.scalars[17]}`);
 });
+
+test('Subtraction-First factual attribution: raw elapsed sighting/speech seconds, IMU-compensated bearing, StreamMemoryToken.scalars[14] unanswered utterances, zero stillness boredom ramp, and factual Autonomous state snapshot', async () => {
+  const {
+    deriveHumanPresenceState,
+    evolveHomeostaticAffect,
+    isOperationalStatusSummaryText,
+    observeEnvironmentInForegroundMind,
+    readForegroundMindState,
+    recordHumanPresenceInForegroundMind,
+  } = await import('./index.js');
+  const { buildGroundedSalienceBrief } = await import('../nodes/robot-operator/salience-brief.js');
+
+  const user = createUser('plane1-familiar-user', 'fixture-pass', 'standard');
+  const t0 = Date.parse('2026-12-30T18:30:00.000Z');
+
+  // 1. Sighting Greg at bearing ~ -9.9° while heading 240°, then turning left to heading 295°
+  const initialSightingObs: any = {
+    sessionId: 'ainekio-01',
+    environmentId: 'ainekio',
+    timestamp: new Date(t0).toISOString(),
+    capabilities: { actions: ['move', 'stop'], visual: true, movement: true },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-p4', cameraReady: true, motionAvailable: true, stance: 'stand' },
+      perception: {
+        objects: [{
+          label: 'person',
+          score: 0.94,
+          box: { x: 0.56, y: 0.2, width: 0.2, height: 0.5 },
+          trackId: 'trk-greg',
+          identity: { state: 'face_match', name: 'Greg', relationship: 'owner', similarity: 0.91 },
+        }],
+      },
+      spatialCuriosity: { headingDeg: 240, currentSector: 5, secondsStationary: 10 },
+    },
+  };
+
+  const sightTokens = await assembleStateTokenSet({
+    username: user.username,
+    nowMs: t0,
+    mode: 'full',
+    bodyConnected: true,
+    sessionId: 'ainekio-01',
+    observation: initialSightingObs,
+    triggerEmbeddingWarm: false,
+  });
+  assert.equal(sightTokens.personaAffect.scalars[14], 1);
+  const visiblePresence = deriveHumanPresenceState({
+    username: user.username,
+    personaHumanName: 'Greg',
+    foregroundMind: readForegroundMindState(user.username),
+    sceneEntities: sightTokens.sceneEntities,
+    observation: initialSightingObs,
+    nowMs: t0,
+  });
+  assert.ok(visiblePresence);
+  assert.equal(visiblePresence!.currentlyVisible, true);
+  assert.equal(visiblePresence!.secondsSinceLastSeen, 0);
+  assert.equal('presenceConfidence' in (visiblePresence as any), false);
+  recordHumanPresenceInForegroundMind(user.username, visiblePresence, { persistToDisk: true });
+
+  // 120s later: Greg steps out of 62° FOV, robot rotated left to heading 295°, and 1 autonomous utterance went unanswered
+  const tOut = t0 + 120_000;
+  const rotatedEmptyObs: any = {
+    ...initialSightingObs,
+    timestamp: new Date(tOut).toISOString(),
+    state: {
+      ...initialSightingObs.state,
+      perception: { objects: [] },
+      spatialCuriosity: { headingDeg: 295, currentSector: 7, secondsStationary: 90 },
+    },
+  };
+  const convWithUnansweredBid = [
+    { role: 'user', content: "She wasn't a particularly warm person.", timestamp: t0 - 30_000 },
+    { role: 'assistant', content: 'Pretty cozy spot to just sit and think.', timestamp: tOut - 25_000, meta: { origin: 'autonomy', source: 'autonomy' } },
+  ];
+  const outTokens = await assembleStateTokenSet({
+    username: user.username,
+    nowMs: tOut,
+    mode: 'full',
+    bodyConnected: true,
+    sessionId: 'ainekio-01',
+    observation: rotatedEmptyObs,
+    conversationMessages: convWithUnansweredBid,
+    triggerEmbeddingWarm: false,
+  });
+  assert.equal(outTokens.personaAffect.scalars[14], 0, 'owner_present is raw visual presence without synthetic decay');
+  const autoTurnTok = outTokens.streamMemories.find(m => m.sourceKind === 'assistant_turn');
+  assert.ok(autoTurnTok);
+  assert.equal(autoTurnTok!.scalars[14], 1);
+
+  const outPresence = deriveHumanPresenceState({
+    username: user.username,
+    personaHumanName: 'Greg',
+    foregroundMind: readForegroundMindState(user.username),
+    sceneEntities: [],
+    observation: rotatedEmptyObs,
+    conversationMessages: convWithUnansweredBid,
+    nowMs: tOut,
+  });
+  assert.ok(outPresence);
+  assert.equal(outPresence!.currentlyVisible, false);
+  assert.equal(outPresence!.secondsSinceLastSeen, 120);
+  assert.equal(outPresence!.secondsSinceLastHeard, 150);
+  assert.equal(outPresence!.unansweredAutonomousCount, 1);
+  assert.ok((outPresence!.egocentricBearingDeg ?? 0) < -40, `expected negative right-side bearing after +55° left turn, got ${outPresence!.egocentricBearingDeg}`);
+  recordHumanPresenceInForegroundMind(user.username, outPresence, { persistToDisk: false });
+
+  // 2. Prolonged stillness (`secondsStationary: 150`) does NOT ramp restlessness via a hardcoded boredom timer
+  let settledAffect = readForegroundMindState(user.username);
+  for (let i = 0; i < 60; i += 1) {
+    settledAffect = evolveHomeostaticAffect(user.username, {}, 1.0, 'default', {
+      persistToDisk: false,
+      bodyConnected: true,
+      secondsStationary: 150,
+      activeWork: false,
+    });
+  }
+  assert.ok(settledAffect.affect.restlessness <= 0.22, `stillness must not ramp hardcoded restlessness (got ${settledAffect.affect.restlessness})`);
+
+  // 3. Factual Autonomous state snapshot exposes raw seconds, bearing, unanswered count, stance/receipt, and observed/unobserved sector counts with zero cue-hiding or directives
+  const stateSnapshotBrief = buildGroundedSalienceBrief({
+    operationId: 'robot-autonomy-executor',
+    salienceReason: 'SubconsciousCore escalate_embodied_loop',
+    evidence: {
+      matchedPersonNames: [],
+      visibleObjectLabels: ['suitcase'],
+      topAffordance: { id: 'explore:s0', kind: 'explore_sector', target: 'sector_0_0deg', sector: 0, bearingDeg: 0, rangeMeters: null, noveltyScore: 0.90 },
+      unexploredSectors: [0, 1, 2, 3],
+      topDesire: null,
+      activeFacet: null,
+      openUserRequest: false,
+      lastUserMessage: "She wasn't a particularly warm person.",
+      secondsStationary: 150,
+      secondsSinceHumanTurn: 150,
+      recentFailureCount: 1,
+    },
+    activeDesires: [],
+    conversationHistory: convWithUnansweredBid,
+    innerHistory: [],
+    steerableExecutionIds: [],
+    foregroundMind: readForegroundMindState(user.username),
+    nowMs: tOut,
+  });
+  assert.match(stateSnapshotBrief.instruction, /^Autonomous state snapshot \(human: Greg not in view \(last seen 120s ago, last-seen bearing -\d+(?:\.\d+)?°, last heard 150s ago, unanswered autonomous utterances: 1\); body: stance stand, stationary 150s, last move receipt: recent failures: 1; affect: .+; spatial: visible entities: suitcase, sectors 4\/8 observed, 4\/8 unobserved; context: last human turn "She wasn't a particularly warm person\." \(150s ago\)\)\.$/);
+  assert.doesNotMatch(stateSnapshotBrief.instruction, /\b(?:Choose|Decide|Explore|stance:)\b/i);
+  assert.equal(isOperationalStatusSummaryText(stateSnapshotBrief.instruction), true);
+
+  // 4. Environment transition records cleanly across physical -> simulated body switch
+  observeEnvironmentInForegroundMind(user.username, rotatedEmptyObs, { nowMs: tOut });
+  const simSwitchObs: any = {
+    ...rotatedEmptyObs,
+    environmentId: 'ainekio-sim',
+    state: {
+      ...rotatedEmptyObs.state,
+      body: { authenticated: true, robotId: 'ainekio-v2-sim', simulated: true },
+    },
+  };
+  const afterSimSwitch = observeEnvironmentInForegroundMind(user.username, simSwitchObs, { nowMs: tOut + 10_000 });
+  assert.equal(afterSimSwitch.transitioned, true);
+});
