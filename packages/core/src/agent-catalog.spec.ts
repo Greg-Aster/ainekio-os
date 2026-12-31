@@ -103,8 +103,8 @@ assert.equal(live.agents.some(agent => agent.id === 'transcriber'), false, 'the 
 assert.equal(live.agents.some(agent => agent.id === 'robot-status'), false, 'retired robot-status workflow must not remain in the agent catalog');
 assert.equal(live.agents.some(agent => agent.id === 'robot-goal-review'), false, 'retired robot-goal-review workflow must not remain in the agent catalog');
 assert.deepEqual(live.agents.filter(agent => agent.id.startsWith('environment-bridge')).map(agent => agent.id), ['environment-bridge'], 'only the automatic bridge is offered');
-assert.equal(live.agents.find(agent => agent.id === 'mood')?.enabled, false, 'Mood must remain opt-in even while registered');
-assert.equal(AGENT_CATALOG_DEFINITIONS.mood.defaultTrigger?.enabled, false, 're-registering Mood must preserve its disabled default');
+assert.equal(live.agents.find(agent => agent.id === 'mood')?.enabled, false, 'Mood fixture remains opt-in when disabled in agents.json');
+assert.equal(AGENT_CATALOG_DEFINITIONS.mood.defaultTrigger?.enabled, true, 're-registering Mood preserves its enabled default matching shipped etc/agents.json');
 assert.equal(live.agents.some(agent => agent.id === 'desire-agent'), true, 'the sole Desire Agent must be public');
 for (const internalId of ['desire-planner', 'desire-generator', 'desire-executor', 'desire-outcome-reviewer', 'desire-signal']) {
   assert.equal(live.agents.some(agent => agent.id === internalId), false, `${internalId} must not be independently runnable`);

@@ -10,7 +10,6 @@ import { callLLM } from '../../model-router.js';
 import { normalizeModelRole, resolveModelForCognitiveMode } from '../../model-resolver.js';
 import { isLocalModelProvider } from '../../environment-interface/session-presence.js';
 import { getQueueManager } from '../../queue/unified-queue-manager.js';
-import { ENVIRONMENT_SELECTOR_JSON_SCHEMA } from '../../environment-interface/task-selection.js';
 
 export const ModelRouterNode: NodeDefinition = defineNode({
   ...modelRouterDefinition,
@@ -90,9 +89,7 @@ export const ModelRouterNode: NodeDefinition = defineNode({
           : {}),
         format: !tools && properties?.format === 'json' ? 'json' : undefined,
         jsonSchema: !tools && properties?.format === 'json'
-          ? jsonSchema ?? (role === 'environmentActionSelector'
-            ? ENVIRONMENT_SELECTOR_JSON_SCHEMA
-            : undefined)
+          ? (jsonSchema ?? undefined)
           : undefined,
       },
       onProgress: context.emitProgress,

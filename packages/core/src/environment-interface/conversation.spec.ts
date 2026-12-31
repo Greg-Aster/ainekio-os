@@ -27,7 +27,78 @@ const { runDurableGraph, withGraphWork } = await import('../durable-execution/ru
 const { openExecutionStore } = await import('../durable-execution/storage.js')
 const { loadBufferForUser } = await import('../conversation-buffer.js')
 const { getTTSQueueState } = await import('../tts/delivery-queue.js')
-const { environmentConversationDeliveryNode } = await import('../nodes/environment/conversation.node.js')
+const { environmentConversationResultNode } = await import('../nodes/environment/conversation.node.js')
+const { workResultWaitNode } = await import('../nodes/utility/work-result-wait.node.js')
+const { defineNode, nodeRegistry, nodeExecutors, nodeSchemas, extractSchema } = await import('../nodes/index.js')
+const { graphContextSnapshot } = await import('../durable-execution/graph-contract.js')
+const { loadGraphForMode } = await import('../graph-streaming.js')
+
+const dispatchFixtureId = 'test_conversation_dispatch_fixture'
+const dispatchFixtureNode = defineNode({
+  id: dispatchFixtureId,
+  name: 'Test Conversation Dispatch Fixture',
+  category: 'environment',
+  inputs: [{ name: 'messages', type: 'array', optional: true }],
+  outputs: [{ name: 'work', type: 'object' }],
+  properties: { role: 'persona', format: 'text' },
+  propertySchemas: {
+    role: { type: 'text', default: 'persona', label: 'Role' },
+    format: { type: 'text', default: 'text', label: 'Format' },
+  },
+  description: 'Test-only fixture dispatching finite environment.conversation work.',
+  async execute(inputs, context, properties) {
+    const work = context.graphExecution!.dispatch({
+      kind: 'coordinator_work',
+      payload: {
+        type: 'generic',
+        handler: 'environment.conversation',
+        resource: 'environment-conversation',
+        source: 'environment',
+        username: context.username,
+        maxAttempts: 1,
+        input: {
+          messages: inputs,
+          properties,
+          graphContext: graphContextSnapshot({ ...context, graphExecution: undefined }),
+        },
+      },
+    })
+    return { work: { effectId: work.effectId } }
+  },
+})
+const joinFixtureId = 'test_conversation_join_fixture'
+const joinFixtureNode = defineNode({
+  id: joinFixtureId,
+  name: 'Test Conversation Join Fixture',
+  category: 'environment',
+  inputs: workResultWaitNode.inputs,
+  outputs: [...workResultWaitNode.outputs, { name: 'responseEntry', type: 'message', optional: true }],
+  properties: {},
+  description: 'Test-only fixture joining environment.conversation work into environment-conversation-mode.json.',
+  async execute(inputs, context) {
+    const joined = await workResultWaitNode.execute(inputs, context, {})
+    const result = joined.result.result
+    if (result.state !== 'completed') throw new Error(result.error?.message ?? `Environment conversation ${result.state}`, { cause: result.error })
+    const loaded = await loadGraphForMode('environment-conversation', context.username)
+    const delivered = await context.graphExecution!.callGraph(loaded.graph, {
+      ...context,
+      graphExecution: undefined,
+      environmentConversationResponse: result.result.response,
+      environmentConversationMetadata: inputs.work?.metadata,
+    })
+    const completed = [...delivered.nodes.values()].filter((node: any) => node.status === 'completed')
+    const responseEntry = completed
+      .filter((node: any) => node.definition?.type === 'conversation_buffer')
+      .flatMap((node: any) => (node.outputs?.persisted ? node.outputs.entries ?? [] : []))
+      .find((entry: any) => entry.role === 'assistant' && typeof entry.content === 'string' && entry.content.trim())
+    return { ...joined, responseEntry }
+  },
+})
+for (const n of [dispatchFixtureNode, joinFixtureNode]) {
+  nodeRegistry.set(n.id, n)
+  nodeExecutors.set(n.id, n.execute)
+  nodeSchemas.set(n.id, extractSchema(n))
+}
 const username = 'conversation-work-fixture'
 createUser(username, 'fixture-only-password', 'owner')
 const { getProfilePaths } = await import('../path-builder.js')
@@ -45,9 +116,9 @@ const graph: any = { name: 'Conversation Work Fixture', version: '1.0', format: 
   scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 0 },
   nodes: [
     { id: 'input', type: 'inputNode', position: { x: 0, y: 0 }, data: { nodeType: 'text_input', properties: {} } },
-    { id: 'context', type: 'environmentNode', position: { x: 1, y: 0 }, data: { nodeType: 'environment_context_builder', properties: {} } },
-    { id: 'conversation', type: 'environmentNode', position: { x: 2, y: 0 }, data: { nodeType: 'environment_conversation', properties: { role: 'persona', format: 'text' } } },
-    { id: 'result', type: 'utilityNode', position: { x: 3, y: 0 }, data: { nodeType: 'environment_conversation_delivery', properties: {} } },
+    { id: 'context', type: 'environmentNode', position: { x: 1, y: 0 }, data: { nodeType: 'environment_context_builder', properties: { purpose: 'conversation' } } },
+    { id: 'conversation', type: 'environmentNode', position: { x: 2, y: 0 }, data: { nodeType: dispatchFixtureId, properties: { role: 'persona', format: 'text' } } },
+    { id: 'result', type: 'utilityNode', position: { x: 3, y: 0 }, data: { nodeType: joinFixtureId, properties: {} } },
     { id: 'after-response', type: 'inputNode', position: { x: 4, y: 0 }, data: { nodeType: 'text_input', properties: { message: 'after-response' } } },
   ], edges: [
     { id: 'input-context', source: 'input', sourceHandle: 'text', target: 'context', targetHandle: 'instruction' },
@@ -55,7 +126,14 @@ const graph: any = { name: 'Conversation Work Fixture', version: '1.0', format: 
     { id: 'conversation-result', source: 'conversation', sourceHandle: 'work', target: 'result', targetHandle: 'work' },
     { id: 'result-review', source: 'result', sourceHandle: 'result', target: 'after-response', targetHandle: 'control', data: { kind: 'control' } },
   ] }
-after(() => { eventBus.disconnect(); mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }) })
+after(() => {
+  for (const id of [dispatchFixtureId, joinFixtureId]) {
+    nodeRegistry.delete(id)
+    nodeExecutors.delete(id)
+    nodeSchemas.delete(id)
+  }
+  eventBus.disconnect(); mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true })
+})
 
 async function start(request: string) {
   const timestamp = Date.now()
@@ -193,9 +271,9 @@ test('failed generation is a failed finite work receipt and never fabricates a r
   })
 })
 
-test('delivery returns persisted response evidence without deciding objective completion', async () => {
-  for (const scenario of ['delivered', 'empty', 'not-persisted', 'generation-failed', 'delivery-failed', 'cancelled', 'physical-failed', 'physical-unknown', 'visual-objective', 'agency-owned']) {
-    let task: any = { objectiveId: 'objective', executionId: 'execution', objective: 'Describe the captured image',
+test('conversation result node extracts inference response without deciding objective completion', async () => {
+  for (const scenario of ['delivered', 'empty', 'generation-failed', 'cancelled', 'physical-failed', 'physical-unknown', 'visual-objective', 'agency-owned']) {
+    const task: any = { objectiveId: 'objective', executionId: 'execution', objective: 'Describe the captured image',
       instruction: 'Take a picture and describe it', source: 'user', completionCriteria: 'Deliver its description',
       actionId: 'capture', actionStatus: 'completed', feedback: { actionId: 'capture', type: 'completed' },
       decision: { outcome: 'continue', objectiveComplete: false, requiredCompletionBasis: 'response' } }
@@ -206,35 +284,22 @@ test('delivery returns persisted response evidence without deciding objective co
     if (scenario === 'agency-owned') task.desireId = 'desire'
     const before = structuredClone(task)
     const response = scenario === 'empty' ? '' : 'The captured frame shows a cup.'
-    const entry = { id: 'delivered-response', role: 'assistant', content: response, timestamp: 1791682728859 }
-    let delivered = false
     const context: any = { username, graphExecution: {
       pendingEvents: () => [], events: () => [{ eventId: 'inference-result', kind: 'work_result', payload: {
         effectId: 'inference', result: { state: scenario === 'generation-failed' ? 'failed' : 'completed', result: { response } },
       } }],
       task: () => task,
-      recordTask: (value: any) => { assert.equal(delivered, true, 'Generation alone cannot establish response delivery'); task = value },
-      callGraph: async () => {
-        assert.deepEqual(task, before, 'Task must remain unchanged until delivery finishes')
-        if (scenario === 'delivery-failed') throw new Error('Simulated buffer failure')
-        delivered = scenario !== 'empty' && scenario !== 'not-persisted'
-        return { status: 'completed', nodes: new Map([['buffer', { definition: { type: 'conversation_buffer' }, status: 'completed',
-          outputs: { persisted: delivered, entries: delivered ? [entry] : [] } }]]) }
-      },
+      recordTask: () => { throw new Error('Conversation result extraction must not mutate task completion') },
     } }
-    const run = () => environmentConversationDeliveryNode.execute({ work: { effectId: 'inference' } }, context, {})
-    if (scenario === 'delivery-failed') await assert.rejects(run, /Simulated buffer failure/)
-    else if (scenario === 'generation-failed') {
+    const run = () => environmentConversationResultNode.execute({ work: { effectId: 'inference', metadata: { origin: 'fixture' } } }, context, {})
+    if (scenario === 'generation-failed') {
       await assert.rejects(run, /Environment conversation failed/)
       assert.deepEqual(task, before)
     } else {
       const result = await run()
-      assert.deepEqual(result.responseEntry, delivered ? entry : undefined, scenario)
-      assert.deepEqual(task, before, 'Delivery evidence does not replace the completion assessment or physical receipts')
-      context.graphExecution.callGraph = async () => ({ status: 'completed', nodes: new Map() })
-      const repeated = await run()
-      assert.equal(repeated.responseEntry, undefined)
-      assert.deepEqual(task, before)
+      assert.equal(result.response, response, scenario)
+      assert.deepEqual(result.metadata, { origin: 'fixture' })
+      assert.deepEqual(task, before, 'Conversation result extraction does not replace completion assessment or physical receipts')
     }
   }
 })

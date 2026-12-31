@@ -17,13 +17,14 @@ const observation = {
   state: { posture: 'stand' }, capabilities: { actions: ['requestMotion', 'faceExpression'],
     expressionLibrary: [{ name: 'neutral', label: 'Neutral' }, { name: 'happy', label: 'Happy' }] },
 }
-const build = async (taskContext: string[], conversationContext: string[] = [], purpose = 'task') => {
+const build = async (conversationContext: string[], taskContext: string[] = []) => {
   const result = await environmentContextBuilderNode.execute({
     userInstruction: 'Please rest.', observation, sourceObservation: observation,
     routingAnalysis: { needsAction: true, needsResponse: true, taskContext, conversationContext },
     robotStatus: { situation: { currentGoal: 'Stand up' } },
     execution: { task: { objective: 'Stand up' } },
-  }, { username: 'fixture' } as never, { purpose, systemPrompt: '', planningDelegation: false })
+    sourceExecution: { task: { objective: 'Stand up' } },
+  }, { username: 'fixture' } as never, { purpose: 'conversation', systemPrompt: '' })
   return result.selectedContext
 }
 
@@ -32,7 +33,6 @@ test('environment evidence cannot inject an unselected Robot Status or execution
   assert.equal(context.currentInstruction, 'Please rest.')
   assert.equal(context.currentEnvironment.state.posture, 'stand')
   assert.deepEqual(context.currentEnvironment.capabilities.actions, ['requestMotion', 'faceExpression'])
-  assert.deepEqual(context.currentEnvironment.capabilities.expressionLibrary, [{ name: 'neutral', label: 'Neutral' }, { name: 'happy', label: 'Happy' }])
   assert.equal(context.currentEnvironment.live, undefined)
   assert.equal(context.execution, null)
   assert.equal(context.robotStatus, null)
@@ -49,8 +49,8 @@ test('explicit Robot Status and execution selections retain their supplied evide
   assert.equal(context.execution.task.objective, 'Stand up')
 })
 
-test('conversation and task still select Robot Status independently', async () => {
-  const context = await build(['robotStatus'], ['environment'], 'conversation')
+test('conversation ignores Robot Status selected only for taskContext', async () => {
+  const context = await build(['environment'], ['robotStatus'])
   assert.equal(context.robotStatus, null)
   assert.equal(context.currentEnvironment.live, undefined)
   assert.equal(JSON.stringify(context).includes('previous-task'), false)
@@ -58,32 +58,7 @@ test('conversation and task still select Robot Status independently', async () =
 
 const completeText = (label: string) => `${label}\n${'Recorded context. '.repeat(900)}\n${label} END: the later result changed the situation.`
 
-test('robotAutonomyControllerContextNode delivers complete context entries and source metadata', async () => {
-  const { robotAutonomyControllerContextNode: node } = await import('../robot-operator/context-builder.node.js')
-  const thought = completeText('Private reflection')
-  const spoken = completeText('Spoken conversation')
-  const instruction = completeText('Supplied instruction')
-  const persona = completeText('Supplied persona')
-  const source = `source-${'x'.repeat(250)}`
-  const timestamp = 1791745046078
-  const result = await node.execute({ instruction, observation, personaText: persona,
-    conversationHistory: [{ role: 'user', content: spoken, timestamp }],
-    innerHistory: [{ role: 'reflection', content: thought, timestamp,
-      meta: { dialogueSource: source, correlationId: source, tags: ['inner-curiosity'] } }],
-  }, {} as never, {})
-  assert.equal(result.messages[0].content, instruction)
-  const envelope = parseContext(result.messages[1].content)
-  assert.equal(envelope.robotOperatorContext.activePersona, persona)
-  const entries = envelope.robotOperatorContext.recentNarrativeContext.entries
-  assert.equal(entries[0].content, spoken)
-  assert.equal(entries[0].timestamp, timestamp)
-  assert.equal(entries[1].content, thought)
-  assert.equal(entries[1].timestamp, timestamp)
-  assert.deepEqual(entries[1].context, { isInnerDialogue: true, originalRole: 'reflection',
-    dialogueSource: source, correlationId: source, tags: ['inner-curiosity'] })
-})
-
-test('Environment context delivers complete selected text to task and conversation consumers', async () => {
+test('Environment context delivers complete selected text to conversation consumers', async () => {
   const instruction = completeText('Current instruction')
   const persona = completeText('Persona')
   const reply = completeText('Reply target')
@@ -93,27 +68,22 @@ test('Environment context delivers complete selected text to task and conversati
   const current = { ...observation, feedback: [{ id: 'receipt', timestamp: observation.timestamp,
     type: 'completed', message: feedback }], capabilities: { ...observation.capabilities,
     expressionLibrary: [{ name: 'neutral', label: expression }] } }
-  for (const purpose of ['task', 'conversation']) {
-    const result = await environmentContextBuilderNode.execute({
-      userInstruction: instruction, personaText: persona,
-      observation: current, sourceObservation: current, observationCurrent: true,
-      conversationHistory: [{ role: 'system', content: thought, timestamp: 1791745046078,
-        meta: { isInnerDialogue: true, originalRole: 'reflection', dialogueSource: 'inner-curiosity' } }],
-      robotStatus: { task: { objective: feedback } },
-      routingAnalysis: { needsAction: true, needsResponse: true,
-        taskContext: ['environment', 'persona.personality', 'conversationHistory', 'robotStatus'],
-        conversationContext: ['environment', 'persona.personality', 'conversationHistory', 'robotStatus'] },
-    }, { replyToContent: reply } as never, { purpose, systemPrompt: '', planningDelegation: false })
-    const envelope = result.selectedContext
-    assert.equal(envelope.currentInstruction, instruction)
-    assert.equal(envelope.activePersona, persona)
-    assert.equal(envelope.replyToContext, reply)
-    if (purpose === 'task') {
-      assert.equal(envelope.currentEnvironment.capabilities.expressionLibrary[0].label, expression)
-    }
-    assert.equal(envelope.currentEnvironment.feedback[0].message, feedback)
-    assert.equal(envelope.robotStatus.task.objective, feedback)
-    assert.equal(envelope.innerDialogue[0].content, thought)
-    assert.equal(envelope.innerDialogue[0].timestamp, new Date(1791745046078).toISOString())
-  }
+  const result = await environmentContextBuilderNode.execute({
+    userInstruction: instruction, personaText: persona,
+    observation: current, sourceObservation: current, observationCurrent: true,
+    conversationHistory: [{ role: 'system', content: thought, timestamp: 1791745046078,
+      meta: { isInnerDialogue: true, originalRole: 'reflection', dialogueSource: 'inner-curiosity' } }],
+    robotStatus: { task: { objective: feedback } },
+    routingAnalysis: { needsAction: true, needsResponse: true,
+      taskContext: ['environment', 'persona.personality', 'conversationHistory', 'robotStatus'],
+      conversationContext: ['environment', 'persona.personality', 'conversationHistory', 'robotStatus'] },
+  }, { replyToContent: reply } as never, { purpose: 'conversation', systemPrompt: '' })
+  const envelope = result.selectedContext
+  assert.equal(envelope.currentInstruction, instruction)
+  assert.equal(envelope.activePersona, persona)
+  assert.equal(envelope.replyToContext, reply)
+  assert.equal(envelope.currentEnvironment.feedback[0].message, feedback)
+  assert.equal(envelope.robotStatus.task.objective, feedback)
+  assert.equal(envelope.innerDialogue[0].content, thought)
+  assert.equal(envelope.innerDialogue[0].timestamp, new Date(1791745046078).toISOString())
 })

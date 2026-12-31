@@ -1,13 +1,12 @@
 export { environmentBridgeInputNode } from './bridge-input.node.js';
-export { environmentImageInputNode } from './image-input.node.js';
 export { environmentTrainingReviewInputNode, environmentTrainingReviewSaveNode } from './training-review.node.js';
 export { environmentEventRequestNode } from './body-event.node.js';
 export { environmentContextBuilderNode } from './context-builder.node.js';
-export { environmentConversationNode, environmentConversationDeliveryNode, environmentConversationResultNode } from './conversation.node.js';
+export { environmentConversationResultNode } from './conversation.node.js';
 export { environmentActionParserNode } from './action-parser.node.js';
 export { environmentSendActionNode } from './send-action.node.js';
 export { environmentSendTextNode } from './send-text.node.js';
 export { environmentFaceExpressionNode } from './expression.node.js';
-export { environmentActiveTaskNode, environmentActiveTaskStepNode, environmentActiveTaskWaitNode } from './active-task.node.js';
+export { environmentActiveTaskStepNode, environmentActiveTaskWaitNode } from './active-task.node.js';
 export { embodiedToolDispatchNode } from './embodied-tool-dispatch.node.js';
 export { embodiedToolWaitNode } from './embodied-tool-wait.node.js';

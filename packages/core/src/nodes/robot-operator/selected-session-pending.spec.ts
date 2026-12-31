@@ -12,7 +12,6 @@ const { setAuditEnabled } = await import('../../audit.js')
 setAuditEnabled(false)
 const { getQueueManager } = await import('../../queue/unified-queue-manager.js')
 const { summarizeEnvironmentBridgeState } = await import('../../environment-interface/store.js')
-const { robotAutonomyControllerContextNode } = await import('./context-builder.node.js')
 
 const now = new Date().toISOString()
 const observation = { environmentId: 'fixture', adapter: 'fixture', sessionId: 'selected-robot',
@@ -31,11 +30,8 @@ const unknown = { id: 'old-unrelated-command', type: 'environment_command', hand
 
 async function selectedPendingCount() {
   const bridgeSummary = summarizeEnvironmentBridgeState(bridgeState as never)
-  const result = await robotAutonomyControllerContextNode.execute({
-    instruction: 'Fixture decision context', observation, bridgeSummary, availableTasks: [],
-  }, {}, {})
-  const envelope = JSON.parse(result.messages[1].content)
-  return { bridgeSummary, count: envelope.robotOperatorContext.environmentBridge.state.pendingCommandCount }
+  const selectedSession = bridgeSummary.sessions.find(session => session.sessionId === 'selected-robot')
+  return { bridgeSummary, count: selectedSession?.pendingCommandCount ?? 0 }
 }
 
 test('selected robot context excludes unrelated unknown work while preserving its global receipt', async () => {

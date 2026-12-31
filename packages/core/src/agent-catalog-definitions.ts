@@ -201,7 +201,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
   'robot-autonomy-controller': {
     id: 'robot-autonomy-controller',
     displayName: 'Robot Autonomy Controller',
-    description: '1 Hz CPU Recurrent Salience Governor workflow (`usesLLM: false`) for Semi and Full modes. Semi accumulates salience in [0, 100] and triggers at 100%; Full gates between continue, stay_available, and propose_switch.',
+    description: '5 Hz CPU SubconsciousCore neural governor workflow (`usesLLM: false`) for Semi and Full modes. Semi accumulates salience in [0, 100] and triggers at 100%; Full gates between continue, stay_available, and propose_switch.',
     lifecycle: 'workflow',
     handler: 'workflow.robot-autonomy-controller',
     taskType: 'generic',
@@ -284,7 +284,7 @@ export const AGENT_CATALOG_DEFINITIONS: Record<string, AgentCatalogDefinition> =
     risk: 'standard',
     defaultTrigger: {
       type: 'event',
-      enabled: false,
+      enabled: true,
       eventPattern: 'conversation.user-message.appended',
       eventCountThreshold: 10,
       eventCountField: 'userMessageCount',

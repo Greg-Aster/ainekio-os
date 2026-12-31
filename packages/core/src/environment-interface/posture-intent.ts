@@ -179,7 +179,7 @@ export function extractToolMotionIntent(
       if (typeof args.cycles !== 'number' || !Number.isInteger(args.cycles) || args.cycles < 1 || args.cycles > 6) {
         return { error: 'Motion intent cycles must be an integer between 1 and 6' };
       }
-      if (args.cycles > 1 && !/\b(?:\d+|twice|thrice|times?|cycles?)\b/i.test(rawDescription)) {
+      if (args.cycles > 1) {
         modifiers.push(`${args.cycles} cycles`);
       }
     }

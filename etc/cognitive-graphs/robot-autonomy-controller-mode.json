@@ -4,6 +4,7 @@
   "name": "Active Operator",
   "description": "5 Hz Multimodal Subconscious Neural Governor controller (`SubconsciousCore`, `usesLLM: false`) for Semi-Auto (`[0, 100]` smooth drive integration triggering at `100%`) and Full Auto (`continue` / `stay_available` / `propose_switch` plus parallel social reflexes and live objective modulation). Delegates selected catalog operations and embodied companion intentions independently through Work Coordinator without running a pre-dispatch selector LLM.",
   "cognitiveMode": "environment",
+  "usesLLM": false,
   "scheduler": {
     "version": 1,
     "activation": "demand",

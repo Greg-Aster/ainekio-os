@@ -478,7 +478,7 @@ export function resolveStepContinuationEnableThinking(params: {
   const speechOrExpressionOnlyStep = executedToolNames.size > 0
     && [...executedToolNames].every(name => SPEECH_OR_EXPRESSION_ONLY_TOOLS.has(name));
   if (speechOrExpressionOnlyStep) {
-    return params.origin === 'autonomy' && params.hasActiveMultiStepObjective === true;
+    return params.origin === 'autonomy';
   }
 
   return params.origin === 'autonomy'

@@ -14,9 +14,7 @@ const { projectRobotStatusContext } = await import('../../robot-status.js')
 const { parseContext } = await import('../../context-serialization.js')
 const { executionEventContext } = await import('../../durable-execution/execution-context-helpers.js')
 const { environmentContextBuilderNode } = await import('./context-builder.node.js')
-const { environmentImageInputNode } = await import('./image-input.node.js')
-const { buildEnvironmentSelectorEnvelope, buildEnvironmentSelectorJsonSchema } = await import('../../environment-interface/task-selection.js')
-const { getNodeSchema } = await import('../index.js')
+const { buildEnvironmentSelectorEnvelope } = await import('../../environment-interface/task-selection.js')
 const { validateSvelteFlowGraph } = await import('../../cognitive-graph-schema.js')
 
 const TEST_JPEG = 'data:image/jpeg;base64,/9j/2gAA/9k='
@@ -34,7 +32,7 @@ test('Environment model context carries local clock and timezone alongside the s
       process.env.TZ = timeZone
       const inputs = { userInstruction: 'What time is it?',
         routingAnalysis: { needsResponse: true, needsAction: false, taskContext: [], conversationContext: [] } }
-      for (const purpose of ['task', 'conversation']) {
+      for (const purpose of ['conversation']) {
         const result = await environmentContextBuilderNode.execute(inputs, { currentTime },
           { purpose, systemPrompt: 'Unchanged instructions.' })
         const supplied = JSON.parse(result.messages[1].content)
@@ -116,30 +114,6 @@ test('status context retains execution provenance and full outcomes without a se
   assert.equal(result.body.observationAt, snapshot.body.observationAt)
   assert.equal('state' in result.body, false)
   assert.equal(snapshot.body.state.bodyEvent.data.kind, 'tipped')
-})
-
-test('unselected environment evidence does not remove advertised tracking operations', async () => {
-  for (const visionOperations of [['search', 'select', 'release'], ['release'], []]) {
-    const current = observation()
-    current.state = { recognition: { visionOperations, visionTarget: { description: 'private scene evidence' } } }
-    const result = await environmentContextBuilderNode.execute({
-      userInstruction: 'Track the chair while stationary.', observation: current,
-      routingAnalysis: { needsAction: false, needsResponse: true, taskContext: [], conversationContext: [] },
-    }, {}, { purpose: 'task' })
-    const activity = result.jsonSchema.anyOf.find((branch: any) => branch.properties.program.type === 'object')
-    const steps = activity.properties.program.properties.steps.items.anyOf
-    const operations = steps.filter((step: any) => step.properties.kind.const === 'vision')
-      .map((step: any) => step.properties.operation.const)
-    assert.deepEqual(operations, ['acquire', ...visionOperations])
-    const referenceDescription = steps.find((step: any) => step.properties.operation?.const === 'acquire')
-      .properties.referenceFrameId.description
-    assert.ok(result.planningMessages[1].content.includes(referenceDescription))
-    assert.ok(result.messages[1].content.includes(referenceDescription))
-    const acquisitionDescription = steps.find((step: any) => step.properties.operation?.const === 'acquire')
-      .properties.operation.description
-    assert.ok(result.planningMessages[1].content.includes(acquisitionDescription))
-    assert.equal(JSON.stringify(result.selectedContext).includes('private scene evidence'), false)
-  }
 })
 
 test('selector follows the adapter-selected V1 or V2 body without losing model or live gait controls', () => {
@@ -271,300 +245,16 @@ test('selected dialogue reaches the selector without a second hidden history win
     userInstruction: 'Continue that activity.',
     conversationHistory: history,
     routingAnalysis: { needsConversationHistory: true },
-  }, {}, {})
+  }, {}, { purpose: 'conversation' })
   assert.deepEqual(JSON.parse(result.message).recentConversation, history)
 })
 
-test('Environment Context Builder packages only orchestrator-selected context and current-run vision', async () => {
-  const result = await environmentContextBuilderNode.execute({
-    observation: observation(),
-    observationCurrent: true,
-    instruction: 'Please raise a leg.',
-    userInstruction: 'Please raise a leg.',
-    routingAnalysis: {
-      needsResponse: false,
-      needsConversationHistory: true,
-      needsMemory: true,
-      needsRobotStatus: true,
-      needsEnvironment: true,
-      needsVision: true,
-      needsAction: true,
-    },
-    images: [{ type: 'image_url', image_url: { url: TEST_JPEG } }],
-    frames: [observation().visual],
-    conversationHistory: [
-      { role: 'user', content: 'What can you do?' },
-      { role: 'assistant', content: 'I can use my advertised motions.' },
-    ],
-    personaText: 'Ainekio is curious and direct.',
-    robotStatus,
-  }, { username: 'owner' }, {
-    systemPrompt: 'Return one Environment decision.',
-  })
-
-  const envelope = JSON.parse(String(result.message))
-  assert.equal(result.currentInstruction, 'Please raise a leg.')
-  assert.equal(result.instructionSource, 'user')
-  assert.equal(envelope.currentInstruction, 'Please raise a leg.')
-  assert.equal(envelope.inputSource, 'user')
-  assert.equal(envelope.selectedRoutes.needsAction, true)
-  assert.equal(envelope.evidenceAvailability.environmentObservation, 'triggering')
-  assert.equal(envelope.evidenceAvailability.currentVision, true)
-  assert.equal(envelope.currentEnvironment.state.posture, 'standing')
-  assert.deepEqual(envelope.currentEnvironment.capabilities.actions, ['requestMotion', 'captureImage'])
-  assert.equal(envelope.robotStatus.body.battery.voltage, 7.4)
-  assert.equal(envelope.robotStatus.lastAction.description, 'stand')
-  assert.equal(envelope.robotStatus.task.objective, 'Continue looking for the cat.')
-  assert.deepEqual(envelope.recentConversation.map((entry: any) => entry.content), [
-    'What can you do?',
-    'I can use my advertised motions.',
-  ])
-  assert.equal('taskState' in envelope, false)
-  assert.equal('decisionRequirements' in envelope, false)
-  assert.equal(result.images.length, 1)
-})
-
-test('Environment Context Builder does not present a saved camera frame as current typed-chat evidence', async () => {
-  const savedObservation = observation()
-  savedObservation.visuals = [
-    { ...savedObservation.visual!, id: 'older-a', timestamp: '2026-09-02T11:57:00.000Z' },
-    { ...savedObservation.visual!, id: 'older-b', timestamp: '2026-09-02T11:58:00.000Z' },
-  ]
-  savedObservation.feedback = [{
-    id: 'old-feedback',
-    timestamp: '2026-09-02T11:59:00.000Z',
-    type: 'completed',
-    message: 'An earlier action completed.',
-    actionId: 'old-action',
-  }]
-  savedObservation.metadata = { correlationId: 'old-cycle', actionId: 'old-action' }
-  const imageSelection = await environmentImageInputNode.execute({
-    visual: savedObservation.visual,
-    visuals: savedObservation.visuals,
-    observationCurrent: false,
-  }, {}, {})
-  assert.equal(imageSelection.images.length, 1, 'A saved frame remains available with its recorded time')
-  assert.equal(imageSelection.current, false)
-
-  const staleVision = await environmentContextBuilderNode.execute({
-    observation: savedObservation,
-    observationCurrent: false,
-    instruction: 'Inspect the current view.',
-    userInstruction: 'Inspect the current view.',
-    routingAnalysis: {
-      needsResponse: true,
-      needsConversationHistory: false,
-      needsMemory: false,
-      needsRobotStatus: false,
-      needsEnvironment: true,
-      needsVision: true,
-      needsAction: false,
-    },
-    images: imageSelection.images,
-    frames: imageSelection.frames,
-  }, { username: 'owner' }, {
-    systemPrompt: 'Return one Environment decision.',
-  })
-
-  const staleEnvelope = JSON.parse(String(staleVision.message))
-  assert.equal(staleEnvelope.evidenceAvailability.environmentObservation, 'saved')
-  assert.equal(staleEnvelope.evidenceAvailability.currentVision, false)
-  assert.equal(staleEnvelope.currentEnvironment.visualFrames[0].id, savedObservation.visual!.id)
-  assert.equal(staleEnvelope.currentEnvironment.visualFrames[0].timestamp, savedObservation.visual!.timestamp)
-  assert.equal(staleEnvelope.currentEnvironment.visualFrames.length, 1, 'Metadata describes the selected image, not unselected candidates')
-  assert.deepEqual(staleEnvelope.currentEnvironment.feedback, [])
-  assert.equal('actionId' in staleEnvelope.currentEnvironment, false)
-  assert.equal('correlationId' in staleEnvelope.currentEnvironment, false)
-  assert.deepEqual(staleVision.images, imageSelection.images, 'Selected dated evidence is retained, not relabelled as current')
-  assert.match(staleVision.messages[1].content[0].text, /visualFrames times/)
-  assert.equal(staleVision.context.contextAdmission.actionContracts, true, 'A fresh capture remains available')
-
-  const conversationOnly = await environmentContextBuilderNode.execute({
-    instruction: 'A conversational turn.',
-    userInstruction: 'A conversational turn.',
-    routingAnalysis: {
-      needsResponse: true,
-      needsConversationHistory: false,
-      needsMemory: false,
-      needsRobotStatus: false,
-      needsEnvironment: false,
-      needsVision: false,
-      needsAction: false,
-    },
-  }, { username: 'owner' }, { systemPrompt: 'Return one Environment decision.' })
-  const conversationEnvelope = JSON.parse(String(conversationOnly.message))
-  assert.equal(conversationEnvelope.currentEnvironment, null)
-  assert.equal(conversationOnly.messages.length, 2)
-  assert.deepEqual((conversationOnly.jsonSchema as any).anyOf[0].properties.taskDecision.anyOf.map((branch: any) => branch.type),
-    ['null', 'object'], 'Goal decisions belong to the informed selector even when no action route was selected')
-})
-
-test('Environment selector schema describes conversation or an ordered program with evidence-based task completion', () => {
-  const capabilities = { actions: ['requestMotion', 'faceExpression'], expressions: ['happy', 'thinking'] }
-  const schema = buildEnvironmentSelectorJsonSchema(capabilities) as any
-  assert.equal('properties' in schema, false, 'Provider alternatives are complete object contracts')
-  assert.equal('allOf' in schema, false)
-  for (const route of schema.anyOf) {
-    assert.equal(route.type, 'object')
-    assert.equal(route.additionalProperties, false)
-    assert.deepEqual(route.required, ['taskDecision', 'program', 'response'])
-    assert.deepEqual(Object.keys(route.properties), ['taskDecision', 'program', 'response'],
-      'The provider grammar selects objective state before its program and speech')
-    assert.equal('allOf' in route, false)
-    assert.equal(route.properties.response.type, 'string')
-  }
-  const conversation = schema.anyOf.find((route: any) => route.properties.program.type === 'null')
-  const activity = schema.anyOf.find((route: any) => route.properties.program.type === 'object')
-  assert.ok(conversation)
-  assert.ok(activity)
-  assert.deepEqual(conversation.properties.taskDecision.anyOf[0], { type: 'null' })
-  assert.equal(conversation.properties.taskDecision.anyOf[1].properties.outcome.enum.includes('act'), false)
-  const program = activity.properties.program
-  assert.equal(program.additionalProperties, false)
-  assert.deepEqual(program.required, ['steps'])
-  assert.equal(program.properties.steps.type, 'array')
-  assert.equal(program.properties.steps.minItems, 1)
-  assert.equal('maxItems' in program.properties.steps, false, 'The program can express every ordered phase')
-  const steps = program.properties.steps.items.anyOf
-  assert.deepEqual(steps.map((step: any) => step.properties.kind.const), ['action'])
-  for (const step of steps) assert.equal(step.additionalProperties, false)
-  const [action] = steps
-  assert.deepEqual(action.required, ['kind', 'action'])
-  const [request, face] = action.properties.action.anyOf
-  assert.deepEqual(request.required, ['type', 'description'])
-  assert.equal(request.properties.description.minLength, 1)
-  assert.deepEqual(face.required, ['type', 'expression'])
-  assert.deepEqual(face.properties.expression.enum, capabilities.expressions)
-  assert.equal(activity.properties.taskDecision.type, 'object', 'A physical program requires its objective decision')
-  assert.equal(activity.properties.taskDecision.additionalProperties, false)
-  const outcomes = activity.properties.taskDecision.properties.outcome.enum
-  assert.ok(outcomes.includes('act'))
-  assert.equal(outcomes.includes('continue'), false)
-  assert.equal(outcomes.includes('complete'), false, 'Selecting a program is not proof of execution')
-  const required = buildEnvironmentSelectorJsonSchema({ ...capabilities, requireAction: true }) as any
-  assert.deepEqual(required.anyOf, [activity], 'Requiring action uses the same complete program contract')
-})
-
-test('program steps remain restricted to advertised generation, locomotion and feedback capabilities', () => {
-  for (const [actions, expectedKinds, expectedActions] of [
-    [[], [], []],
-    [['requestMotion'], ['action'], ['requestMotion']],
-    [['move'], ['action'], ['move']],
-    [['captureImage'], ['action', 'vision', 'behavior'], ['captureImage']],
-    [['move', 'captureImage'], ['action', 'vision', 'behavior'], ['move', 'captureImage']],
-    [['requestMotion', 'move', 'captureImage', 'faceExpression'], ['action', 'vision', 'behavior'], ['move', 'captureImage', 'requestMotion', 'faceExpression']],
-  ] as const) {
-    const schema = buildEnvironmentSelectorJsonSchema({ actions, expressions: ['happy'] }) as any
-    const activity = schema.anyOf.find((route: any) => route.properties.program.type === 'object')
-    const steps = activity?.properties.program.properties.steps.items.anyOf ?? []
-    assert.deepEqual(steps.map((step: any) => step.properties.kind.const), [...expectedKinds], JSON.stringify(actions))
-    const action = steps.find((step: any) => step.properties.kind.const === 'action')?.properties.action
-    const choices = action ? action.anyOf ?? [action] : []
-    assert.deepEqual([...new Set(choices.flatMap((choice: any) => choice.properties.type.enum))].sort(), [...expectedActions].sort())
-    for (const choice of choices) {
-      assert.equal(choice.additionalProperties, false)
-      if (choice.properties.expression) assert.deepEqual(choice.properties.expression.enum, ['happy'])
-    }
-    const behavior = steps.find((step: any) => step.properties.kind.const === 'behavior')
-    if (behavior) {
-      assert.equal(behavior.additionalProperties, false)
-      assert.deepEqual(behavior.required, ['kind', 'target', 'completionCriteria', 'motion', 'candidateLabels', 'identifyEveryFrames', 'steering'])
-      assert.equal(behavior.properties.target.minLength, 1)
-      assert.equal(behavior.properties.completionCriteria.minLength, 1)
-      const motionChoices = behavior.properties.motion.anyOf
-      assert.equal(motionChoices[0].type, 'null')
-      assert.equal(motionChoices.length, actions.some(value => value === 'move') ? 2 : 1)
-      if (motionChoices.length === 2) {
-        assert.equal(motionChoices[1].properties.type.const, 'move')
-        assert.equal(motionChoices[1].properties.continuous.const, true)
-      }
-      const vision = steps.find((step: any) => step.properties.kind.const === 'vision')
-      assert.equal(vision.properties.operation.const, 'acquire')
-      assert.equal(behavior.properties.identifyEveryFrames.minimum, 1)
-    }
-    const disabled = buildEnvironmentSelectorJsonSchema({ actions, actionRouteSelected: false, requireAction: true }) as any
-    assert.ok(disabled.anyOf.every((route: any) => route.properties.program.type === 'null'))
-    assert.ok(disabled.anyOf.every((route: any) => !route.properties.taskDecision.anyOf[1].properties.outcome.enum.includes('act')))
-  }
-})
-
-test('Environment returned camera captures receive the declared program result through the saved graph', () => {
-  const runtimePort = environmentImageInputNode.inputs.find(input => input.name === 'taskResult')
-  assert.ok(runtimePort)
-  assert.deepEqual(getNodeSchema(environmentImageInputNode.id)!.inputs.find(input => input.name === 'taskResult'), runtimePort)
+test('saved environment-mode.json validates cleanly with tool-dispatch to tool-wait edge', () => {
   const graph = JSON.parse(readFileSync(new URL('../../../../../etc/cognitive-graphs/environment-mode.json', import.meta.url), 'utf8'))
   validateSvelteFlowGraph(graph)
   assert.equal(graph.edges.filter((edge: { source: string; sourceHandle: string; target: string; targetHandle: string }) =>
     edge.source === 'tool-dispatch' && edge.sourceHandle === 'dispatchState'
       && edge.target === 'tool-wait' && edge.targetHandle === 'dispatchState').length, 1)
-})
-
-test('Environment returned camera captures retain every image and timestamp through conversation', async () => {
-  for (const count of [1, 2]) {
-    const returned = observation()
-    const captures = Array.from({ length: count }, (_, index) => ({
-      ...returned.visual!, id: `capture-${index + 1}`,
-      timestamp: `2026-10-29T22:20:${index === 0 ? '21.657' : '25.228'}Z`,
-      metadata: { actionId: `capture-action-${index + 1}`, correlationId: 'comparison-execution' },
-    }))
-    returned.visual = captures.at(-1)
-    const unrelated = { ...captures[0], id: 'unrelated-cache', timestamp: '2026-10-29T22:21:00Z' }
-    returned.visuals = [unrelated, ...captures, { ...captures[0], id: 'invalid-image', dataUrl: 'not-a-jpeg' }]
-    const taskResult = { done: true, capturedFrameIds: captures.map(frame => frame.id) }
-    const selected = await environmentImageInputNode.execute({ observation: returned, taskResult }, {}, {})
-    assert.deepEqual(selected.frames.map((frame: EnvironmentVisualFrame) => frame.id), captures.map(frame => frame.id))
-    assert.deepEqual(selected.frames.map((frame: EnvironmentVisualFrame) => frame.timestamp), captures.map(frame => frame.timestamp))
-    assert.equal(selected.images.length, count)
-    assert.equal(selected.rejectedCount, 1)
-    assert.equal(selected.current, true)
-    assert.equal(selected.verified, true)
-
-    const conversation = await environmentContextBuilderNode.execute({
-      userInstruction: 'Take two fresh pictures, one after the other, and tell me whether the scene changed between them.',
-      observation: returned, resultImages: selected.images, resultFrames: selected.frames,
-      taskResult,
-    }, {}, { purpose: 'conversation', systemPrompt: 'Fixture' })
-    const parts = conversation.messages[1].content
-    assert.ok(Array.isArray(parts))
-    assert.deepEqual(parts.filter(part => part.type === 'image_url'), selected.images)
-    const supplied = JSON.parse(conversation.message)
-    assert.deepEqual(supplied.currentEnvironment.visualFrames.map((frame: any) => ({
-      id: frame.id, timestamp: frame.timestamp, actionId: frame.actionId,
-    })), captures.map(frame => ({ id: frame.id, timestamp: frame.timestamp, actionId: frame.metadata.actionId })))
-
-    for (const capturedFrameIds of [[], ['missing-capture'], [captures[0].id, 'missing-capture']]) {
-      const partial = await environmentImageInputNode.execute({ observation: returned,
-        taskResult: { done: true, capturedFrameIds },
-      }, {}, {})
-      assert.deepEqual(partial.frames.map((frame: EnvironmentVisualFrame) => frame.id),
-        capturedFrameIds.length ? capturedFrameIds.filter(id => id === captures[0].id) : [unrelated.id])
-      assert.equal(partial.verified, capturedFrameIds.length !== 1 || capturedFrameIds[0] !== 'missing-capture')
-    }
-  }
-})
-
-test('Environment Image Input distinguishes a saved view from evidence for a specific action', async () => {
-  const savedObservation = observation()
-  savedObservation.visual = { ...savedObservation.visual!,
-    metadata: { correlationId: 'action-cycle-1', actionId: 'action-1' } }
-  const available = await environmentImageInputNode.execute({
-    visual: savedObservation.visual, observationCurrent: false, execution: { task: null },
-  }, {}, {})
-  assert.equal(available.current, false)
-  assert.equal(available.verified, true)
-  assert.equal(available.images.length, 1)
-
-  for (const actionId of ['action-1', 'different-action']) {
-    const selected = await environmentImageInputNode.execute({
-      visual: savedObservation.visual, observationCurrent: false, actionId, correlationId: 'action-cycle-1',
-      terminalFeedback: { type: 'completed', actionId },
-      taskResult: { capturedFrameIds: [savedObservation.visual.id] },
-    }, {}, {})
-    assert.equal(selected.current, false)
-    assert.equal(selected.verified, actionId === 'action-1')
-    assert.equal(selected.images.length, actionId === 'action-1' ? 1 : 0,
-      'A matching cycle cannot turn a different action image into proof of this result')
-  }
 })
 
 test('dated inner dreams and retrieved memories survive Environment context without becoming user speech', async () => {
@@ -603,9 +293,9 @@ test('selected Robot Status retains bounded history, summaries, and source times
     history: [{ updatedAt: '2026-09-02T11:58:00Z', situationalSummary: 'Previously reported situation', lastActionStatus: 'completed' }],
     situation: { ...robotStatus.situation, situationalSummary: 'Reported situation', environmentDescription: 'Earlier description' } }
   const result = await environmentContextBuilderNode.execute({ userInstruction: 'Current request', robotStatus: status,
-    routingAnalysis: { needsResponse: true, needsAction: false, taskContext: ['robotStatus'], conversationContext: [] },
-  }, {}, { purpose: 'task' })
-  const selected = JSON.parse(result.message).robotStatus
+    routingAnalysis: { needsResponse: true, needsAction: false, taskContext: [], conversationContext: ['robotStatus'] },
+  }, {}, { purpose: 'conversation' })
+  const selected = parseContext(result.message).robotStatus
   assert.deepEqual(selected.history, status.history)
   assert.deepEqual(selected.sourceUpdatedAt, status.sourceUpdatedAt)
   assert.equal(selected.recordedSituation.situationalSummary, 'Reported situation')
@@ -718,26 +408,6 @@ test('selected body status retains complete reported samples without inventing s
   assert.equal(envelope().currentEnvironment.state.gateway.selectedRobot, null)
 })
 
-test('locomotion capability schema stays in planningSchema without duplicating 13 KB programSteps into prompt text', async () => {
-  const current = observation()
-  current.capabilities.actions = ['move', 'requestMotion', 'captureImage']
-  current.capabilities.locomotion = { commands: ['walk'], goalKinds: ['distance', 'relativeTurn', 'approach', 'follow', 'visual'] }
-  const result = await environmentContextBuilderNode.execute({ userInstruction: 'Execute the selected locomotion goal.', observation: current,
-    routingAnalysis: { needsAction: true, taskContext: ['environment'], conversationContext: [] } }, {}, { purpose: 'task' })
-  assert.equal(JSON.parse(result.message).currentEnvironment.capabilities.locomotion.programSteps, undefined,
-    'Gate 1: do not dump 13 KB locomotion.programSteps AST into prompt JSON')
-  const branch = result.planningSchema.anyOf.find((entry: any) => entry.properties.program.type === 'object')
-  const executable = branch.properties.program.properties.steps.items.anyOf
-  const behavior = executable.find((step: any) => step.properties.kind.const === 'behavior')
-  const action = executable.find((step: any) => step.properties.kind.const === 'action').properties.action
-  const expectedMoves = (action.anyOf ?? [action]).filter((choice: any) => choice.properties.type.enum.includes('move'))
-  for (const move of [...expectedMoves, ...behavior.properties.motion.anyOf.filter((choice: any) => choice.type === 'object')]) {
-    const keys = Object.keys(move.properties)
-    assert.equal(keys[0], 'type', 'Constrained decoding selects the action type before its goal')
-    assert.equal(keys.at(-1), 'locomotionGoal', 'Goal parameters follow the ordinary gait controls')
-  }
-})
-
 test('conversation context retains the prose producer and acquisition evidence across handoff', async () => {
   const evidence = { recordedAt: '2026-10-26T17:15:29.304Z',
     sourceUpdatedAt: { environment: '2026-10-26T17:15:10Z' },
@@ -747,7 +417,7 @@ test('conversation context retains the prose producer and acquisition evidence a
     robotStatus: { updatedAt: '2026-10-27T22:14:25.377Z',
       situation: { environmentDescription: 'An earlier scene', uncertainties: ['Identity unknown'] },
       situationEvidence: { environmentDescription: evidence, uncertainties: evidence } },
-  }, {}, { purpose: 'task', systemPrompt: 'Fixture' })
+  }, {}, { purpose: 'conversation', systemPrompt: 'Fixture' })
   const conversation = await environmentContextBuilderNode.execute({ userInstruction: 'What did you see?',
     selectedContext: task.selectedContext }, {}, { purpose: 'conversation', systemPrompt: 'Fixture' })
   const { parseContext } = await import('../../context-serialization.js')
@@ -816,28 +486,6 @@ test('conversation context strips action catalogs, raw body status, and persona 
     objective: 'Earlier parked goal',
     updatedAt: '2026-10-26T17:10:00Z',
   }])
-})
-
-test('delegated task context keeps specialist messages text-only while preserving multimodal planningMessages', async () => {
-  const current = observation()
-  const frame = { id: 'cam-frame-1', timestamp: current.timestamp, dataUrl: 'data:image/jpeg;base64,/9j/2Q==' }
-  const result: any = await environmentContextBuilderNode.execute({
-    userInstruction: 'Are you sure? Can you see me? What model are you running now?',
-    observation: current,
-    frames: [frame],
-    images: [{ type: 'image_url', image_url: { url: frame.dataUrl } }],
-    routingAnalysis: {
-      needsVision: true,
-      needsAction: true,
-      taskPlanner: 'specialist',
-      taskContext: ['environment', 'vision'],
-      conversationContext: ['vision'],
-    },
-  }, {}, { purpose: 'task', planningDelegation: true, specialistPrompt: 'Delegate visual tasks.' })
-  assert.equal(typeof result.messages[1].content, 'string', 'text-only action selector must not receive image_url parts')
-  assert.ok(Array.isArray(result.planningMessages[1].content), 'delegated planner must still receive multimodal frames')
-  assert.ok(result.planningMessages[1].content.some((part: any) => part.type === 'image_url'))
-  assert.ok(result.jsonSchema.anyOf.some((branch: any) => branch.properties?.delegatePlanning?.const === true))
 })
 
 test('conversation context compacts locomotion telemetry and unrequested sensor ticks across execution, environment, and taskResult evidence', async () => {
@@ -1024,109 +672,6 @@ test('conversation context compacts locomotion telemetry and unrequested sensor 
   }, {}, { purpose: 'conversation' })
   assert.equal(parseContext(churnedConversationResult.message).execution.events.length, 19,
     'compactExecution strips cancelled resume_result and active-task-deadline work_result churn from long walks')
-
-  const delegatedTask = await environmentContextBuilderNode.execute({
-    userInstruction: 'Pretend to serve drinks at a busy counter.',
-    routingAnalysis: {
-      needsAction: true, needsResponse: true,
-      taskContext: ['environment'], conversationContext: ['persona.personality'],
-    },
-    observation: {
-      ...structuredClone(obsWithTelemetry),
-      capabilities: {
-        actions: ['faceExpression', 'requestMotion', 'stop', 'move', 'captureImage'],
-        visual: true,
-        movement: true,
-        locomotion: { commands: ['walk', 'crawl', 'run', 'crab'], goalKinds: ['distance', 'relativeTurn', 'approach', 'follow', 'visual'], lateral: true },
-        expressionLibrary: [
-          { name: 'happy', label: 'Warm smile', group: 'Expressions', builtin: true },
-          { name: 'surprised', label: 'Wide-eyed surprise', group: 'Expressions', builtin: true },
-        ],
-      },
-      state: {
-        ...structuredClone(obsWithTelemetry.state),
-        gateway: {
-          robots: {
-            body: {
-              epoch: 1, model: 'v2-12servo', profile: 'home', mode: 'active', connection_state: 'online',
-              posture: 'stand', active_walk: null,
-              status: {
-                output_ready: true, output_armed: true, output_fault: 0, status_received_at: '2026-11-12T01:00:08Z',
-                imu: { covariance: Array.from({ length: 36 }, (_, i) => i * 0.01) },
-                locomotionMeasurement: finalMeasurement,
-              },
-            },
-          },
-        },
-        spatialCuriosity: { headingDeg: 90, sectors: Array.from({ length: 8 }, (_, i) => ({ sector: i, visits: i })) },
-        lastAudioResult: { ok: true },
-        lastAudioUtterance: { durationMs: 1200 },
-        recognition: {
-          enabled: true, visionOperations: ['release', 'search', 'select'],
-          processedFps: 0.95, freshFps: 0.95, receivedFrames: 184, queueWaitMs: 2.6,
-        },
-      },
-    } as unknown as EnvironmentObservation,
-  }, {}, { purpose: 'task', planningDelegation: true, systemPrompt: 'Task system', specialistPrompt: 'Delegate visual tasks.' })
-
-  const specialistPayload = parseContext(delegatedTask.messages[1].content as string)
-  const planningPayload = parseContext(delegatedTask.planningMessages[1].content as string)
-  assert.equal(specialistPayload.currentEnvironment.state.gateway.selectedRobot.status, undefined)
-  assert.deepEqual(specialistPayload.currentEnvironment.state.gateway.selectedRobot.motorOutput, {
-    output_ready: true, servoPwmOutputEnabled: true, output_fault: 0, timestamp: '2026-11-12T01:00:08Z',
-  })
-  assert.equal(specialistPayload.currentEnvironment.state.spatialCuriosity, undefined)
-  assert.equal(specialistPayload.currentEnvironment.state.freestyleMovement, undefined)
-  assert.equal(specialistPayload.currentEnvironment.state.lastAudioResult, undefined)
-  assert.equal(specialistPayload.currentEnvironment.state.lastAudioUtterance, undefined)
-  assert.equal(specialistPayload.currentEnvironment.state.recognition.processedFps, undefined)
-  assert.deepEqual(specialistPayload.currentEnvironment.state.recognition.visionOperations, ['release', 'search', 'select'])
-  assert.equal(specialistPayload.currentEnvironment.state.locomotionMeasurement.position.xMetres, 0.45)
-  assert.equal(specialistPayload.currentEnvironment.state.locomotionMeasurement.position.depthSpatial, undefined)
-  assert.equal(specialistPayload.currentEnvironment.capabilities.locomotion.programSteps, undefined,
-    'Specialist receives schema constraints via response_format rather than duplicating 8 KB of programSteps AST')
-  assert.equal(planningPayload.currentEnvironment.capabilities.locomotion.programSteps, undefined,
-    'Gate 1: planningMessages omit inline 13 KB programSteps AST dump')
-  assert.deepEqual(specialistPayload.currentEnvironment.capabilities.expressionLibrary, [
-    { name: 'happy', label: 'Warm smile' },
-    { name: 'surprised', label: 'Wide-eyed surprise' },
-  ])
-})
-
-test('prompt-distilled specialist mode strips static prompt and capabilityRules from 0.8B messages while preserving full planningMessages', async () => {
-  const obs = {
-    adapter: 'ainekio-bridge',
-    environmentId: 'studio',
-    sessionId: 'sess-distill',
-    timestamp: '2026-11-26T20:00:00Z',
-    capabilities: {
-      actions: ['move', 'stop', 'requestMotion'],
-      locomotion: { gaits: ['walk'], directions: ['fwd', 'stop'] },
-      expressionLibrary: [{ name: 'happy', label: 'Warm smile' }],
-    },
-    state: {},
-  } as unknown as EnvironmentObservation
-
-  const result = await environmentContextBuilderNode.execute(
-    {
-      userInstruction: 'Do a happy wiggle.',
-      observation: obs,
-      routingAnalysis: { needsAction: true, needsResponse: true, taskContext: ['environment'], conversationContext: [] },
-    },
-    { currentTime: '2026-11-26T20:00:01Z', promptDistilledSpecialist: true } as any,
-    { purpose: 'task', planningDelegation: true, systemPrompt: 'LONG STATIC SYSTEM PROMPT', specialistPrompt: 'Delegate visual tasks.' },
-  )
-
-  assert.equal(result.messages[0].content, 'Role: environment_task_specialist')
-  const distilledPayload = parseContext(result.messages[1].content as string)
-  assert.equal(distilledPayload.capabilityRules, undefined)
-  assert.equal(distilledPayload.currentEnvironment.capabilities.locomotion.programSteps, undefined)
-  assert.equal(distilledPayload.currentInstruction, 'Do a happy wiggle.')
-
-  assert.match(result.planningMessages[0].content as string, /LONG STATIC SYSTEM PROMPT/)
-  const fullPlanningPayload = parseContext(result.planningMessages[1].content as string)
-  assert.ok(fullPlanningPayload.capabilityRules !== undefined)
-  assert.equal(fullPlanningPayload.currentEnvironment.capabilities.locomotion.programSteps, undefined)
 })
 
 test('tool_loop purpose builds immutable timestamp-free messages[0], 6 compact tools, factual quiet hours, and omits programSteps', async () => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildEnvironmentSelectorJsonSchema, validateEnvironmentSelectorOutput } from '../../environment-interface/task-selection.js'
+import { validateEnvironmentSelectorOutput } from '../../environment-interface/task-selection.js'
 import { environmentActionParserNode } from './action-parser.node.js'
 import { prepareEnvironmentCommand } from '../../environment-interface/store.js'
 
@@ -14,10 +14,6 @@ const observation = { sessionId: 'p4', environmentId: 'ainekio', timestamp: new 
   capabilities: { actions: ['requestMotion', 'stop'] } }
 
 test('the model can select an unrestricted movement description without a named-motion or joint planner', async () => {
-  const schema = buildEnvironmentSelectorJsonSchema({ actions: observation.capabilities.actions })
-  assert.equal(JSON.stringify(schema).includes('generatedMotion'), false)
-  assert.equal(JSON.stringify(schema).includes('robotMotionPlan'), false)
-  assert.equal(JSON.stringify(schema).includes('requestMotion'), true)
   const output = validateEnvironmentSelectorOutput(JSON.stringify(selection), 'p4')
   assert.deepEqual(output.errors, [])
   assert.equal(output.value?.program?.steps[0].kind, 'action')

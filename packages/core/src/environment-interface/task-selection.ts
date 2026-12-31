@@ -264,16 +264,6 @@ export interface EnvironmentSelectorEnvelopeInput {
   currentVisionAvailable?: boolean;
 }
 
-export interface EnvironmentSelectorSystemInput {
-  systemPrompt: string;
-}
-
-export function buildEnvironmentSelectorSystemPrompt(
-  input: EnvironmentSelectorSystemInput,
-): string {
-  return input.systemPrompt.trim();
-}
-
 const VISION_OPERATION_DESCRIPTIONS = {
   acquire: 'Locate the requested target in a robot image and return candidates with their source frame and visible evidence. Candidate acquisition does not establish current tracking or task completion.',
   search: 'Configure the detector to search camera frames for the supplied object descriptions. Matching a category does not identify a particular physical object.',
@@ -603,21 +593,6 @@ export interface EnvironmentModelOutput {
   }) | null;
 }
 
-const SELECTOR_SCHEMA_STRING = { type: 'string' } as const;
-const SELECTOR_SCHEMA_COMPLETION_BASES = ENVIRONMENT_COMPLETION_BASES.filter(value => value !== 'none');
-const SELECTOR_SCHEMA_DECISION_PROPERTIES = {
-  objective: { type: 'string', minLength: 1 },
-  completionCriteria: { type: 'string', minLength: 1, description: 'Observable success condition for this objective, not merely the next movement.' },
-  outcome: { type: 'string', enum: [...ENVIRONMENT_TASK_OUTCOMES], description: 'Progress of the whole objective. complete means its success condition has been met, not merely accepted or started.' },
-  reason: { type: 'string', minLength: 1 },
-  continuationPolicy: { type: 'string', enum: [...ENVIRONMENT_CONTINUATION_POLICIES] },
-  requiredCompletionBasis: { type: 'string', enum: SELECTOR_SCHEMA_COMPLETION_BASES },
-  motionClass: { type: 'string', enum: [...ENVIRONMENT_MOTION_CLASSES] },
-  actionPurpose: { type: 'string', enum: [...ENVIRONMENT_ACTION_PURPOSES] },
-  observationSummary: { type: 'string', maxLength: 300 },
-  visualEvidenceMode: { type: 'string', enum: ['single', 'comparison'] },
-  completionEvidence: { type: 'string', maxLength: 1_000 },
-} as const;
 const SELECTOR_SCHEMA_DECISION_REQUIRED = [
   'objective',
   'completionCriteria',
@@ -626,240 +601,12 @@ const SELECTOR_SCHEMA_DECISION_REQUIRED = [
   'continuationPolicy',
   'requiredCompletionBasis',
 ] as const;
-const goalNumber = { type: 'number', exclusiveMinimum: 0 };
-const locomotionTargetSchema = { type: 'object', additionalProperties: false,
-  required: ['frameId', 'frameTimestamp', 'box'], properties: {
-    frameId: { type: 'string' }, frameTimestamp: { type: 'string' }, trackId: { type: 'string' }, queryId: { type: 'string' },
-    box: { type: 'object', additionalProperties: false, required: ['x', 'y', 'width', 'height'], properties:
-      Object.fromEntries(['x', 'y', 'width', 'height'].map(k => [k, { type: 'number', minimum: 0, maximum: 1 }])) },
-    groundContact: { type: 'object', additionalProperties: false, required: ['x', 'y'], properties:
-      Object.fromEntries(['x', 'y'].map(k => [k, { type: 'number', minimum: 0, maximum: 1 }])) } } };
-const proximitySchema = { anyOf: [
-  { type: 'object', additionalProperties: false, required: ['kind', 'metres', 'tolerance'], properties:
-    { kind: { const: 'metric' }, metres: goalNumber, tolerance: goalNumber } },
-  { type: 'object', additionalProperties: false, required: ['kind', 'boxHeight', 'tolerance'], properties:
-    { kind: { const: 'imageRelative' }, boxHeight: { ...goalNumber, maximum: 1 }, tolerance: goalNumber } },
-] };
-const LOCOMOTION_GOAL_SCHEMA = {
-  description: 'Requested locomotion endpoint or continuing target relationship, evaluated from attributed progress evidence.',
-  anyOf: [
-    { type: 'object', additionalProperties: false, required: ['kind', 'direction', 'metres', 'tolerance'],
-      description: 'Travel the requested metric displacement from the recorded start pose within the selected tolerance.',
-      properties: { kind: { const: 'distance' }, direction: { enum: ['forward', 'back', 'left', 'right'] }, metres: goalNumber, tolerance: goalNumber } },
-    { type: 'object', additionalProperties: false, required: ['kind', 'degrees', 'tolerance'],
-      description: 'Turn through the requested signed relative angle within the selected tolerance; positive angles turn left.',
-      properties: { kind: { const: 'relativeTurn' }, degrees: { type: 'number' }, tolerance: goalNumber } },
-    ...(['approach', 'follow'] as const).map(kind => ({
-      description: kind === 'approach' ? 'Approach the recorded target until the selected metric or image-relative proximity condition is satisfied.'
-        : 'Maintain the selected relationship to the recorded target until the selected ending condition or explicit termination.',
-      anyOf: proximitySchema.anyOf.map((proximity, index) => ({ type: 'object', additionalProperties: false,
-        required: ['kind', 'target', 'proximity', ...(kind === 'follow' ? ['endingCondition'] : [])],
-        properties: { kind: { const: kind }, target: { ...locomotionTargetSchema,
-          required: [...locomotionTargetSchema.required, ...(index === 0 ? ['groundContact'] : [])] }, proximity,
-          ...(kind === 'follow' ? { endingCondition: { type: 'string', minLength: 1 } } : {}) } })),
-    })),
-    { type: 'object', additionalProperties: false, required: ['kind', 'target', 'completionCriteria'],
-      description: 'Move while evaluating the selected target and visual completion criteria through the existing task owner.',
-      properties: { kind: { const: 'visual' }, target: { type: 'string', minLength: 1 }, completionCriteria: { type: 'string', minLength: 1 } } },
-  ],
-};
-// llama.cpp's JSON-schema-to-GBNF converter emits required fields first and then
-// enforces properties declaration order on optional fields; keep gait before speed/continuous/lateral/forward/turn.
-const SELECTOR_SCHEMA_ACTION_PROPERTIES = {
-  type: { type: 'string', enum: [...DIRECT_ACTION_TYPES] },
-  direction: SELECTOR_SCHEMA_STRING,
-  target: SELECTOR_SCHEMA_STRING,
-  text: SELECTOR_SCHEMA_STRING,
-  units: { type: 'number' },
-  amount: { type: 'number' },
-  durationMs: { type: 'number' },
-  vector: { type: 'object' },
-  metadata: { type: 'object' },
-  gait: { type: 'string', enum: ['walk', 'crawl', 'run', 'crab'] },
-  speed: { type: 'number' },
-  stride: { type: 'number' },
-  rate: { type: 'number' },
-  continuous: { type: 'boolean' },
-  lateral: { type: 'number', minimum: -100, maximum: 100, description: 'Signed sideways gait command in percent; positive values move left.' },
-  forward: { type: 'number', minimum: -100, maximum: 100 }, turn: { type: 'number', minimum: -100, maximum: 100 },
-  locomotionGoal: LOCOMOTION_GOAL_SCHEMA,
-} as const;
-
-const { units: _cycleUnits, amount: _movementAmount, ...LOCOMOTION_ACTION_PROPERTIES } = SELECTOR_SCHEMA_ACTION_PROPERTIES;
-
-function selectorActionItemSchema(
-  directActionTypes: EnvironmentActionType[],
-  expressions: string[],
-): Record<string, unknown> {
-  const nonCommandTypes = directActionTypes.filter(type => type !== 'faceExpression' && type !== 'requestMotion' && type !== 'move');
-  const { locomotionGoal: _goal, ...nonCommandProperties } = SELECTOR_SCHEMA_ACTION_PROPERTIES;
-  const nonCommandSchema = {
-    type: 'object',
-    additionalProperties: false,
-    required: ['type'],
-    properties: {
-      ...nonCommandProperties,
-      type: { type: 'string', enum: nonCommandTypes },
-    },
-  };
-
-  const variants: Record<string, unknown>[] = [];
-  if (nonCommandTypes.length) variants.push(nonCommandSchema);
-  // Match normalizeAction's move contract in the generation schema; normalizeAction
-  // enforces protocol/control_v1.py validate_walk_controls bounds and mutual exclusion.
-  if (directActionTypes.includes('move')) {
-    for (const field of ['direction', 'vector']) variants.push({
-      ...nonCommandSchema,
-      required: ['type', field, 'locomotionGoal'],
-      properties: { ...LOCOMOTION_ACTION_PROPERTIES, durationMs: { const: 0 }, continuous: { const: true }, locomotionGoal: { ...LOCOMOTION_GOAL_SCHEMA, anyOf: LOCOMOTION_GOAL_SCHEMA.anyOf.slice(0, 3) }, type: { type: 'string', enum: ['move'] } },
-    });
-  }
-  if (directActionTypes.includes('requestMotion')) variants.push({
-    type: 'object', additionalProperties: false, required: ['type', 'description'],
-    properties: { type: { type: 'string', enum: ['requestMotion'] }, description: { type: 'string', minLength: 1 } },
-  });
-  if (directActionTypes.includes('faceExpression')) variants.push({
-    type: 'object', additionalProperties: false, required: ['type', 'expression'],
-    properties: { type: { type: 'string', enum: ['faceExpression'] },
-      expression: expressions.length ? { type: 'string', enum: expressions } : SELECTOR_SCHEMA_STRING },
-  });
-  return variants.length === 1 ? variants[0] : { anyOf: variants };
-}
-
-export interface EnvironmentSelectorJsonSchemaInput {
-  includeResponse?: boolean;
-  activeExecutions?: EnvironmentExecutionTarget[];
-  actions?: readonly string[];
-  locomotion?: EnvironmentCapabilities['locomotion'];
-  expressions?: readonly string[];
-  visionOperations?: readonly string[];
-  actionRouteSelected?: boolean;
-  requireAction?: boolean;
-}
 
 export interface EnvironmentExecutionTarget {
   executionId: string;
   canSteer?: boolean;
   resumeError?: string;
 }
-
-/**
- * Provider-level structured output for the universal Environment selector.
- * It constrains output to the current adapter capability contract without
- * encoding scene content or phrase-specific behavior.
- *
- * Core validates the returned structure and route consistency before any effect
- * or objective update is committed, independently of provider schema support.
- */
-export function buildEnvironmentSelectorJsonSchema(
-  input: EnvironmentSelectorJsonSchemaInput = {},
-): Record<string, unknown> {
-  const capabilityBound = Array.isArray(input.actions);
-  const advertisedActions = new Set(input.actions ?? []);
-  const actionRouteSelected = input.actionRouteSelected !== false;
-  const expressions = [...new Set((input.expressions ?? []).map(name => name.trim()).filter(Boolean))];
-  const directActionTypes = [...DIRECT_ACTION_TYPES].filter(type => (
-    actionRouteSelected
-    && (!capabilityBound || advertisedActions.has(type))
-    && (type !== 'faceExpression' || !capabilityBound || expressions.length > 0)
-  ));
-  const nonActionOutcomes = ENVIRONMENT_TASK_OUTCOMES.filter(outcome => outcome !== 'act');
-  const taskDecisionObjectSchema = {
-    type: 'object',
-    additionalProperties: false,
-    required: [...SELECTOR_SCHEMA_DECISION_REQUIRED],
-    properties: {
-      ...SELECTOR_SCHEMA_DECISION_PROPERTIES,
-      outcome: {
-        type: 'string',
-        enum: actionRouteSelected || directActionTypes.length > 0
-          ? [...ENVIRONMENT_TASK_OUTCOMES]
-          : nonActionOutcomes,
-      },
-    },
-  };
-  const taskSchema = (properties: Record<string, unknown>, nullable = true) => {
-    const decision = { ...taskDecisionObjectSchema,
-      properties: { ...taskDecisionObjectSchema.properties, ...properties } };
-    return {
-      description: 'Durable objective state when this pass defines or changes an objective. Preserve the whole objective and its success criteria, not just the next effect.',
-      ...(nullable ? { anyOf: [{ type: 'null' }, decision] } : decision),
-    };
-  };
-  const responseProperties = input.includeResponse === false ? {} : { response: {
-    ...SELECTOR_SCHEMA_STRING,
-    description: 'Optional natural speech. It may accompany a selected consequence but never substitutes for a required physical or sensing action.',
-  } };
-  const activeExecutions = input.activeExecutions ?? [];
-  const executionProperties = activeExecutions.length ? {
-    executionDisposition: { type: 'string', enum: ['new', 'cancel'] },
-    targetExecutionId: { type: 'string', enum: ['', ...activeExecutions.map(item => item.executionId)] },
-  } : {};
-  // llama.cpp preserves property order in its grammar. Choose the execution
-  // target and objective state before its program, then optional speech.
-  const branch = (program: unknown, decision: unknown) => ({ type: 'object', additionalProperties: false,
-    required: [...Object.keys(executionProperties), 'taskDecision', 'program', ...Object.keys(responseProperties)],
-    properties: { ...executionProperties, taskDecision: decision, program, ...responseProperties } });
-  const alternatives: Record<string, unknown>[] = [];
-  if (!input.requireAction || (!directActionTypes.length)) {
-    alternatives.push(branch({ type: 'null' }, taskSchema({ outcome: { type: 'string', enum: nonActionOutcomes } })));
-  }
-  const steps: Record<string, unknown>[] = [];
-  const action = selectorActionItemSchema(directActionTypes, expressions);
-  if (directActionTypes.length) steps.push({ type: 'object', additionalProperties: false,
-    required: ['kind', 'action'], properties: { kind: { const: 'action' }, action } });
-  const cameraSupported = actionRouteSelected && (!capabilityBound || advertisedActions.has('captureImage'));
-  const visionOperations = new Set(input.visionOperations ?? []);
-
-  const visionFields: Record<string, Record<string, unknown>> = {
-    acquire: { target: { type: 'string' }, referenceFrameId: { type: 'string',
-      description: VISION_REFERENCE_FRAME_DESCRIPTION } },
-    search: { labels: { type: 'array', minItems: 1, items: { type: 'string' } } },
-    select: { frameId: { type: 'string' }, description: { type: 'string' },
-      box: { type: 'object', additionalProperties: false, required: ['x', 'y', 'width', 'height'],
-        properties: Object.fromEntries(['x', 'y', 'width', 'height'].map(key => [key, { type: 'number', minimum: 0, maximum: 1 }])) } },
-    release: {},
-  };
-  if (actionRouteSelected) for (const operation of ['acquire', 'search', 'select', 'release'] as const) {
-    if (operation === 'acquire' ? !cameraSupported : !visionOperations.has(operation)) continue;
-    const fields = visionFields[operation];
-    steps.push({ type: 'object', additionalProperties: false,
-      description: 'A finite vision operation. Body Control owns detector configuration; MetaHuman owns image interpretation. It does not command movement.',
-      required: ['kind', 'operation', ...Object.keys(fields).filter(key => key !== 'referenceFrameId')],
-      properties: { kind: { const: 'vision' }, operation: { const: operation, description: VISION_OPERATION_DESCRIPTIONS[operation] }, ...fields } });
-  }
-  if (cameraSupported) {
-    steps.push({ type: 'object', additionalProperties: false,
-      required: ['kind', 'target', 'completionCriteria', 'motion', 'candidateLabels', 'identifyEveryFrames', 'steering'],
-      properties: { kind: { const: 'behavior' }, target: { type: 'string', minLength: 1 },
-        completionCriteria: { type: 'string', minLength: 1 }, motion: { anyOf: [
-          { type: 'null', description: 'Observe without issuing a movement command. Completion is evaluated against the selected target and completion criteria through the existing task owner.' },
-          ...(directActionTypes.includes('move') ? [{ type: 'object', additionalProperties: false,
-            required: ['type', 'direction', 'continuous', 'locomotionGoal'], properties: {
-              ...LOCOMOTION_ACTION_PROPERTIES, durationMs: { const: 0 }, locomotionGoal: { ...LOCOMOTION_GOAL_SCHEMA, anyOf: LOCOMOTION_GOAL_SCHEMA.anyOf.slice(3) }, type: { const: 'move' }, continuous: { const: true } } }] : [])] },
-        candidateLabels: { type: 'array', items: { type: 'string' } },
-        identifyEveryFrames: { type: 'integer', minimum: 1 },
-        steering: { anyOf: [{ type: 'null' }, { type: 'object', additionalProperties: false,
-          required: ['label', 'gain'], properties: { label: { type: 'string' }, gain: { type: 'number' },
-            trackId: { type: 'string', description: 'Use the selected track\'s current image position for the existing requested movement. A track ID estimates continuity and is not verified personal identity.' } } }] } } });
-  }
-  if (steps.length) alternatives.push(branch({ type: 'object', additionalProperties: false,
-    required: ['steps'], properties: { steps: { type: 'array', minItems: 1, items: { anyOf: steps } } } },
-    taskSchema({ outcome: { type: 'string', enum: ENVIRONMENT_TASK_OUTCOMES.filter(value => value !== 'complete') } }, false)));
-  if (activeExecutions.some(item => item.canSteer)) alternatives.push({
-    type: 'object', additionalProperties: false,
-    required: ['executionDisposition', 'targetExecutionId', 'taskDecision', 'program', ...Object.keys(responseProperties)],
-    properties: {
-      executionDisposition: { const: 'steer' },
-      targetExecutionId: { type: 'string', enum: activeExecutions.filter(item => item.canSteer).map(item => item.executionId) },
-      taskDecision: { type: 'null' }, program: { type: 'null' },
-      ...(input.includeResponse === false ? {} : { response: { const: '' } }),
-    },
-  });
-  return { anyOf: alternatives };
-}
-
-export const ENVIRONMENT_SELECTOR_JSON_SCHEMA = buildEnvironmentSelectorJsonSchema();
 
 export interface EnvironmentSelectorValidationResult {
   jsonValid: boolean;
@@ -1029,8 +776,6 @@ export function validateEnvironmentSelectorOutput(
     ...(activeExecutions.length ? { executionDisposition: raw.executionDisposition as EnvironmentModelOutput['executionDisposition'], targetExecutionId: raw.targetExecutionId as string } : {}),
     ...(raw.visualObservation !== undefined ? { visualObservation: raw.visualObservation } : {}) } };
 }
-
-export const PLANNING_DELEGATION_DESCRIPTION = 'The additional output {"delegatePlanning":true} requests planning by the configured larger model. The larger model receives the same context and returns the existing task output. This requests planning; it does not admit an action or report completion.'
 
 export function isPlanningDelegation(value: unknown): value is { delegatePlanning: true } {
   return value !== null && typeof value === 'object' && !Array.isArray(value)

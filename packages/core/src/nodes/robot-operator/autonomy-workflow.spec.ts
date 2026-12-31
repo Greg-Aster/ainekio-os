@@ -407,15 +407,12 @@ test('input join preserves each source and producers replace inherited source-sp
   assert.equal(human.autonomy, false)
 })
 
-test('autonomy memory and inactivity ports are visible in the browser schema', async () => {
+test('autonomy inactivity port is visible in the browser schema', async () => {
   const { getNodeSchema } = await import('../index.js')
-  const context = getNodeSchema('robot_autonomy_controller_context')!
-  assert.ok(context.inputs.some(input => input.name === 'memoryContext'))
   assert.ok(getNodeSchema('active_operator_dispatch')!.outputs.some(output => output.name === 'inactiveReason'))
 })
 
 test('supplied context avoids duplicate reads only for matching downstream selections', async () => {
-  const { environmentImageInputNode } = await import('../environment/image-input.node.js')
   const { environmentEventRequestNode } = await import('../environment/body-event.node.js')
   let reads = 0
   const context: any = { username: 'fixture', graphExecution: { dispatch: () => { reads++; return { effectId: 'next-read' } } } }
@@ -432,10 +429,6 @@ test('supplied context avoids duplicate reads only for matching downstream selec
   assert.deepEqual(joined.selectedContext, packet)
   const human = await environmentEventRequestNode.execute({ message: 'A new request.', plannerDecision, selectedContext: packet }, {}, {})
   assert.equal(human.selectedContext, null)
-  const image = await environmentImageInputNode.execute({ sessionId: 'fixture-body', selectedContext: packet, observationCurrent: false }, {})
-  assert.equal(image.frames[0].id, frame.id)
-  assert.equal(image.frames[0].timestamp, timestamp)
-  assert.equal(reads, 0)
   const router = nodeRegistry.get('memory_router')!
   const reused = await router.execute({ selectedContext: packet, orchestratorHints: { needsMemory: true, memoryQuery: 'retained account' } }, context, { dispatch: true, topK: 3 })
   assert.deepEqual(reused.memories, memories)
@@ -447,16 +440,7 @@ test('supplied context avoids duplicate reads only for matching downstream selec
   assert.deepEqual(history.history, packet.sources.conversationHistory.value.history)
 })
 
-test('selected inactive persona remains an attributed completed read in the handoff', async () => {
-  const context = nodeRegistry.get('robot_autonomy_controller_context')!
-  const result = await context.execute({ instruction: 'Assess the supplied context.', observation, persona: null,
-    contextSelection: { contextSources: ['persona.identity'] }, activationState: { mode: 'semi', operations: [] },
-  }, {} as any, {})
-  assert.equal(result.valid, true)
-  assert.deepEqual(result.selectedContext.sources.persona, { value: null, scope: {} })
-})
-
-test('Active Operator preserves body capabilities when environment state is unselected and exposes factual activitySummary', async () => {
+test('Active Operator exposes factual activitySummary across autonomy operations', async () => {
   const { buildAutonomyOperations } = await import('./task-catalog.node.js')
   const nowIso = '2026-10-08T18:05:00.000Z'
   const operations = buildAutonomyOperations([
@@ -483,34 +467,6 @@ test('Active Operator preserves body capabilities when environment state is unse
     secondsSinceLastSelection: 240,
     lastState: 'completed',
   })
-
-  const contextNode = nodeRegistry.get('robot_autonomy_controller_context')!
-  const activationState = {
-    mode: 'full',
-    assessedAt: nowIso,
-    localTime: '11:05:00',
-    timeZone: 'America/Los_Angeles',
-    bodyConnection: { connected: true, sessionId: observation.sessionId },
-    systemIssues: [],
-    operations,
-  }
-  const selection = await contextNode.execute({ activationState, observation }, {} as any, { contextPurpose: 'selection' })
-  const parsedSelection = JSON.parse(selection.request)
-  assert.equal(parsedSelection.operations[0].activitySummary.consecutiveSelections, 2)
-
-  const assessment = await contextNode.execute({
-    instruction: 'Assess operations.',
-    fullInstruction: 'Assess Full Autonomy operations.',
-    observation,
-    activationState,
-    contextSelection: { contextSources: ['innerDialogue'] },
-  }, {} as any, { contextPurpose: 'assessment' })
-  assert.equal(assessment.valid, true)
-  const envelope = parseContext(assessment.messages[1].content)
-  assert.ok(Array.isArray(envelope.robotStimulus.capabilities.actions))
-  assert.ok(envelope.robotStimulus.capabilities.actions.length > 0, 'Body capabilities must remain visible even when environment state is omitted')
-  assert.equal(envelope.robotStimulus.state, null)
-  assert.equal(envelope.activeOperator.operations[0].activitySummary.consecutiveSelections, 2)
 })
 
 test('Semi controller workflow ignores prior Full 88% assessment on mode entry, accumulates from 0%, and triggers only at 100%', async () => {

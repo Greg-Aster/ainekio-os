@@ -95,42 +95,6 @@ const observation = {
   },
 }
 
-test('input received during recall reaches active-task initial state before any program phase runs', async () => {
-  const { environmentActiveTaskNode } = await import('./active-task.node.js')
-  const userInput = { userMessage: 'A later input', timestamp: 456 }
-  let childContext: any
-  const result = await environmentActiveTaskNode.execute(
-    {
-      program: { steps: [{ kind: 'action', action: { type: 'requestMotion', description: 'wave' } }] },
-      sessionId: 'robot-1',
-      userInput,
-    },
-    {
-      username: 'routing-fixture',
-      graphExecution: {
-        callGraph: async (_graph: unknown, context: any) => {
-          childContext = context
-          return {
-            nodes: new Map([['wait', {
-              definition: { type: 'environment_active_task_wait' },
-              status: 'completed',
-              outputs: { state: context.activeTaskInitialState },
-            }]]),
-          }
-        },
-        task: () => null,
-        frame: () => undefined,
-      },
-    } as any,
-    {},
-  )
-  assert.deepEqual(childContext.activeTaskInitialState.userInput, userInput)
-  assert.equal(childContext.activeTaskInitialState.instructionRevision, 1)
-  assert.equal(childContext.activeTaskInitialState.stepIndex, 0)
-  assert.deepEqual(result.userInput, userInput)
-  assert.equal(result.finished, false)
-})
-
 test('slim 4-way triage classifies routes cleanly and uses SLIM_TRIAGE_SYSTEM_HEADER when promptDistilled', async () => {
   calls.length = 0
   triageResult = { route: 'multi_step_loop', needsMemory: true, needsToolUse: false, memoryQuery: 'keys location' }

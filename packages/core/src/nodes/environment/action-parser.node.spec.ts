@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { EnvironmentObservation } from '../../environment-interface/index.js'
 import { environmentActionParserNode } from './action-parser.node.js'
-import { buildEnvironmentSelectorJsonSchema, validateEnvironmentSelectorOutput } from '../../environment-interface/task-selection.js'
+import { validateEnvironmentSelectorOutput } from '../../environment-interface/task-selection.js'
 
 const observation: EnvironmentObservation = {
   environmentId: 'fixture', adapter: 'fixture', sessionId: 'robot-1', timestamp: new Date().toISOString(),
@@ -31,7 +31,6 @@ test('one model-owned outcome defines completion independently of conversational
     taskDecision: { ...choice.taskDecision, outcome: 'complete' } })).value?.taskDecision?.objectiveComplete, true)
   assert.equal(validateEnvironmentSelectorOutput(JSON.stringify({ ...choice,
     taskDecision: { ...choice.taskDecision, objectiveComplete: false } })).valid, false)
-  assert.equal(JSON.stringify(buildEnvironmentSelectorJsonSchema()).includes('objectiveComplete'), false)
   const responseGoal = validateEnvironmentSelectorOutput(JSON.stringify({ ...choice,
     taskDecision: { ...choice.taskDecision, requiredCompletionBasis: 'response' } }))
   assert.equal(responseGoal.valid, false)
@@ -54,8 +53,6 @@ test('Task rejects the retired speech step before any program is admitted', asyn
   for (const steps of [[speech], [speech, action('stand')]]) {
     await assert.rejects(parse({ response: '', program: { steps }, taskDecision }), /program step/)
   }
-  const schema = JSON.stringify(buildEnvironmentSelectorJsonSchema({ actions: ['requestMotion'] }))
-  assert.equal(schema.includes('"kind":{"const":"speech"}'), false)
 })
 
 test('conversation has no physical program; obsolete and empty outputs are rejected', async () => {
@@ -117,36 +114,23 @@ test('generic ongoing behavior keeps phase criteria separate from the entire obj
     taskDecision: { ...taskDecision, escalation: { target: 'general' } } }), /escalation/)
 })
 
-test('retired robotCommand action type is excluded from schema and rejected by parser', async () => {
+test('retired robotCommand action type is rejected by parser', async () => {
   await assert.rejects(parse({ response: '', program: { steps: [{ kind: 'action', action: { type: 'robotCommand', command: 'run' } }] }, taskDecision }), /typed semantic action|invalid.*action/i)
-  assert.equal(JSON.stringify(buildEnvironmentSelectorJsonSchema({ actions: ['move', 'requestMotion'] })).includes('robotCommand'), false)
 })
 
-test('move generation requires the same direction or vector as the existing action parser', async () => {
-  for (const actions of [['move'], ['move', 'requestMotion', 'captureImage', 'faceExpression']]) {
-    const schema = buildEnvironmentSelectorJsonSchema({ actions, expressions: ['thinking'] }) as any
-    const activity = schema.anyOf.find((route: any) => route.properties.program.type === 'object')
-    const item = activity.properties.program.properties.steps.items
-    const actionStep = (item.anyOf ?? [item]).find((step: any) => step.properties.kind.const === 'action')
-    const choices = actionStep.properties.action.anyOf ?? [actionStep.properties.action]
-    const moves = choices.filter((choice: any) => choice.properties.type.enum.includes('move'))
-    assert.ok(moves.length)
-    assert.ok(moves.every((choice: any) => choice.required.includes('direction') || choice.required.includes('vector')),
-      'The observed {type:move, forward:100} response must not satisfy a generation branch')
-    for (const fields of [{ direction: 'forward', forward: 100 }, { vector: { x: 1, y: 0 } },
-      { direction: 'forward', vector: { x: 1, y: 0 }, forward: 100 }].map(fields => ({ ...fields, locomotionGoal: { kind: 'distance', direction: 'forward', metres: 1, tolerance: .05 } }))) {
-      assert.ok(moves.some((choice: any) => choice.required.every((key: string) => key === 'type' || key in fields)))
-      const result = await parse({ response: '', taskDecision,
-        program: { steps: [{ kind: 'action', action: { type: 'move', ...fields } }] } })
-      assert.equal(result.valid, true)
-      for (const [key, value] of Object.entries(fields)) assert.deepEqual(result.program.steps[0].action[key], value)
-    }
+test('move validation requires direction or vector in the action parser', async () => {
+  for (const fields of [{ direction: 'forward', forward: 100 }, { vector: { x: 1, y: 0 } },
+    { direction: 'forward', vector: { x: 1, y: 0 }, forward: 100 }].map(fields => ({ ...fields, locomotionGoal: { kind: 'distance', direction: 'forward', metres: 1, tolerance: .05 } }))) {
+    const result = await parse({ response: '', taskDecision,
+      program: { steps: [{ kind: 'action', action: { type: 'move', ...fields } }] } })
+    assert.equal(result.valid, true)
+    for (const [key, value] of Object.entries(fields)) assert.deepEqual(result.program.steps[0].action[key], value)
   }
   await assert.rejects(parse({ response: '', taskDecision,
     program: { steps: [{ kind: 'action', action: { type: 'move', forward: 100 } }] } }), /typed semantic action/)
 })
 
-test('switching body capabilities exposes only advertised actions without legacy joint generation', async () => {
+test('switching body capabilities admits only advertised actions', async () => {
   for (const actions of [
     ['requestMotion'],
     ['move'],
@@ -161,35 +145,7 @@ test('switching body capabilities exposes only advertised actions without legacy
       const unavailable = await parse({ response: '', program: { steps: [action('wave')] }, taskDecision }, current)
       assert.equal(unavailable.actionAdmission.reason, 'action_capability_unavailable')
     }
-    const schema = JSON.stringify(buildEnvironmentSelectorJsonSchema({ actions }))
-    assert.equal(schema.includes('generatedMotion'), false)
-    assert.equal(schema.includes('robotCommand'), false)
-    assert.equal(schema.includes('requestMotion'), actions.some(item => item === 'requestMotion'))
   }
-})
-
-test('execution targets belong to the informed selector schema, only when supplied', () => {
-  const idle = buildEnvironmentSelectorJsonSchema() as any
-  assert.equal(JSON.stringify(idle).includes('executionDisposition'), false)
-  for (const branch of idle.anyOf) {
-    assert.deepEqual(Object.keys(branch.properties), ['taskDecision', 'program', 'response'],
-      'Grammar-constrained decoding selects objective state before its program and speech')
-    assert.deepEqual(branch.required, Object.keys(branch.properties))
-  }
-  const active = buildEnvironmentSelectorJsonSchema({ activeExecutions: [{ executionId: 'active-job', canSteer: true }] }) as any
-  for (const branch of active.anyOf) {
-    assert.deepEqual(Object.keys(branch.properties), ['executionDisposition', 'targetExecutionId', 'taskDecision', 'program', 'response'],
-      'Grammar-constrained decoding selects the execution target, objective state, program and speech in that order');
-    assert.deepEqual(branch.required, Object.keys(branch.properties))
-    assert.ok(branch.required.includes('executionDisposition'))
-    assert.ok(branch.required.includes('targetExecutionId'))
-    assert.ok(branch.properties.targetExecutionId.enum.includes('active-job'))
-  }
-  const steer = active.anyOf.find((branch: any) => branch.properties.executionDisposition.const === 'steer')
-  assert.deepEqual(steer.properties.program, { type: 'null' })
-  assert.deepEqual(steer.properties.response, { const: '' })
-  const unavailable = buildEnvironmentSelectorJsonSchema({ activeExecutions: [{ executionId: 'old-job', canSteer: false }] }) as any
-  assert.equal(unavailable.anyOf.some((branch: any) => branch.properties.executionDisposition.const === 'steer'), false)
 })
 
 test('selector handoff preserves target validation and never restores a local continuation program', async () => {
@@ -229,14 +185,6 @@ test('vision and stationary observation preserve the selected task without admit
   assert.equal(result.valid, true)
   assert.deepEqual(result.program.steps, steps)
   assert.equal(result.actionAdmission, null)
-  const schema = JSON.stringify(buildEnvironmentSelectorJsonSchema({ actions: ['captureImage'],
-    visionOperations: ['search', 'select', 'release'] }))
-  for (const operation of ['acquire', 'search', 'select', 'release']) assert.ok(schema.includes(`"const":"${operation}"`))
-  assert.ok(schema.includes('Observe without issuing a movement command.'))
-  const unconfigured = JSON.stringify(buildEnvironmentSelectorJsonSchema({ actions: ['captureImage'] }))
-  assert.ok(unconfigured.includes('"const":"acquire"'))
-  assert.equal(unconfigured.includes('"const":"search"'), false)
-  assert.equal(unconfigured.includes('"const":"select"'), false)
 })
 
 test('visual and follow goals use existing behavior execution with their selected ending condition', async () => {

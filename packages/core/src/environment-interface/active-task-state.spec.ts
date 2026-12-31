@@ -474,28 +474,6 @@ test('expired image interpretation with a detector gap cannot cancel the active 
   assert.equal(continued.planningRequired, true)
 })
 
-test('the existing task planning handoff carries missing feedback and the original motion identity', async () => {
-  const { environmentActiveTaskNode } = await import('../nodes/environment/active-task.node.js')
-  const graphDir = path.join(root, 'etc', 'cognitive-graphs')
-  fs.mkdirSync(graphDir, { recursive: true })
-  fs.copyFileSync(new URL('../../../../etc/cognitive-graphs/robot-active-task-mode.json', import.meta.url),
-    path.join(graphDir, 'robot-active-task-mode.json'))
-  const state: ActiveTaskState = { stepIndex: 0, evidence: [], updateRevision: 3,
-    motionId: 'original-motion', action: motion, accepted: true, planningRequired: true,
-    trackingFeedback: { status: 'unavailable', queryId: 'selected-target' } }
-  const output = await environmentActiveTaskNode.execute({ program: search, taskDecision: decision,
-    sessionId: observation.sessionId }, { username: 'fixture', graphExecution: {
-      callGraph: async () => ({ nodes: new Map([['wait', { definition: { type: 'environment_active_task_wait' },
-        status: 'completed', outputs: { state } }]]) }), frame: () => undefined, task: () => ({ decision }),
-    } } as any, {})
-  assert.equal(output.finished, false)
-  assert.equal(output.completed, false)
-  assert.deepEqual(output.planningResult.environmentTaskEvidence.trackingFeedback, state.trackingFeedback)
-  assert.equal(output.planningResult.environmentTaskEvidence.motionId, 'original-motion')
-  assert.equal(output.planningResult.activeTaskContinuation.state.motionId, 'original-motion')
-  assert.equal(output.planningResult.activeTaskContinuation.state.planningRequired, undefined)
-})
-
 test('deadline events and late original results cannot change a replacement action', async () => {
   const f = fixture()
   const state = { ...f.state, motionId: 'replacement', deadlineEffectId: 'new-deadline', pendingEvents: [
@@ -923,10 +901,6 @@ test('restricted loss cannot advance to a later phase or apply an interpreted re
     assert.equal(f.state().stepIndex, 0)
     assert.equal(f.state().objectiveComplete, false)
     assert.equal(f.dispatches.some((d: any) => d.payload.input.description === 'wave'), false)
-    const { environmentActiveTaskNode } = await import('../nodes/environment/active-task.node.js')
-    await assert.rejects(() => environmentActiveTaskNode.execute({ program }, {
-      ...(f.context as any), activeTaskContinuation: { program, state: f.state(), decision },
-    }, {}), /operator selection and termination reconciliation/)
   })
 })
 
@@ -1136,22 +1110,6 @@ for (const outcome of ['positive', 'negative', 'ambiguous'] as const) {
     assert.notEqual(final.objectiveComplete, true, 'Finishing an observation is not proof of whole-goal success')
     assert.equal(f.task().decision.objectiveComplete, false)
     assert.equal(f.dispatches.length, 1, 'Stationary assessment cannot issue Finish or other servo work')
-    const { environmentActiveTaskNode } = await import('../nodes/environment/active-task.node.js')
-    const graphDir = path.join(root, 'etc', 'cognitive-graphs')
-    fs.mkdirSync(graphDir, { recursive: true })
-    fs.copyFileSync(new URL('../../../../etc/cognitive-graphs/robot-active-task-mode.json', import.meta.url),
-      path.join(graphDir, 'robot-active-task-mode.json'))
-    const output = await environmentActiveTaskNode.execute({ program: (f.context as any).activeProgram,
-      taskDecision: decision, sessionId: observation.sessionId }, { username: 'fixture', graphExecution: {
-      callGraph: async () => ({ nodes: new Map([['wait', { definition: { type: 'environment_active_task_wait' },
-        status: 'completed', outputs: { state: final } }]]) }),
-      frame: (id: string) => id === visionFrame.id ? visionFrame : undefined, task: f.task,
-    } } as any, {})
-    assert.equal(output.completed, false)
-    assert.deepEqual(JSON.parse(output.planningResult.environmentTaskEvidence.evidence[1]).result, assessment)
-    assert.deepEqual(output.planningResult.activeTaskContinuation.state.feedback, previousFeedback)
-    assert.equal(output.planningResult.activeTaskContinuation.state.planningRequired, undefined)
-    assert.equal(output.resultObservation.visual.id, visionFrame.id)
   })
 }
 

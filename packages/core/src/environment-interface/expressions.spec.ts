@@ -234,16 +234,9 @@ test('Missing release token fails the graph cleanly and display-feedback handler
 })
 
 test('The model contract exposes only advertised expressions and keeps display actions distinct from motion', async () => {
-  const { buildEnvironmentSelectorJsonSchema, buildEnvironmentSelectorEnvelope } = await import('./task-selection.js')
+  const { buildEnvironmentSelectorEnvelope } = await import('./task-selection.js')
   const { environmentActionParserNode } = await import('../nodes/environment/action-parser.node.js')
   const observation = readEnvironmentBridgeState().sessions.body.latestObservation!
-  const schema = buildEnvironmentSelectorJsonSchema({ actions: ['faceExpression'], expressions: ['bow', 'thinking'] }) as any
-  const activity = schema.anyOf.find((branch: any) => branch.properties.program.type === 'object')
-  const action = activity.properties.program.properties.steps.items.anyOf[0].properties.action
-  assert.deepEqual(action.required, ['type', 'expression'])
-  assert.deepEqual(action.properties.expression.enum, ['bow', 'thinking'])
-  assert.equal(action.properties.command, undefined)
-  assert.equal(action.additionalProperties, false)
   const envelope = JSON.parse(buildEnvironmentSelectorEnvelope({ instruction: 'Show the bow face', observation }))
   assert.deepEqual(envelope.currentEnvironment.capabilities.expressionLibrary, observation.capabilities.expressionLibrary)
   assert.ok(envelope.capabilityRules.includes('faceExpression changes only the display to an expression from expressionLibrary; expression is the library identifier. It does not move the body.'))

@@ -118,7 +118,7 @@
     "robot-autonomy-controller": {
       "id": "robot-autonomy-controller",
       "displayName": "Robot Autonomy Controller",
-      "description": "1 Hz CPU Recurrent Salience Governor workflow (`usesLLM: false`) for Semi and Full modes. Semi accumulates salience in [0, 100] and triggers at 100%; Full gates between continue, stay_available, and propose_switch.",
+      "description": "5 Hz CPU SubconsciousCore neural governor workflow (`usesLLM: false`) for Semi and Full modes. Semi accumulates salience in [0, 100] and triggers at 100%; Full gates between continue, stay_available, and propose_switch.",
       "enabled": true,
       "type": "manual",
       "lifecycle": "workflow",
@@ -134,7 +134,7 @@
       ],
       "startupPolicy": "skip",
       "maxRetries": 1,
-      "comment": "CPU Salience Governor controller graph (`usesLLM: false`): Semi integrates salience in [0, 100] triggering at 100%; Full dispatches only on propose_switch through Work Coordinator."
+      "comment": "5 Hz CPU SubconsciousCore neural governor workflow (`usesLLM: false`): Semi integrates salience in [0, 100] triggering at 100%; Full dispatches only on propose_switch through Work Coordinator."
     },
     "reflector": {
       "id": "reflector",
@@ -308,7 +308,7 @@
       ],
       "startupPolicy": "skip",
       "maxRetries": 1,
-      "comment": "Disabled by default. When enabled, queues one Mood graph review after every 10 user messages. In Semi mode, 30 minutes without a conversation event queues the same graph in baseline-reset mode."
+      "comment": "Enabled by default. Queues one Mood graph review after every 10 user messages or when selected by Active Operator. In Semi mode, 30 minutes without a conversation event queues the same graph in baseline-reset mode."
     },
     "daydreamer": {
       "id": "daydreamer",

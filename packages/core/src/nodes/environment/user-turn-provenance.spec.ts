@@ -23,18 +23,14 @@ const observation: EnvironmentObservation = {
 
 test('a current user instruction owns provenance over an unfinished autonomous Robot Status task', async () => {
   const result = await environmentContextBuilderNode.execute({
-    observation,
+    sourceObservation: observation,
     instruction: 'What do you see?',
     userInstruction: 'What do you see?',
     inputSource: 'autonomy',
     routingAnalysis: {
       needsResponse: true,
-      needsConversationHistory: false,
-      needsMemory: false,
-      needsRobotStatus: true,
-      needsEnvironment: true,
-      needsVision: true,
-      needsAction: false,
+      taskContext: [],
+      conversationContext: ['robotStatus', 'environment', 'vision'],
     },
     robotStatus: {
       task: {
@@ -49,16 +45,14 @@ test('a current user instruction owns provenance over an unfinished autonomous R
       },
     },
   }, { username: 'owner' }, {
+    purpose: 'conversation',
     systemPrompt: 'Return one Environment decision.',
   })
 
   const envelope = JSON.parse(String(result.message))
-  assert.equal(result.currentInstruction, 'What do you see?')
-  assert.equal(result.instructionSource, 'user')
+  assert.equal(envelope.currentInstruction, 'What do you see?')
   assert.equal(envelope.inputSource, 'user')
   assert.equal(envelope.execution, null, 'Another execution’s status cannot become this turn’s objective')
-  assert.deepEqual((result.jsonSchema as any).anyOf[0].properties.taskDecision.anyOf.map((branch: any) => branch.type), ['null', 'object'])
-  assert.match((result.jsonSchema as any).anyOf[0].properties.taskDecision.description, /durable objective/i)
 })
 
 test('a requested capture enters a complete program with its own lifecycle state', async () => {

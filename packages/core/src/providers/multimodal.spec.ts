@@ -42,7 +42,6 @@ const {
   normalizeOllamaChatResponse,
   resolveOllamaThinkingMode,
 } = await import('../ollama.js');
-const { environmentImageInputNode } = await import('../nodes/environment/image-input.node.js');
 const { environmentContextBuilderNode } = await import('../nodes/environment/context-builder.node.js');
 const { resolveModelForCognitiveMode } = await import('../model-resolver.js');
 const { normalizeProviderReasoningResponse } = await import('../model-router.js');
@@ -192,13 +191,12 @@ const observation = {
   metadata: { correlationId: 'generic-camera-cycle-1' },
 };
 
-const imageOutput = await environmentImageInputNode.execute({ visual }, {} as never, {});
 const contextOutput = await environmentContextBuilderNode.execute({
-  observation,
+  sourceObservation: observation,
   instruction: 'Inspect the environment in front of the robot.',
-  images: imageOutput.images,
-  routingAnalysis: { needsVision: true },
-}, {} as never, {});
+  images: [{ type: 'image_url', image_url: { url: environmentDataUrl } }],
+  routingAnalysis: { needsResponse: true, taskContext: [], conversationContext: ['vision'] },
+}, {} as never, { purpose: 'conversation' });
 const currentTaskContent = contextOutput.messages.at(-1)?.content;
 assert.equal(Array.isArray(currentTaskContent), true);
 assert.deepEqual(currentTaskContent[1], {

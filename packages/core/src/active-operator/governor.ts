@@ -215,23 +215,12 @@ export interface InFlightAutonomySnapshot {
 }
 
 export function collectInFlightAutonomyOperations(
-  username: string,
-  options?: {
-    queueItems?: QueuedTask[]
-    store?: ExecutionStore
-  },
+  username: string, options?: { queueItems?: QueuedTask[]; store?: ExecutionStore },
 ): InFlightAutonomySnapshot {
   const normalizedUser = username.trim()
   if (!normalizedUser || normalizedUser === 'anonymous') {
-    return {
-      inFlightOperationIds: [],
-      localLlmInFlightCount: 0,
-      autonomousInFlightCount: 0,
-      activeExecutionIds: [],
-      steerableExecutionIds: [],
-    }
+    return { inFlightOperationIds: [], localLlmInFlightCount: 0, autonomousInFlightCount: 0, activeExecutionIds: [], steerableExecutionIds: [] }
   }
-
   const inMemoryTasks = options?.queueItems ? null : getQueueManager().getAllTasks()
   const tasks = options?.queueItems ?? (inMemoryTasks && inMemoryTasks.length > 0 ? inMemoryTasks : readActiveQueueItems())
   const inFlightOps = new Set<string>()
@@ -241,39 +230,19 @@ export function collectInFlightAutonomyOperations(
 
   for (const task of tasks) {
     if (!['queued', 'leased', 'waiting'].includes(task.state)) continue
-    if (typeof task.activeGraphExecutionId === 'string' && task.activeGraphExecutionId.trim()) {
-      activeTaskExecutionIds.add(task.activeGraphExecutionId.trim())
+    for (const id of [task.activeGraphExecutionId, task.durable?.executionId, task.input?.executionId, ...(Array.isArray(task.graphExecutions) ? task.graphExecutions : [])]) {
+      if (typeof id === 'string' && id.trim()) activeTaskExecutionIds.add(id.trim())
     }
-    if (Array.isArray(task.graphExecutions)) {
-      for (const id of task.graphExecutions) {
-        if (typeof id === 'string' && id.trim()) activeTaskExecutionIds.add(id.trim())
-      }
-    }
-    if (typeof task.durable?.executionId === 'string' && task.durable.executionId.trim()) {
-      activeTaskExecutionIds.add(task.durable.executionId.trim())
-    }
-    if (typeof task.input?.executionId === 'string' && task.input.executionId.trim()) {
-      activeTaskExecutionIds.add(task.input.executionId.trim())
-    }
-    // Exclude Active Operator's own assessment wrapper so inside-assessment and
-    // pre-assessment snapshots report identical workload and child-operation counts.
     if (task.handler === 'workflow.robot-autonomy-controller') continue
-    if (task.resource === 'local-llm' || task.input?.usesLLM === true) {
-      localLlmInFlightCount += 1
-    }
+    if (task.resource === 'local-llm' || task.input?.usesLLM === true) localLlmInFlightCount += 1
     if (task.username !== normalizedUser) continue
-    if (task.source === 'autonomy') {
-      autonomousInFlightCount += 1
-    }
+    if (task.source === 'autonomy') autonomousInFlightCount += 1
     const candidateAgent = typeof task.metadata?.selectedAgent === 'string' && task.metadata.selectedAgent.trim()
       ? task.metadata.selectedAgent.trim()
       : typeof task.input?.agentId === 'string' && task.input.agentId.trim()
         ? task.input.agentId.trim()
         : HANDLER_TO_OPERATION_ID[task.handler] ?? ''
-    if (
-      candidateAgent
-      && (NON_STEERABLE_AUTONOMY_OPERATIONS.has(candidateAgent) || candidateAgent === 'robot-autonomy-executor')
-    ) {
+    if (candidateAgent && (NON_STEERABLE_AUTONOMY_OPERATIONS.has(candidateAgent) || candidateAgent === 'robot-autonomy-executor')) {
       inFlightOps.add(candidateAgent)
     }
   }
@@ -288,14 +257,8 @@ export function collectInFlightAutonomyOperations(
       for (const record of store.active(normalizedUser)) {
         if (!['running', 'waiting'].includes(record.status)) continue
         if (record.status === 'waiting' && record.waitingReason === 'attempt_failed') {
-          const hasActiveLease = Boolean(
-            record.owner
-            && typeof record.leaseUntil === 'number'
-            && record.leaseUntil > nowMs,
-          )
-          if (!hasActiveLease && !activeTaskExecutionIds.has(record.executionId)) {
-            continue
-          }
+          const hasActiveLease = Boolean(record.owner && typeof record.leaseUntil === 'number' && record.leaseUntil > nowMs)
+          if (!hasActiveLease && !activeTaskExecutionIds.has(record.executionId)) continue
         }
         const mapped = mapGraphIdToOperationId(record.definition?.graphId, store, record.executionId)
         if (mapped && NON_STEERABLE_AUTONOMY_OPERATIONS.has(mapped)) {
@@ -303,30 +266,19 @@ export function collectInFlightAutonomyOperations(
           continue
         }
         const embodiedState = classifyActiveEmbodiedExecution(
-          store,
-          record.executionId,
-          record.definition?.graphId,
-          record.definition?.nodeVersions,
-          record.waitingReason,
+          store, record.executionId, record.definition?.graphId, record.definition?.nodeVersions, record.waitingReason,
         )
         if (embodiedState.embodied) {
           activeExecutionIds.push(record.executionId)
-          if (embodiedState.steerable) {
-            steerableExecutionIds.push(record.executionId)
-          }
+          if (embodiedState.steerable) steerableExecutionIds.push(record.executionId)
         }
       }
     }
   } finally {
     ownStore?.close()
   }
-
   return {
-    inFlightOperationIds: [...inFlightOps],
-    localLlmInFlightCount,
-    autonomousInFlightCount,
-    activeExecutionIds,
-    steerableExecutionIds,
+    inFlightOperationIds: [...inFlightOps], localLlmInFlightCount, autonomousInFlightCount, activeExecutionIds, steerableExecutionIds,
   }
 }
 
@@ -390,11 +342,100 @@ function isSelfGeneratedRobotBufferEntry(entry: { meta?: unknown } | undefined):
   return false
 }
 
+const VISUAL_PERSON_TRACK_STALE_MS = 15_000
+interface VisualPersonScopeState {
+  activeTracks: Map<string, { firstSeenMs: number; lastSeenMs: number; recognizedKey: string | null }>
+  lastArrivalMs: number | null
+}
+const visualPersonStateByScope = new Map<string, VisualPersonScopeState>()
+
+function extractVisualPersonArrivalMs(scopeKey: string, observation: EnvironmentObservation | undefined, nowMs: number): number | null {
+  if (!observation || !isRecordObject(observation.state)) return null
+  const state = observation.state
+  const body = isRecordObject(state.body) ? state.body : null
+  if (body?.authenticated === false || body?.cameraReady === false) return null
+  const candidates: number[] = []
+  const pe = isRecordObject(observation.metadata?.perceptionEvent) ? observation.metadata.perceptionEvent : null
+  if (pe) {
+    const kind = String(pe.kind ?? pe.type ?? '').trim().toLowerCase()
+    const label = String(pe.label ?? '').trim().toLowerCase()
+    if (label === 'person' || kind.includes('person') || kind.includes('face') || pe.justAppeared === true) {
+      const evTs = parseTimestampMs(pe.timestamp ?? observation.timestamp)
+      if (evTs !== null && evTs <= nowMs + 5_000) candidates.push(evTs)
+    }
+  }
+  const gateway = isRecordObject(state.gateway) ? state.gateway : null
+  const robots = isRecordObject(gateway?.robots) ? gateway.robots : null
+  const robotId = typeof body?.robotId === 'string' ? body.robotId : null
+  const selectedRobot = isRecordObject(gateway?.selectedRobot) ? gateway.selectedRobot
+    : (robotId && isRecordObject(robots?.[robotId]) ? (robots[robotId] as Record<string, unknown>) : null)
+  const perc = isRecordObject(state.perception) ? state.perception
+    : isRecordObject(state.recognition) ? state.recognition
+    : isRecordObject(selectedRobot?.perception) ? selectedRobot.perception : null
+
+  if (perc && Array.isArray(perc.objects)) {
+    const observedMs = parseTimestampMs(perc.observedAt ?? observation.timestamp)
+    const expiresMs = parseTimestampMs(perc.expiresAt)
+    if (observedMs !== null && observedMs <= nowMs + 5_000 && (expiresMs === null || expiresMs >= observedMs)) {
+      let scope = visualPersonStateByScope.get(scopeKey)
+      if (!scope) {
+        scope = { activeTracks: new Map(), lastArrivalMs: null }
+        visualPersonStateByScope.set(scopeKey, scope)
+      }
+      for (const [k, trk] of scope.activeTracks.entries()) {
+        if (observedMs < trk.firstSeenMs || Math.max(nowMs, observedMs) - trk.lastSeenMs > VISUAL_PERSON_TRACK_STALE_MS) scope.activeTracks.delete(k)
+      }
+      if (scope.lastArrivalMs !== null && observedMs < scope.lastArrivalMs) scope.lastArrivalMs = null
+      const seenKeys = new Set<string>()
+      let personIdx = 0
+      for (const rawObj of perc.objects) {
+        if (!isRecordObject(rawObj)) continue
+        const label = typeof rawObj.label === 'string' ? rawObj.label.trim().toLowerCase() : ''
+        const ident = isRecordObject(rawObj.identity) ? rawObj.identity : null
+        const identState = typeof ident?.state === 'string' ? ident.state : ''
+        if (label !== 'person' && identState !== 'face_match' && identState !== 'tracked') continue
+        const recognizedId = (identState === 'face_match' || identState === 'tracked')
+          ? String(ident?.personId ?? ident?.name ?? '').trim().toLowerCase() || null : null
+        const rawTrackId = typeof rawObj.trackId === 'string' && rawObj.trackId.trim() ? rawObj.trackId.trim()
+          : (typeof ident?.trackId === 'string' && ident.trackId.trim() ? ident.trackId.trim() : '')
+        const trackKey = rawTrackId || (recognizedId ? `person:${recognizedId}` : `person-slot:${personIdx}`)
+        personIdx += 1
+        seenKeys.add(trackKey)
+        const explicitMs = parseTimestampMs(rawObj.firstSeenAt ?? rawObj.appearedAt ?? rawObj.enteredAt)
+        const arrivalMs = explicitMs !== null && explicitMs <= nowMs + 5_000 ? explicitMs : observedMs
+        const prev = scope.activeTracks.get(trackKey)
+        const freshIdentity = Boolean(prev && recognizedId && prev.recognizedKey !== recognizedId)
+        if (!prev || rawObj.justAppeared === true || explicitMs !== null || freshIdentity) {
+          scope.activeTracks.set(trackKey, { firstSeenMs: arrivalMs, lastSeenMs: observedMs, recognizedKey: recognizedId ?? prev?.recognizedKey ?? null })
+          if (scope.lastArrivalMs === null || arrivalMs > scope.lastArrivalMs) scope.lastArrivalMs = arrivalMs
+          candidates.push(arrivalMs)
+        } else {
+          prev.lastSeenMs = Math.max(prev.lastSeenMs, observedMs)
+          candidates.push(prev.firstSeenMs)
+        }
+      }
+      if (seenKeys.size === 0) scope.activeTracks.clear()
+      else for (const k of [...scope.activeTracks.keys()]) if (!seenKeys.has(k)) scope.activeTracks.delete(k)
+      if (scope.lastArrivalMs !== null && scope.lastArrivalMs <= nowMs + 5_000) candidates.push(scope.lastArrivalMs)
+    }
+  } else if (isRecordObject(state.spatialCuriosity) && Array.isArray(state.spatialCuriosity.trackedObjects)) {
+    const obsMs = parseTimestampMs(observation.timestamp)
+    for (const rawTrack of state.spatialCuriosity.trackedObjects) {
+      if (!isRecordObject(rawTrack) || String(rawTrack.label ?? '').trim().toLowerCase() !== 'person') continue
+      const explicitMs = parseTimestampMs(rawTrack.firstSeenAt ?? rawTrack.appearedAt ?? rawTrack.enteredAt)
+      if (explicitMs !== null && explicitMs <= nowMs + 5_000) candidates.push(explicitMs)
+      else if (rawTrack.justAppeared === true && obsMs !== null && obsMs <= nowMs + 5_000) candidates.push(obsMs)
+    }
+  }
+  return candidates.length > 0 ? Math.max(...candidates) : null
+}
+
 /**
  * Computes the most recent external or user-initiated embodied evidence timestamp (ms):
  * - Human `conversation` buffer turns and non-autonomous companion replies,
  * - User-initiated `robot` action buffer entries (excluding self-generated autonomous/system commands, TTS, and expressions),
- * - Physical `bodyEvent` timestamp from Bridge observation.
+ * - Physical `bodyEvent` timestamp from Bridge observation,
+ * - Fresh visual/camera person arrivals (`justAppeared` / newly detected or recognized person sightings).
  *
  * Excludes `inner` buffer entries and autonomous self-generated outputs so internal
  * reflections, parallel reflexes, and autonomous motor receipts never advance their
@@ -431,6 +472,12 @@ export function measureLatestExternalEvidenceMs(
     (observation?.state?.bodyEvent as Record<string, unknown> | undefined)?.timestamp,
   )
   if (bodyEventTs !== null && bodyEventTs <= nowMs + 5_000) candidates.push(bodyEventTs)
+
+  const visualScopeKey = `${normalizedUser || 'anonymous'}:${observation?.sessionId ?? 'default'}`
+  const visualPersonArrivalTs = extractVisualPersonArrivalMs(visualScopeKey, observation, nowMs)
+  if (visualPersonArrivalTs !== null && visualPersonArrivalTs <= nowMs + 5_000) {
+    candidates.push(visualPersonArrivalTs)
+  }
 
   return candidates.length > 0 ? Math.max(...candidates) : null
 }
@@ -669,17 +716,10 @@ function extractActivityExecutionIds(item: RobotAutonomyActivityRecord): string[
 }
 
 function collectTrailingExecutorFailures(
-  username: string,
-  store: ExecutionStore | undefined,
-  activity: RobotAutonomyActivityRecord[],
-  latestHumanMs: number | null,
-  nowMs = Date.now(),
+  username: string, store: ExecutionStore | undefined, activity: RobotAutonomyActivityRecord[],
+  latestHumanMs: number | null, nowMs = Date.now(),
 ): { consecutiveFailures: number; latestFailedAtMs: number | null } {
-  interface ExecutorOutcome {
-    state: 'completed' | 'failed'
-    atMs: number
-  }
-
+  type ExecutorOutcome = { state: 'completed' | 'failed'; atMs: number }
   const outcomes: ExecutorOutcome[] = []
   const storeExecIds = new Set<string>()
   const storeOutcomes: ExecutorOutcome[] = []
@@ -687,84 +727,46 @@ function collectTrailingExecutorFailures(
   if (store && username) {
     try {
       const rows = store.stmt(
-        `SELECT execution_id, definition, status, updated_at
-         FROM executions
+        `SELECT execution_id, definition, status, updated_at FROM executions
          WHERE username = ? AND status IN ('completed', 'failed') AND updated_at <= ?
          ORDER BY updated_at DESC LIMIT 24`,
-      ).all(username, nowMs + 5_000) as Array<{
-        execution_id: string
-        definition: string
-        status: string
-        updated_at: number
-      }>
+      ).all(username, nowMs + 5_000) as Array<{ execution_id: string; definition: string; status: string; updated_at: number }>
       for (const row of rows) {
         if (row.status !== 'completed' && row.status !== 'failed') continue
         let parsedDef: { graphId?: string; nodeVersions?: Record<string, string> } | undefined
-        try {
-          parsedDef = JSON.parse(row.definition) as { graphId?: string; nodeVersions?: Record<string, string> }
-        } catch {
-          parsedDef = undefined
-        }
-        if (!isEmbodiedEnvironmentExecution(store, row.execution_id, parsedDef?.graphId, parsedDef?.nodeVersions)) {
-          continue
-        }
-        const entry: ExecutorOutcome = {
-          state: row.status,
-          atMs: row.updated_at,
-        }
+        try { parsedDef = JSON.parse(row.definition) } catch { parsedDef = undefined }
+        if (!isEmbodiedEnvironmentExecution(store, row.execution_id, parsedDef?.graphId, parsedDef?.nodeVersions)) continue
+        const entry: ExecutorOutcome = { state: row.status, atMs: row.updated_at }
         storeExecIds.add(row.execution_id)
         storeOutcomes.push(entry)
         outcomes.push(entry)
       }
-    } catch {
-      // Ignore schema/mock differences in minimal unit fixtures
-    }
+    } catch { /* Ignore schema/mock differences in minimal unit fixtures */ }
   }
 
   for (const item of activity) {
-    if (item.capabilityId !== 'robot-autonomy-executor') continue
-    if (item.state !== 'completed' && item.state !== 'failed') continue
+    if (item.capabilityId !== 'robot-autonomy-executor' || (item.state !== 'completed' && item.state !== 'failed')) continue
     const atMs = extractActivityTimestampMs(item)
     if (atMs === null || atMs > nowMs + 5_000) continue
     const execIds = extractActivityExecutionIds(item)
     if (execIds.some(id => storeExecIds.has(id))) continue
-    if (
-      execIds.length === 0
-      && storeOutcomes.some(s => s.state === item.state && Math.abs(s.atMs - atMs) <= 2_000)
-    ) {
-      continue
-    }
-    outcomes.push({
-      state: item.state,
-      atMs,
-    })
+    if (execIds.length === 0 && storeOutcomes.some(s => s.state === item.state && Math.abs(s.atMs - atMs) <= 2_000)) continue
+    outcomes.push({ state: item.state, atMs })
   }
-
   outcomes.sort((a, b) => b.atMs - a.atMs)
 
   let consecutiveFailures = 0
   let latestFailedAtMs: number | null = null
   for (const outcome of outcomes) {
-    if (latestHumanMs !== null && outcome.atMs <= latestHumanMs) {
-      break
-    }
-    if (outcome.state === 'completed') {
-      break
-    }
+    if (latestHumanMs !== null && outcome.atMs <= latestHumanMs) break
+    if (outcome.state === 'completed') break
     consecutiveFailures += 1
-    if (latestFailedAtMs === null || outcome.atMs > latestFailedAtMs) {
-      latestFailedAtMs = outcome.atMs
-    }
+    if (latestFailedAtMs === null || outcome.atMs > latestFailedAtMs) latestFailedAtMs = outcome.atMs
   }
-
   return { consecutiveFailures, latestFailedAtMs }
 }
 
-export type GovernorSuppressionReason =
-  | 'in_flight'
-  | 'saturated_unchanged_evidence'
-  | 'embodied_lane_active'
-  | 'failure_backoff'
+export type GovernorSuppressionReason = 'in_flight' | 'saturated_unchanged_evidence' | 'embodied_lane_active' | 'failure_backoff'
 
 export interface DesirePursuitBoundaryInput {
   selectedOperationId: string | null

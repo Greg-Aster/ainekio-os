@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict'
-import test, { mock } from 'node:test'
-mock.module('../../durable-execution/graph-contract.js', { namedExports: { graphContextSnapshot: (context: unknown) => context } })
-mock.module('../../graph-streaming.js', { namedExports: { loadGraphForMode: async () => ({ graph: {} }) } })
-const { environmentConversationNode, environmentConversationDeliveryNode } = await import('./conversation.node.js')
+import test from 'node:test'
+import { environmentConversationResultNode } from './conversation.node.js'
 import { prepareConversationEntries } from '../output/conversation-buffer.node.js'
 import { assembleCuratorSources } from '../curator/source-assembler.js'
 
@@ -17,40 +15,30 @@ function source(entry: any, id: string) {
 test('delayed conversation delivery retains its admitted input across a newer correction', async () => {
   const original = input('execution:input-node-1', 'Original question')
   const correction = input('execution:input-node-2', 'Corrected question')
-  const work = await environmentConversationNode.execute({ instructionEntry: original, metadata: { origin: 'fixture' } }, {
-    graphExecution: { dispatch: () => ({ effectId: 'effect-1' }) },
-  } as any, {})
-  let response: any
-  await environmentConversationDeliveryNode.execute({ work: work.work }, {
-    userMessageEntry: correction,
-    graphExecution: {
-      pendingEvents: () => [],
-      events: () => [{ eventId: 'result-1', kind: 'work_result', payload: { effectId: 'effect-1', result: { state: 'completed', result: { response: 'Original answer' } } } }],
-      callGraph: async (_graph: any, context: any) => {
-        response = prepareConversationEntries({ response: context.environmentConversationResponse, metadata: context.environmentConversationMetadata }, {
-          ...context, graphExecution: { occurrenceId: 'execution:delivery-node-3' }, memoryTimestamp: timestamp, cognitiveMode: 'environment',
-        })[0]
-        return { nodes: new Map([['buffer', { status: 'completed', definition: { type: 'conversation_buffer' }, outputs: { persisted: true, entries: [response] } }]]) }
+  const result = await environmentConversationResultNode.execute(
+    { work: { effectId: 'effect-1', metadata: { origin: 'fixture', inReplyTo: original.meta?.idempotencyKey } } },
+    {
+      userMessageEntry: correction,
+      graphExecution: {
+        pendingEvents: () => [],
+        events: () => [{ eventId: 'result-1', kind: 'work_result', payload: { effectId: 'effect-1', result: { state: 'completed', result: { response: 'Original answer' } } } }],
       },
-    },
-  } as any, {})
-  assert.equal(response.meta.inReplyTo, original.meta?.idempotencyKey)
-  assert.notEqual(response.meta.idempotencyKey, original.meta?.idempotencyKey)
-  assert.equal(response.meta.origin, 'fixture')
+    } as any,
+    {},
+  )
+  const response = prepareConversationEntries(
+    { response: result.response, metadata: result.metadata },
+    { userMessageEntry: correction, graphExecution: { occurrenceId: 'execution:delivery-node-3' }, memoryTimestamp: timestamp, cognitiveMode: 'environment' } as any,
+  )[0]!
+  assert.equal(response.meta?.inReplyTo, original.meta?.idempotencyKey)
+  assert.notEqual(response.meta?.idempotencyKey, original.meta?.idempotencyKey)
+  assert.equal(response.meta?.origin, 'fixture')
   const paired = assembleCuratorSources([source(original, 'u1'), source(correction, 'u2'), source(response, 'a1')])
   assert.equal(paired.memories.length, 1)
   assert.equal(paired.memories[0]!.content, 'Original question')
   assert.equal(paired.memories[0]!.response, 'Original answer')
   assert.equal(paired.memories[0]!.metadata?.cognitiveMode, 'environment')
   assert.deepEqual(paired.deferredPaths, ['/tmp/u2.json'])
-})
-
-test('autonomous output does not inherit an unrelated user entry from context', async () => {
-  const work = await environmentConversationNode.execute({}, {
-    userMessageEntry: input('old:input', 'An older question'),
-    graphExecution: { dispatch: () => ({ effectId: 'autonomous' }) },
-  } as any, {})
-  assert.equal(work.work.metadata.inReplyTo, undefined)
 })
 
 test('multiple explicitly linked replies become distinct recorded exchanges', () => {

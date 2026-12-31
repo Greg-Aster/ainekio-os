@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { normalizeLocomotionGoal, evaluateLocomotionGoal, summarizeDepthSpatialClearance, summarizeEgocentricRingHazard, effectiveForwardClearanceMetres, trackLocomotionProgress } from './active-task.js'
 import type { EnvironmentLocomotionMeasurement } from './types.js'
-import { buildEnvironmentSelectorJsonSchema, validateEnvironmentSelectorOutput } from './task-selection.js'
+import { validateEnvironmentSelectorOutput } from './task-selection.js'
 
 const observedAt = new Date().toISOString()
 const evidence = { available: true, source: 'calibrated-ground-plane', robotId: 'robot', referenceId: 'reference', observedAt }
@@ -48,23 +48,6 @@ test('stale measurements never establish arrival and unknown uncertainty remains
   const current = { yaw: { ...initial.yaw, degrees: 20, expiresAt: new Date(0).toISOString() } }
   assert.equal(evaluateLocomotionGoal(goal, current, initial).reached, false)
   assert.equal(current.yaw.uncertaintyDegrees, null)
-})
-test('schema requires locomotionGoal on move while retaining description-based gestures', () => {
-  const schema = buildEnvironmentSelectorJsonSchema({ actions: ['move', 'requestMotion', 'captureImage'],
-    locomotion: { commands: ['walk', 'w'], goalKinds: ['distance', 'relativeTurn', 'approach', 'follow', 'visual'] } })
-  const visit = (value: any): any[] => !value || typeof value !== 'object' ? [] : [value, ...Object.values(value).flatMap(visit)]
-  const objects = visit(schema)
-  assert.equal(objects.some(v => v.properties?.command), false)
-  assert.ok(objects.some(v => v.properties?.type?.enum?.includes('requestMotion') && v.required?.includes('description')))
-  for (const node of objects.filter(v => v.properties?.type?.enum?.includes('move') || v.properties?.type?.const === 'move')) {
-    assert.ok(node.required?.includes('locomotionGoal'))
-    const keys = Object.keys(node.properties)
-    const ordered = ['gait', 'speed', 'continuous', 'lateral', 'forward', 'turn', 'locomotionGoal']
-    for (let i = 1; i < ordered.length; i += 1) {
-      assert.ok(keys.indexOf(ordered[i - 1]) < keys.indexOf(ordered[i]),
-        `expected ${ordered[i - 1]} before ${ordered[i]} for llama.cpp GBNF property order`)
-    }
-  }
 })
 
 test('missing or nonfinite numeric measurements are unavailable rather than endless steering', () => {

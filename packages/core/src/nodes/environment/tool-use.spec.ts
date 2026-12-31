@@ -4462,6 +4462,23 @@ test('DEFAULT_TOOL_LOOP_SYSTEM_PROMPT and EMBODIED_NATIVE_TOOLS clarify physical
   assert.equal(freeWithCycles.intent, undefined)
   assert.equal(freeWithCycles.freeFormDescription, 'Raise front paw and stomp dramatically')
 
+  const numericAngleWithCycles = extractToolMotionIntent({
+    kind: 'freestyle_gesture',
+    description: 'tilt head 15 degrees',
+    cycles: 3,
+  })
+  assert.equal(numericAngleWithCycles.error, undefined)
+  assert.equal(numericAngleWithCycles.freeFormDescription, 'tilt head 15 degrees (3 cycles)')
+
+  const nonEnglishWithCycles = extractToolMotionIntent({
+    kind: 'freestyle_gesture',
+    description: 'saludo rápido con la pata',
+    side: 'right',
+    cycles: 2,
+  })
+  assert.equal(nonEnglishWithCycles.error, undefined)
+  assert.equal(nonEnglishWithCycles.freeFormDescription, 'saludo rápido con la pata (right side, 2 cycles)')
+
   const expectedDslDesc = "Optional compact freestyle-dsl-v1 semicolon script (e.g. 'face happy; knead fl+fr z=26 n=3 hz=1.8; hold 0.4') for <2ms multi-beat choreography; prefer description when unsure of exact DSL syntax."
   const postureProps = (postureTool?.function.parameters?.properties ?? {}) as Record<string, Record<string, unknown>>
   assert.equal(postureProps.dsl?.type, 'string')

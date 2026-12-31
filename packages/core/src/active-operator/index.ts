@@ -37,5 +37,4 @@ export {
 export * from './governor.js';
 export * from './salience-novelty.js';
 export * from './salience-features.js';
-export * from './salience-replay.js';
 export * from './salience-live.js';

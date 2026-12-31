@@ -563,9 +563,8 @@ test('graph Reasoning overrides model defaults per call and preserves prompts an
     },
   }))
   const { ModelRouterNode } = await import('./nodes/llm/model-router.node.js')
-  const { environmentConversationNode } = await import('./nodes/environment/conversation.node.js')
   const { getNodeSchema } = await import('./nodes/index.js')
-  for (const node of [ModelRouterNode, environmentConversationNode]) {
+  for (const node of [ModelRouterNode]) {
     assert.equal(node.propertySchemas?.enableThinking?.type, 'boolean')
     assert.equal(node.properties?.enableThinking, false)
     assert.deepEqual(getNodeSchema(node.id)?.propertySchemas?.enableThinking, node.propertySchemas?.enableThinking)

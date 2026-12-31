@@ -8,8 +8,6 @@ import { environmentActionHasEnded } from '../../environment-interface/types.js'
 import { validEnvironmentJpegDataUrl } from '../../environment-interface/visual-correlation.js'
 import type { EnvironmentAction, EnvironmentObservation, EnvironmentVisualFrame, EnvironmentLocomotionMeasurement } from '../../environment-interface/types.js'
 import type { EnvironmentTaskDecision } from '../../environment-interface/task-selection.js'
-import { loadGraphForMode } from '../../graph-streaming.js'
-import { requireGraphNodeOutput } from '../../graph-runtime.js'
 import { environmentSendActionNode } from './send-action.node.js'
 import { environmentFaceExpressionNode } from './expression.node.js'
 import { resolveModelForCognitiveMode, type ModelProvider } from '../../model-resolver.js'
@@ -161,128 +159,6 @@ function mergeLocomotionMeasurement(
     ...(target ? { target } : {}),
   }
 }
-
-export const environmentActiveTaskNode = defineNode({
-  id: 'environment_active_task', name: 'Execute Robot Task', category: 'environment', version: '2.2.0',
-  description: 'Owns the complete task program within the existing durable execution.',
-  inputs: [{ name: 'program', type: 'object', description: 'MetaHuman-selected ordered actions and ongoing behaviors' },
-    { name: 'taskDecision', type: 'object', description: 'Whole objective and completion criteria' },
-    { name: 'sessionId', type: 'string', description: 'Current body session' },
-    { name: 'userInput', type: 'object', optional: true, description: 'Input received while preparing the selected program' }],
-  outputs: [{ name: 'finished', type: 'boolean', description: 'Program reached completion or a reported physical failure' },
-    { name: 'completed', type: 'boolean', description: 'All task phases completed' },
-    { name: 'result', type: 'object', description: 'Execution progress and phase evidence' },
-    { name: 'userInput', type: 'object', description: 'New instruction returned to existing intent routing' },
-    { name: 'planningResult', type: 'object', description: 'Acquisition evidence returned to the existing task workflow' },
-    { name: 'taskDecision', type: 'object', description: 'Decision from this execution' },
-    { name: 'observation', type: 'object', description: 'Latest observation references' },
-    { name: 'resultObservation', type: 'object', description: 'Returned observation with captured frames resolved from this execution' },
-    { name: 'resultContext', type: 'object', description: 'Observed results returned to the existing objective review' }],
-  async execute(inputs, context) {
-    const continuation = context.activeTaskContinuation as ActiveTaskContinuation | undefined
-    const selected = inputs.program as EnvironmentTaskProgram
-    let initial: ActiveTaskState | undefined
-    // A pending restricted attempt must remain with its receipt owner, even if
-    // interpretation proposes a replacement. Only an explicit operator event
-    // in that owner can select a candidate and resume.
-    if (continuation?.state.personLoss) throw new Error('Single-person attempt requires operator selection and termination reconciliation')
-    if (continuation && JSON.stringify(selected) === JSON.stringify(continuation.program)) {
-      initial = { ...continuation.state }; delete initial.userInput
-    } else if (continuation) {
-      const first = selected.steps[0]
-      const nextMotion = first?.kind === 'behavior' ? first.motion
-        : first?.kind === 'action' && (first.action.continuous || first.action.locomotionGoal) ? first.action : null
-      const currentMotion = continuation.state.action
-      if (nextMotion && currentMotion?.continuous && nextMotion.type === currentMotion.type
-        && nextMotion.gait === currentMotion.gait) {
-        const current = continuation.program.steps[continuation.state.stepIndex]
-        const sameBehavior = first.kind === 'behavior' && current?.kind === 'behavior'
-          && first.target === current.target && first.completionCriteria === current.completionCriteria
-          && JSON.stringify(first.motion?.locomotionGoal) === JSON.stringify(current.motion?.locomotionGoal)
-        initial = { ...(sameBehavior ? continuation.state : {}), stepIndex: 0, evidence: [], motionId: continuation.state.motionId,
-          accepted: continuation.state.accepted, coarticulationGated: continuation.state.coarticulationGated,
-          actuationStartedAtMs: continuation.state.actuationStartedAtMs, action: nextMotion,
-          updateRevision: continuation.state.updateRevision, desiredControls: continuation.state.desiredControls,
-          acknowledgedControls: continuation.state.acknowledgedControls, pendingControls: continuation.state.pendingControls,
-          steeringResult: continuation.state.steeringResult }
-      }
-      if (!initial && continuation.state.pendingControls) initial = {
-        stepIndex: 0, evidence: [], updateRevision: continuation.state.updateRevision,
-        motionId: continuation.state.motionId, accepted: continuation.state.accepted,
-        coarticulationGated: continuation.state.coarticulationGated,
-        actuationStartedAtMs: continuation.state.actuationStartedAtMs,
-        pendingControls: continuation.state.pendingControls, steeringResult: continuation.state.steeringResult,
-        awaitingReplacement: true,
-      }
-    }
-    const targetSessionId = (inputs.sessionId ?? continuation?.state.observation?.sessionId ?? context.sessionId) as string | undefined
-    if (continuation?.state.deadlineEffectId && initial?.deadlineEffectId !== continuation.state.deadlineEffectId)
-      clearDeadline({ ...continuation.state }, { ...context, activeTaskSessionId: targetSessionId })
-    if (continuation?.state.depthDemand) {
-      const sameSession = !continuation.state.observation?.sessionId || continuation.state.observation.sessionId === targetSessionId
-      const liveDepthConsumer = Boolean(
-        targetSessionId
-        && context.graphExecution?.executionId
-        && getActiveEnvironmentDepthConsumer(targetSessionId, context.graphExecution.executionId),
-      )
-      const keepForMotion = initial?.motionId === continuation.state.motionId && Boolean(initial?.motionId)
-      const keepForProgram = sameSession && liveDepthConsumer && selected.steps.slice(initial?.stepIndex ?? 0).some(stepNeedsDepth)
-      if (sameSession && (keepForMotion || keepForProgram)) {
-        initial ??= { stepIndex: 0, evidence: [], updateRevision: 0 }
-        initial.depthDemand = continuation.state.depthDemand
-      } else if (liveDepthConsumer && initial?.depthDemand?.consumerId !== continuation.state.depthDemand.consumerId) {
-        releaseDepth({ ...continuation.state }, { ...context, activeTaskSessionId: targetSessionId })
-      }
-    }
-    if (continuation?.state.visionResult) {
-      const sameSession = !continuation.state.observation?.sessionId || continuation.state.observation.sessionId === targetSessionId
-      if (sameSession) {
-        initial ??= { stepIndex: 0, evidence: [], updateRevision: 0 }
-        initial.visionResult ??= continuation.state.visionResult
-        initial.queryId ??= continuation.state.queryId
-      }
-    }
-    if (initial?.identificationRequest) initial.identificationRequest = { ...initial.identificationRequest, stepIndex: initial.stepIndex }
-    if (context.environmentInterpretation) {
-      initial ??= { stepIndex: 0, evidence: [], updateRevision: 0 }
-      initial.instructionRevision = continuation?.state.instructionRevision
-      initial.interpretationFence = context.environmentInterpretation.body
-    }
-    // Recall may have received newer input before a program was admitted.
-    // Preserve it as a new revision in the existing active-task interpreter.
-    if (inputs.userInput) {
-      initial = { stepIndex: 0, evidence: [], updateRevision: 0, ...initial,
-        instructionRevision: (initial?.instructionRevision ?? 0) + 1, userInput: inputs.userInput }
-      delete initial.interpretationError
-    }
-    if (initial) initial.retrySteering = true
-    if (initial) initial.pendingEvents = [...(initial.pendingEvents ?? []),
-      ...((context.executionEvents as ActiveTaskState['pendingEvents']) ?? []).filter(event => event.kind !== 'user_steering')]
-    const loaded = await loadGraphForMode('robot-active-task', context.username)
-    const child = await context.graphExecution!.callGraph(loaded.graph, { ...context, graphExecution: undefined,
-      environmentObservation: undefined, activeProgram: inputs.program,
-      activeTaskDecision: inputs.taskDecision ?? continuation?.decision, activeTaskSessionId: inputs.sessionId ?? continuation?.state.observation?.sessionId ?? context.sessionId,
-      activeTaskInitialState: initial, activeTaskContinuation: undefined, environmentInterpretation: undefined, precomputedEnvironmentPlan: undefined, pendingInstructionTurns: undefined })
-    const result = requireGraphNodeOutput(child, 'environment_active_task_wait').state as ActiveTaskState
-    const frames = (result.capturedFrameIds ?? []).map(id => context.graphExecution!.frame(id))
-      .filter((frame): frame is EnvironmentVisualFrame => Boolean(frame));
-    const resultObservation = result.observation && { ...result.observation,
-      ...(frames.length ? { visual: frames.at(-1), visuals: frames } : {}) };
-    return { finished: result.done === true, completed: result.objectiveComplete === true, result, userInput: result.userInput,
-      planningResult: result.planningRequired && !result.userInput ? {
-        environmentTaskEvidence: result.acquisition
-          ? { kind: 'vision_acquisition', acquisition: result.acquisition }
-          : { kind: 'vision_result', visionResult: result.visionResult,
-            queryId: result.queryId, perception: result.perception, trackingFeedback: result.trackingFeedback,
-            motionId: result.motionId, evidence: result.evidence },
-        activeTaskContinuation: { program: selected, decision: context.graphExecution!.task()?.decision,
-          state: { ...result, planningRequired: undefined } },
-        environmentObservation: resultObservation, environmentObservationCurrent: false,
-      } : null,
-      taskDecision: context.graphExecution!.task()?.decision, observation: result.observation, resultObservation,
-      resultContext: resultObservation ? { environmentObservation: resultObservation, environmentObservationCurrent: false } : {} }
-  },
-})
 
 export const environmentActiveTaskStepNode = defineNode({
   id: 'environment_active_task_step', name: 'Advance Active Task', category: 'environment', version: '2.2.0',

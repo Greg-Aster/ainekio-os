@@ -47,9 +47,9 @@ const {
 } = await import('../api/handlers/environment-bridge.js');
 import type { UnifiedRequest } from '../api/types.js';
 const { buildEnvironmentSelectorEnvelope, validateEnvironmentSelectorOutput } = await import('./task-selection.js');
+const { validEnvironmentJpegDataUrl } = await import('./visual-correlation.js');
 const { environmentActionParserNode } = await import('../nodes/environment/action-parser.node.js');
 const { environmentContextBuilderNode } = await import('../nodes/environment/context-builder.node.js');
-const { environmentImageInputNode } = await import('../nodes/environment/image-input.node.js');
 const { environmentSendActionNode } = await import('../nodes/environment/send-action.node.js');
 const { TextInputNode } = await import('../nodes/input/text-input.node.js');
 const { defineNode, nodeExecutors, nodeRegistry } = await import('../nodes/index.js');
@@ -192,30 +192,19 @@ try {
   recordEnvironmentObservation(withoutImage);
   assert.equal(readEnvironmentBridgeState().sessions['robot-1'].latestObservation?.visual, undefined,
     'A previous picture must not be attached to a new speech observation');
-  const cachedSelection = await environmentImageInputNode.execute({ sessionId: 'robot-1', observationCurrent: true }, {});
-  assert.deepEqual(cachedSelection.frames, [cachedFrame], 'Selected vision can read a frame after text replaced the latest observation');
-  assert.equal(cachedSelection.current, false, 'Cached evidence cannot claim to accompany the triggering observation');
-  assert.equal(cachedSelection.verified, true);
   const cachedContext = await environmentContextBuilderNode.execute({
-    observation: withoutImage, observationCurrent: true, images: cachedSelection.images, frames: cachedSelection.frames,
-    userInstruction: 'What is in the available picture?', routingAnalysis: { needsVision: true },
-  }, {}, {});
-  assert.equal(cachedContext.images.length, 1);
-  assert.equal(cachedContext.currentVisualEvidence, false, 'A current transcript cannot make an earlier frame current evidence');
+    sourceObservation: withoutImage, observationCurrent: true,
+    images: [{ type: 'image_url', image_url: { url: cachedFrame.dataUrl } }], frames: [cachedFrame],
+    userInstruction: 'What is in the available picture?',
+    routingAnalysis: { needsResponse: true, taskContext: [], conversationContext: ['vision'] },
+  }, {}, { purpose: 'conversation' });
   assert.ok(cachedContext.message.includes(cachedFrame.timestamp), 'The model receives the recorded camera time');
   const laterFrame = { ...cachedFrame, id: 'newer-image', timestamp: new Date(Date.parse(cachedFrame.timestamp) + 1000).toISOString(),
     metadata: { actionId: 'previous-capture', robotId: 'robot-1', epoch: 1 } };
   recordEnvironmentObservation({ ...withoutImage, text: undefined, visual: laterFrame });
   recordEnvironmentObservation({ ...withoutImage, text: undefined, visual: cachedFrame });
   recordEnvironmentObservation(withoutImage);
-  const latestSelection = await environmentImageInputNode.execute({ sessionId: 'robot-1', visual: cachedFrame }, {});
-  assert.deepEqual(latestSelection.frames, [laterFrame], 'Late delivery of an older frame cannot replace newer camera evidence');
-  assert.equal(latestSelection.current, false);
-  assert.deepEqual((await environmentImageInputNode.execute({ sessionId: 'different-session' }, {})).frames, []);
-  const requestedCapture = await environmentImageInputNode.execute({ sessionId: 'robot-1',
-    terminalFeedback: { actionId: 'fresh-capture', type: 'completed' }, actionId: 'fresh-capture' }, {});
-  assert.equal(requestedCapture.verified, false, 'An available earlier frame cannot satisfy a requested fresh capture');
-  assert.deepEqual((await environmentImageInputNode.execute({}, {})).frames, [], 'No implicit global-camera lookup');
+  assert.deepEqual(getLatestEnvironmentVisual('robot-1'), laterFrame, 'Late delivery of an older frame cannot replace newer camera evidence');
   for (const [robotId, epoch, gatewayInstance] of [
     ['v1', 1, 'gateway-a'], ['v1', 2, 'gateway-a'], ['v2', 2, 'gateway-a'], ['v2', 2, 'gateway-b'],
   ] as const) {
@@ -1568,36 +1557,16 @@ try {
     // The bridge envelope validator needs JPEG markers, not an optional vendor checkout.
     dataUrl: 'data:image/jpeg;base64,/9j/2gAA/9k=',
   };
-  const malformedImageOutput = await environmentImageInputNode.execute({
-    visual: { ...visual, dataUrl: 'data:image/jpeg;base64,/9j/2Q==' },
-  }, {});
-  assert.deepEqual(malformedImageOutput.images, []);
-  assert.equal(malformedImageOutput.rejectedCount, 1);
+  assert.equal(validEnvironmentJpegDataUrl('data:image/jpeg;base64,/9j/2Q=='), false);
   const maximumJpeg = Buffer.alloc(256 * 1024);
   maximumJpeg.set([0xff, 0xd8, 0xff, 0xda], 0);
   maximumJpeg.set([0xff, 0xd9], maximumJpeg.length - 2);
-  const maximumImageOutput = await environmentImageInputNode.execute({
-    visual: {
-      ...visual,
-      id: 'maximum-camera-frame',
-      dataUrl: `data:image/jpeg;base64,${maximumJpeg.toString('base64')}`,
-    },
-  }, {});
-  assert.equal(maximumImageOutput.images.length, 1);
+  assert.equal(validEnvironmentJpegDataUrl(`data:image/jpeg;base64,${maximumJpeg.toString('base64')}`), true);
   const oversizedJpeg = Buffer.concat([maximumJpeg, Buffer.from([0])]);
-  const oversizedImageOutput = await environmentImageInputNode.execute({
-    visual: {
-      ...visual,
-      id: 'oversized-camera-frame',
-      dataUrl: `data:image/jpeg;base64,${oversizedJpeg.toString('base64')}`,
-    },
-  }, {});
-  assert.deepEqual(oversizedImageOutput.images, []);
-  assert.equal(oversizedImageOutput.rejectedCount, 1);
-  const imageOutput = await environmentImageInputNode.execute({ visual }, {});
-  assert.deepEqual(imageOutput.images, [
-    { type: 'image_url', image_url: { url: visual.dataUrl } },
-  ]);
+  assert.equal(validEnvironmentJpegDataUrl(`data:image/jpeg;base64,${oversizedJpeg.toString('base64')}`), false);
+  const imageOutput = {
+    images: [{ type: 'image_url' as const, image_url: { url: visual.dataUrl } }],
+  };
 
   const captureCycle = {
     cycleId: 'capture-cycle-1',
@@ -1671,7 +1640,7 @@ try {
   assert.equal(parsedSatisfiedCapture.response, 'I see a blue object and several lights.');
 
   const contextOutput = await environmentContextBuilderNode.execute({
-    observation: {
+    sourceObservation: {
       environmentId: 'test',
       adapter: 'test-adapter',
       sessionId: 'robot-1',
@@ -1685,18 +1654,13 @@ try {
     instruction: 'Find the object in front of the robot.',
     images: imageOutput.images,
     routingAnalysis: {
-      needsResponse: false,
-      needsConversationHistory: false,
-      needsMemory: false,
-      needsRobotStatus: false,
-      needsEnvironment: true,
-      needsVision: false,
-      needsAction: true,
+      needsResponse: true,
+      taskContext: [],
+      conversationContext: ['environment'],
     },
-  }, {}, { systemPrompt: 'Use the current instruction, observation, and advertised capabilities.' });
+  }, {}, { purpose: 'conversation', systemPrompt: 'Use the current instruction, observation, and advertised capabilities.' });
   const content = contextOutput.messages.at(-1)?.content;
   assert.equal(typeof content, 'string');
-  assert.deepEqual(contextOutput.images, []);
   assert.doesNotMatch(String(content), /Visual frame/);
   const selectorEnvelope = JSON.parse(String(content)) as {
     currentInstruction: string;
@@ -1715,7 +1679,7 @@ try {
   );
 
   const correlatedImageContext = await environmentContextBuilderNode.execute({
-    observation: {
+    sourceObservation: {
       environmentId: 'test',
       adapter: 'test-adapter',
       sessionId: 'robot-1',
@@ -1730,16 +1694,11 @@ try {
     images: imageOutput.images,
     routingAnalysis: {
       needsResponse: true,
-      needsConversationHistory: false,
-      needsMemory: false,
-      needsRobotStatus: false,
-      needsEnvironment: true,
-      needsVision: true,
-      needsAction: true,
+      taskContext: [],
+      conversationContext: ['environment', 'vision'],
     },
-  }, {}, {});
+  }, {}, { purpose: 'conversation' });
   assert.equal(Array.isArray(correlatedImageContext.messages.at(-1)?.content), true);
-  assert.equal(correlatedImageContext.images.length, 1);
   assert.match(
     String(correlatedImageContext.message),
     /Take another picture and explain the colors across the whole scene/,
@@ -1747,7 +1706,7 @@ try {
   assert.doesNotMatch(String(correlatedImageContext.message), /Describe what the robot sees/);
 
   const generalQuestionContext = await environmentContextBuilderNode.execute({
-    observation: {
+    sourceObservation: {
       environmentId: 'test',
       adapter: 'test-adapter',
       sessionId: 'robot-1',
@@ -1760,16 +1719,11 @@ try {
     images: imageOutput.images,
     routingAnalysis: {
       needsResponse: true,
-      needsConversationHistory: false,
-      needsMemory: false,
-      needsRobotStatus: false,
-      needsEnvironment: false,
-      needsVision: false,
-      needsAction: false,
+      taskContext: [],
+      conversationContext: [],
     },
-  }, {}, {});
+  }, {}, { purpose: 'conversation' });
   assert.equal(typeof generalQuestionContext.messages.at(-1)?.content, 'string');
-  assert.deepEqual(generalQuestionContext.images, []);
   assert.doesNotMatch(String(generalQuestionContext.message), /Visual frame/);
 
   await test('hardens bridge state permissions, rejects prototype-pollution keys, prunes replaced/stale sessions, cleans failed depthDemand, and validates numeric controls', async () => {

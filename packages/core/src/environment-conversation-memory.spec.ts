@@ -210,6 +210,7 @@ const memorySelectorEnvelope = JSON.parse(String(context.messages.at(-1)?.conten
   currentInstruction: string;
   currentEnvironment: { capabilities: { actions: string[] } };
   memories: Array<string | { content?: string }>;
+  recentConversation: Array<{ role: string; content: string }>;
 };
 assert.equal(memorySelectorEnvelope.currentInstruction, 'What is my name?');
 assert.deepEqual(memorySelectorEnvelope.currentEnvironment.capabilities.actions, ['requestMotion']);
@@ -220,11 +221,7 @@ assert.equal(
   1,
   'Each selected memory enters the memory section exactly once',
 );
-assert.deepEqual(context.context.contextSelection, {
-  recentHistory: true,
-  recentHistoryCount: 2,
-  semanticMemory: true,
-});
+assert.equal(memorySelectorEnvelope.recentConversation.length, 2);
 
 const unifiedInnerDialogue = Array.from({ length: 10 }, (_, index) => ({
   role: 'system',
@@ -272,12 +269,6 @@ const selfContainedEnv = JSON.parse(String(selfContainedMessages.at(-1)?.content
 assert.deepEqual(selfContainedEnv.state, {}, 'Unselected environment omits mutable body/room state while keeping capability catalog');
 assert.deepEqual(selfContainedEnv.visualFrames, []);
 assert.deepEqual(selfContainedEnv.feedback, []);
-assert.deepEqual(selfContainedContext.context.contextAdmission, {
-  environment: true,
-  vision: false,
-  actionContracts: false,
-  selector: true,
-});
 
 const followUpInstruction = 'What did you mean by that?';
 const followUpContext = await environmentContextBuilderNode.execute({
@@ -353,12 +344,6 @@ const currentStateContext = await environmentContextBuilderNode.execute({
 
 assert.match(String(currentStateContext.message), /batteryPercent/);
 assert.match(String(currentStateContext.messages[0]?.content), /EXECUTION GROUNDING CONTRACT/);
-assert.deepEqual(currentStateContext.context.contextAdmission, {
-  environment: true,
-  vision: false,
-  actionContracts: true,
-  selector: true,
-});
 
 const emptyCapture = await MemoryCaptureNode.execute({
   entries: [],

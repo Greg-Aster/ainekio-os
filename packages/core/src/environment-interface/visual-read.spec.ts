@@ -19,7 +19,6 @@ const { dispatchEnvironmentVisualReads, recordEnvironmentVisualReadResult, relea
   recordEnvironmentObservation, reconcileEnvironmentDepthDemands, getActiveEnvironmentDepthConsumer,
   suspendStationaryEnvironmentDepthDemand,
   prepareEnvironmentCommand, enqueueConnectedEnvironmentStops, dispatchEnvironmentActions, recordEnvironmentActionResult } = await import('./store.js');
-const { environmentImageInputNode } = await import('../nodes/environment/image-input.node.js');
 const { defineNode, nodeRegistry, nodeExecutors, nodeSchemas, extractSchema } = await import('../nodes/index.js');
 const { runDurableGraph, withGraphWork } = await import('../durable-execution/runtime.js');
 const { ExecutionEngine } = await import('../queue/execution-engine.js');
@@ -59,26 +58,65 @@ const visualReadFixtureNode = defineNode({
     return { work: { effectId: work.effectId } };
   },
 });
+const { workResultWaitNode } = await import('../nodes/utility/work-result-wait.node.js');
+const visualReadJoinFixtureId = 'test_visual_read_join_fixture';
+const visualReadJoinFixtureNode = defineNode({
+  id: visualReadJoinFixtureId,
+  name: 'Test Visual Read Join Fixture',
+  category: 'environment',
+  inputs: workResultWaitNode.inputs,
+  outputs: [{ name: 'visual', type: 'object', optional: true }],
+  properties: {},
+  description: 'Test-only fixture node that joins durable environment.visual-read receipts.',
+  async execute(inputs, context) {
+    const joined = await workResultWaitNode.execute(inputs, context, {});
+    const receipt = joined.result.result;
+    if (receipt.state !== 'completed') {
+      throw new Error(receipt.error?.message ?? `Environment visual read ${receipt.state}`);
+    }
+    return { visual: receipt.result?.visual ?? null };
+  },
+});
 nodeRegistry.set(visualReadFixtureId, visualReadFixtureNode);
 nodeExecutors.set(visualReadFixtureId, visualReadFixtureNode.execute);
 nodeSchemas.set(visualReadFixtureId, extractSchema(visualReadFixtureNode));
-after(() => {
-  nodeRegistry.delete(visualReadFixtureId);
-  nodeExecutors.delete(visualReadFixtureId);
-  nodeSchemas.delete(visualReadFixtureId);
-  eventBus.disconnect();
-  fs.rmSync(root, { recursive: true, force: true });
-});
-const graph = validateSvelteFlowGraph({ name: 'Selected camera read', version: '1.0', format: 'svelte-flow',
+nodeRegistry.set(visualReadJoinFixtureId, visualReadJoinFixtureNode);
+nodeExecutors.set(visualReadJoinFixtureId, visualReadJoinFixtureNode.execute);
+nodeSchemas.set(visualReadJoinFixtureId, extractSchema(visualReadJoinFixtureNode));
+const graph = validateSvelteFlowGraph({
+  name: 'Selected camera read',
+  version: '1.0',
+  format: 'svelte-flow',
   scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 5 },
   nodes: [
     { id: 'session', type: 'inputNode', position: { x: 0, y: 0 }, data: { label: 'Session', nodeType: 'text_input', properties: { inputKey: '', message: sessionId } } },
     { id: 'read', type: 'environmentNode', position: { x: 1, y: 0 }, data: { label: 'Read', nodeType: visualReadFixtureId, properties: {} } },
-    { id: 'select', type: 'environmentNode', position: { x: 2, y: 0 }, data: { label: 'Select', nodeType: 'environment_image_input', properties: {} } },
-  ], edges: [
+    { id: 'select', type: 'environmentNode', position: { x: 2, y: 0 }, data: { label: 'Select', nodeType: visualReadJoinFixtureId, properties: {} } },
+  ],
+  edges: [
     { id: 'session-read', source: 'session', sourceHandle: 'text', target: 'read', targetHandle: 'sessionId' },
     { id: 'read-select', source: 'read', sourceHandle: 'work', target: 'select', targetHandle: 'work' },
-  ] });
+  ],
+});
+async function run(executionId?: string) {
+  const work = manager.enqueue({ type: 'generic', handler: 'graph.resume', source: 'user', username, input: { id: randomUUID() } });
+  assert.ok(manager.claim(work.id));
+  const result = await withGraphWork(work, id => manager.attachExecution(work.id, id), () => runDurableGraph({
+    graph, executionId,
+    context: { username, requestId: randomUUID(), environment: 'server' },
+  }), async input => manager.enqueue(input));
+  manager.complete(work.id, result.status !== 'failed', { status: result.status });
+  return result;
+}
+after(() => {
+  for (const id of [visualReadFixtureId, visualReadJoinFixtureId]) {
+    nodeRegistry.delete(id);
+    nodeExecutors.delete(id);
+    nodeSchemas.delete(id);
+  }
+  eventBus.disconnect();
+  fs.rmSync(root, { recursive: true, force: true });
+});
 
 function connect(onAction: () => void = () => {}) {
   writeEnvironmentBridgeState({ enabled: true, updatedAt: new Date().toISOString(), sessions: {}, feedback: [] });
@@ -127,132 +165,6 @@ test('depth registration survives observations and reconnect, and cancellation r
     assert.deepEqual(readEnvironmentBridgeState().sessions[sessionId].depthDemands, {});
     assert.deepEqual(dispatchEnvironmentVisualReads(sessionId, 'connection-two'), []);
   } finally { store.close(); disconnect(); }
-});
-
-async function run(executionId?: string) {
-  const work = manager.enqueue({ type: 'generic', handler: 'graph.resume', source: 'user', username, input: { id: randomUUID() } });
-  assert.ok(manager.claim(work.id));
-  const result = await withGraphWork(work, id => manager.attachExecution(work.id, id), () => runDurableGraph({ graph, executionId,
-    context: { username, requestId: randomUUID(), environment: 'server' } }), async input => manager.enqueue(input));
-  manager.complete(work.id, result.status !== 'failed', { status: result.status });
-  return result;
-}
-
-test('selected vision reads stream cache across actual durable dispatch and continuation without a body command', async () => {
-  const disconnect = connect();
-  try {
-    const started = await run();
-    assert.equal(started.status, 'waiting', started.error?.stack);
-    const requests = dispatchEnvironmentVisualReads(sessionId);
-    assert.equal(requests.length, 1);
-    const request = requests[0];
-    const work = manager.getTask(String(request.requestId))!;
-    assert.equal(work.bodyLease, undefined);
-    assert.equal(work.type, 'generic');
-    recordEnvironmentVisualReadResult({ ...request, type: 'environment.visual.result', visual });
-    await new Promise(resolve => setImmediate(resolve));
-    const receiptStore = openExecutionStore(username);
-    try { assert.equal(receiptStore.events(started.executionId!).filter(event => event.kind === 'work_result').length, 1); }
-    finally { receiptStore.close(); }
-    const completed = await run(started.executionId);
-    assert.equal(completed.status, 'completed', completed.error?.stack);
-    assert.deepEqual(completed.nodes.get('select')?.outputs?.frames, [visual]);
-    assert.equal(manager.getAllTasks().some(task => task.type === 'environment_command'), false);
-    assert.deepEqual(dispatchEnvironmentVisualReads(sessionId), [], 'Resuming cannot issue a second camera read');
-    const store = openExecutionStore(username);
-    try { assert.equal(store.events(started.executionId!).filter(event => event.kind === 'work_result').length, 1); }
-    finally { store.close(); }
-  } finally { disconnect(); }
-});
-
-test('camera read wait drains preceding execution events in one pass and hands off cleanly to child callGraph', async () => {
-  const childGraph = validateSvelteFlowGraph({ name: 'Child delivery', version: '1.0', format: 'svelte-flow',
-    scheduler: { version: 1, activation: 'demand', skippedState: 'explicit', sideEffectOrder: 'serial-topological', maxLoopIterations: 5 },
-    nodes: [{ id: 'echo', type: 'inputNode', position: { x: 0, y: 0 }, data: { label: 'Echo', nodeType: 'text_input', properties: { inputKey: 'summary', message: '' } } }],
-    edges: [] });
-  const deliverId = 'visual_read_child_delivery_fixture';
-  const deliverNode = {
-    ...environmentImageInputNode,
-    id: deliverId, name: 'Deliver Fixture', description: 'Fixture',
-    inputs: [{ name: 'frames', type: 'array' as const, optional: false }],
-    outputs: [{ name: 'summary', type: 'string' as const }],
-    properties: {}, propertySchemas: {},
-    execute: async (inputs: Record<string, any>, context: Record<string, any>) => {
-      const child = await context.graphExecution.callGraph(childGraph, {
-        username: context.username, requestId: context.requestId, environment: 'server',
-        summary: `frames:${Array.isArray(inputs.frames) ? inputs.frames.length : 0}`,
-      });
-      return { summary: child.nodes.get('echo')?.outputs?.text };
-    },
-  };
-  nodeRegistry.set(deliverId, deliverNode as any);
-  nodeExecutors.set(deliverId, deliverNode.execute as any);
-  nodeSchemas.set(deliverId, extractSchema(deliverNode as any));
-  const graphWithChild = validateSvelteFlowGraph({
-    ...graph,
-    nodes: [...graph.nodes, { id: 'deliver', type: 'environmentNode', position: { x: 3, y: 0 }, data: { label: 'Deliver', nodeType: deliverId, properties: {} } }],
-    edges: [...graph.edges, { id: 'select-deliver', source: 'select', sourceHandle: 'frames', target: 'deliver', targetHandle: 'frames' }],
-  });
-  const runWithChild = async (executionId?: string, eventHandler?: (event: any) => void) => {
-    const work = manager.enqueue({ type: 'generic', handler: 'graph.resume', source: 'user', username, input: { id: randomUUID() } });
-    assert.ok(manager.claim(work.id));
-    const result = await withGraphWork(work, id => manager.attachExecution(work.id, id), () => runDurableGraph({
-      graph: graphWithChild, executionId, eventHandler,
-      context: { username, requestId: randomUUID(), environment: 'server' },
-    }), async input => manager.enqueue(input));
-    manager.complete(work.id, result.status !== 'failed', { status: result.status });
-    return result;
-  };
-  const disconnect = connect();
-  try {
-    const started = await runWithChild();
-    assert.equal(started.status, 'waiting', started.error?.stack);
-    const [request] = dispatchEnvironmentVisualReads(sessionId);
-    assert.ok(request);
-    const appendFeedback = (start: number, count: number) => {
-      const store = openExecutionStore(username);
-      try {
-        for (let i = start; i < start + count; i++) {
-          store.appendEvent(started.executionId!, {
-            eventId: `preceding-feedback-${i}`,
-            kind: 'physical_result',
-            actionId: `thinking-${i}`,
-            payload: { feedback: { id: `fb-${i}`, actionId: `thinking-${i}`, type: 'completed', timestamp: new Date().toISOString() } },
-          });
-        }
-      } finally { store.close(); }
-    };
-    appendFeedback(0, 2);
-    const stillWaiting = await runWithChild(started.executionId);
-    assert.equal(stillWaiting.status, 'waiting', 'Unrelated events before the camera receipt must leave the read waiting');
-    appendFeedback(2, 2);
-    recordEnvironmentVisualReadResult({ ...request, type: 'environment.visual.result', visual });
-    await new Promise(resolve => setImmediate(resolve));
-    const events: string[] = [];
-    const completed = await runWithChild(started.executionId, event => {
-      if (event.nodeId === 'select') events.push(event.type);
-    });
-    assert.equal(completed.status, 'completed', completed.error?.stack);
-    assert.deepEqual(completed.nodes.get('select')?.outputs?.frames, [visual]);
-    assert.equal(completed.nodes.get('deliver')?.outputs?.summary, 'frames:1');
-    assert.deepEqual(events, ['node_start', 'node_complete'], 'Select node must drain queued events in a single pass without replay');
-  } finally {
-    nodeRegistry.delete(deliverId);
-    nodeExecutors.delete(deliverId);
-    nodeSchemas.delete(deliverId);
-    disconnect();
-  }
-});
-
-test('absent current frame and failed read cannot silently use a supplied old snapshot', async () => {
-  const context = (result: object) => ({ graphExecution: { pendingEvents: () => [], events: () => [{
-    eventId: 'receipt', kind: 'work_result', payload: { effectId: 'read', result },
-  }], recordFrames: () => {} } });
-  const inputs = { work: { effectId: 'read' }, visual };
-  const absent = await environmentImageInputNode.execute(inputs, context({ state: 'completed', result: { visual: null } }) as any, {});
-  assert.deepEqual(absent.frames, []);
-  await assert.rejects(environmentImageInputNode.execute(inputs,
-    context({ state: 'failed', error: { message: 'Bridge disconnected' } }) as any, {}), /Bridge disconnected/);
 });
 
 test('disconnect completes outstanding reads and absent bridge reports a failed read', () => {
@@ -560,10 +472,10 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
     );
 
     const ctxInputId = 'visual_read_tool_ctx_fixture';
-    const ctxInputNode = {
-      ...environmentImageInputNode,
+    const ctxInputNode = defineNode({
       id: ctxInputId,
       name: 'Ctx Input Fixture',
+      category: 'environment',
       description: 'Fixture',
       inputs: [],
       outputs: [
@@ -578,7 +490,7 @@ test('compactRobotBaseline projects live perception + face identity, and embodie
         toolCalls: context.toolCalls,
         observation: context.observationInput,
       }),
-    };
+    });
     nodeRegistry.set(ctxInputId, ctxInputNode as any);
     nodeExecutors.set(ctxInputId, ctxInputNode.execute as any);
     nodeSchemas.set(ctxInputId, extractSchema(ctxInputNode as any));

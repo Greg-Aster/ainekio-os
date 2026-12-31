@@ -82,15 +82,10 @@ export * from './curiosity-questions';
 export * from './audit';
 export {
   buildEnvironmentSelectorEnvelope,
-  buildEnvironmentSelectorSystemPrompt,
   validateEnvironmentSelectorOutput,
 } from './environment-interface/task-selection.js';
 export type {
-  EnvironmentActionPurpose,
   EnvironmentModelOutput,
-  EnvironmentSelectorEnvelopeInput,
-  EnvironmentSelectorSystemInput,
-  EnvironmentSelectorValidationResult,
 } from './environment-interface/task-selection.js';
 export * from './ollama';
 export * from './ollama-lora';
@@ -469,9 +464,6 @@ export {
   projectObservationToSalienceBodyFields,
   extractCompactTurnSignals,
   scoreRollingNoveltyAndRumination,
-  loadSessionTimelineFromProfile,
-  runSalienceReplay,
-  defaultSaliencePolicyEvaluator,
   evaluateLiveSalienceGovernor,
   resetLiveSalienceGovernorState,
   type AutonomyGovernorEvaluation,
@@ -479,10 +471,6 @@ export {
   type SalienceDecisionTrace,
   type SalienceObservationVector,
   type SalienceTickInput,
-  type SalienceReplayTimeline,
-  type SalienceReplayReport,
-  type SalienceReplayOpportunity,
-  type SalienceOpportunitySummary,
 } from './active-operator/index.js';
 
 // Generation 5 Continuous Subconscious Neural Governor (`SubconsciousCore`)

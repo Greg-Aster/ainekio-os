@@ -228,24 +228,9 @@ test('Active Operator receives the registered coding operation and unresolved is
   const pending = issue('operator-visible');
   const result = await robotAutonomyTaskCatalogNode.execute!({}, { username }, { taskIds: ['system-code-review'], includeActivityHistory: false });
   assert.equal(result.tasks[0]?.id, 'system-code-review');
-  assert.ok(result.activationState.systemIssues.some((item: any) => item.id === pending.id));
-  const { nodeRegistry } = await import('../nodes/index.js');
-  const contextNode = nodeRegistry.get('robot_autonomy_controller_context')!;
-  const selection = await contextNode.execute!({ activationState: result.activationState }, { username }, { contextPurpose: 'selection' });
-  const parsedSelection = JSON.parse(selection.request);
-  assert.equal(parsedSelection.systemIssues.count, result.activationState.systemIssues.length);
-  assert.equal(parsedSelection.systemIssues.highestPriority, result.activationState.systemIssues[0]?.priority ?? null);
-  assert.equal(selection.request.includes(pending.id), false);
-  const assessment = await contextNode.execute!(
-    { activationState: result.activationState, instruction: 'Assess operations.', fullInstruction: 'Assess operations.' },
-    { username },
-    { contextPurpose: 'assessment' },
-  );
-  const envelope = JSON.parse(assessment.messages[1].content);
-  const projected = envelope.activeOperator.systemIssues.find((item: any) => item.id === pending.id);
+  const projected = result.activationState.systemIssues.find((item: any) => item.id === pending.id);
   assert.ok(projected);
   assert.deepEqual(projected.errorEvidence, pending.errorEvidence);
-  assert.equal('history' in projected, false);
 });
 
 test('the terminal receives explicit array field types and its multi-issue report retains every outcome', async () => {

@@ -34,7 +34,7 @@ test('workflow projection follows saved roles and changes without editing the gr
   const graph = { nodes: [
     { id: 'intent', data: { label: 'Intent', nodeType: 'orchestrator_llm', properties: { role: 'orchestrator' } } },
     { id: 'task', data: { label: 'Task', nodeType: 'model_router', properties: { role: 'environmentActionSelector' } } },
-    { id: 'conversation', data: { label: 'Conversation', nodeType: 'environment_conversation', properties: { role: 'persona' } } },
+    { id: 'conversation', data: { label: 'Conversation', nodeType: 'model_router', properties: { role: 'persona' } } },
     { id: 'context', data: { label: 'Context', nodeType: 'environment_context_builder', properties: {} } },
   ], edges: [] } as unknown as SvelteFlowGraph
   const assignments: Record<string, string> = { orchestrator: 'trained.intent', environmentActionSelector: 'trained.task', persona: 'main-9b' }

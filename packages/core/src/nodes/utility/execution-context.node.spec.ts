@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ExecutionEvent } from '../../durable-execution/types.js'
 import { executionEventContext, filterExecutionLoopChurn } from '../../durable-execution/execution-context-helpers.js'
-import { environmentImageInputNode } from '../environment/image-input.node.js'
 import { environmentContextBuilderNode } from '../environment/context-builder.node.js'
 
 const frame = {
@@ -92,7 +91,10 @@ test('nested specialist graph returns preserve frame provenance and all non-imag
 
 test('execution context never embeds image bytes in text and selected vision still attaches the original image', async () => {
   const context = { events: executionEventContext([receipt(frame)]) }
-  const selected = await environmentImageInputNode.execute({ visual: frame }, {}, {})
+  const selected = {
+    images: [{ type: 'image_url', image_url: { url: frame.dataUrl } }],
+    frames: [frame],
+  }
   for (const visionSelected of [false, true]) {
     const result = await environmentContextBuilderNode.execute({
       instruction: 'Describe the current situation.', userInstruction: 'Describe the current situation.',
