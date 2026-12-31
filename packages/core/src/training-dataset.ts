@@ -7,7 +7,7 @@ import { buildPersonaSummary } from './persona-summary.js'
 import { episodicSourceHash, matchesEpisodicSourceHash, scanEpisodicMemoryRecords, type EpisodicEvent } from './memory.js'
 import {
   COMPANION_INNER_LIFE_MEMORY_TYPES, CURATOR_POLICY_VERSION, detectPersonalizationHygieneRejection,
-  isToolExecutingOrNonHumanEmbodiedRecord, isTrainingCuratedMemory, isUnpromptedAutonomousConversation,
+  isToolExecutingOrNonHumanEmbodiedRecord, isTrainingCuratedMemory,
   resolveCuratorMemoryType, type CuratedMemory,
 } from './nodes/curator/contracts.js'
 import { scanCuratedMemories, sourceCurationStatus } from './nodes/curator/curated-store.js'
@@ -24,10 +24,15 @@ function isHarnessIdentityField(value: unknown): boolean {
   return normalized.length > 0 && HARNESS_ACTORS.has(normalized)
 }
 
+function isRecordRoleUser(meta: unknown): boolean {
+  return Boolean(meta && typeof meta === 'object' && !Array.isArray(meta) && (meta as Record<string, unknown>).role === 'user')
+}
+
 /**
  * Provenance and structural validator rejecting test-harness fixtures,
- * async/non-human/tool-executing embodied turns, operational controller status
- * logs, and structurally invalid standalone synthetic prompts from Persona SFT exports.
+ * operational controller/system telemetry, raw reasoning/HTML/JSON-dump/refusal
+ * artifacts, failed/aborted/unverified tool executions, and invalid standalone
+ * synthetic prompts while admitting clean verified embodied companion turns.
  * Semantic prose review belongs solely to `curator-llm.node.ts`.
  */
 export function isContaminatedPersonalizationRecord(
@@ -46,28 +51,27 @@ export function isContaminatedPersonalizationRecord(
       if (!source) continue
       if (Array.isArray(source.tags) && source.tags.some(tag => typeof tag === 'string' && HARNESS_TAGS.has(tag.trim().toLowerCase()))) return true
       const meta = source.metadata
+      const isUserPromptSource = source.type === 'conversation' && !source.response && isRecordRoleUser(meta)
       if (detectPersonalizationHygieneRejection({
-        text: source.content, assistantResponse: source.response ?? source.content,
-        userMessage: source.response ? source.content : undefined, memoryType: resolveCuratorMemoryType(source),
-        tags: source.tags, metadata: meta && typeof meta === 'object' ? (meta as Record<string, unknown>) : null,
+        text: isUserPromptSource ? '' : source.content,
+        assistantResponse: isUserPromptSource ? '' : (source.response ?? source.content),
+        userMessage: isUserPromptSource ? source.content : (source.response ? source.content : undefined),
+        memoryType: resolveCuratorMemoryType(source),
+        tags: source.tags,
+        metadata: meta && typeof meta === 'object' ? (meta as Record<string, unknown>) : null,
       })) return true
-      if (meta && typeof meta === 'object') {
-        if (
+      if (
+        meta && typeof meta === 'object'
+        && (
           meta.testHarness === true
           || meta.syntheticTest === true
-          || String(meta.idempotencyKey ?? '').startsWith('big-brother-tools:')
           || isHarnessIdentityField(meta.senderName)
           || isHarnessIdentityField(meta.actor)
           || isHarnessIdentityField(meta.source)
-        ) {
-          return true
-        }
-        if (record.memoryType === 'conversation' && (
-          isOperationalStatusInnerEntry(meta as Record<string, unknown>, source.content)
-          || (record.provenance?.kind === 'synthetic-exchange' && isUnpromptedAutonomousConversation(source))
-        )) {
-          return true
-        }
+          || (record.memoryType === 'conversation' && Boolean(source.response) && isOperationalStatusInnerEntry(meta as Record<string, unknown>, source.content))
+        )
+      ) {
+        return true
       }
     }
   }

@@ -403,7 +403,7 @@ test('inspectTrainingDataset excludes superseded mid-loop progressUpdate pairs o
   assert.equal(afterRecurate.records[0]!.assistantResponse, 'The proving lab desk is clear.')
 })
 
-test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-human Environment Mode turns while keeping tool-free human dialogue and reflections', () => {
+test('Persona SFT admits clean receipt-verified Environment Mode human, autonomy, and body_event companion turns while excluding failed/aborted/unverified executions, raw tool JSON dumps, and legacy flattened turns', () => {
   const settings = parseTrainingDataSettings({
     objective: 'assistant-continuation',
     objectivesByMode: { environment: 'assistant-continuation', dual: 'assistant-continuation' },
@@ -442,19 +442,19 @@ test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-hu
         },
       },
     },
-    // 2) Tool-executing human Environment Mode turn -> EXCLUDE (prevents tool-free SFT <tool_call> suppression)
+    // 2) Clean receipt-verified tool-executing human Environment Mode turn -> KEEP
     {
       id: 'tool-exec-u',
       type: 'conversation',
       timestamp: '2026-12-20T18:05:00.000Z',
-      content: 'Please wander around pretending you are a cat.',
+      content: 'Step closer to the workbench and keep me company.',
       metadata: { role: 'user', origin: 'human', sessionId: 's-tool', cognitiveMode: 'environment', idempotencyKey: 'tool-1:user' },
     },
     {
       id: 'tool-exec-a',
       type: 'conversation',
       timestamp: '2026-12-20T18:05:04.000Z',
-      content: 'Meow! Prowling across the floor now.',
+      content: 'Settled right beside your workbench — the soldering mat looks busy tonight.',
       metadata: {
         role: 'assistant',
         origin: 'human',
@@ -463,18 +463,81 @@ test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-hu
         cognitiveMode: 'environment',
         embodiedTurn: {
           origin: 'human',
-          objectiveStatus: 'done',
+          objectiveStatus: 'completed',
           stepCount: 2,
           hadPhysicalActionReceipt: true,
           hadVisualFrameReceipt: false,
           toolsExecuted: [
             { step: 1, tool: 'move_body', ok: true, actionKind: 'forward', receiptState: 'completed' },
-            { step: 1, tool: 'speak_aloud', ok: true, speakMode: 'conversation' },
+            { step: 2, tool: 'speak_aloud', ok: true, speakMode: 'conversation' },
           ],
         },
       },
     },
-    // 3) Legacy flattened multi-step \n\n pre/post-action narration -> EXCLUDE
+    // 3) Clean body_event companion turn -> KEEP
+    {
+      id: 'body-event-u',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:08:00.000Z',
+      content: '[Physical body event: rapid_movement]',
+      metadata: { role: 'user', origin: 'body_event', sessionId: 's-body', cognitiveMode: 'environment', idempotencyKey: 'body-1:user' },
+    },
+    {
+      id: 'body-event-a',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:08:02.000Z',
+      content: 'That was a sudden lift — steady on all four paws again.',
+      metadata: {
+        role: 'assistant',
+        origin: 'body_event',
+        inReplyTo: 'body-1:user',
+        sessionId: 's-body',
+        cognitiveMode: 'environment',
+        embodiedTurn: {
+          origin: 'body_event',
+          objectiveStatus: 'completed',
+          stepCount: 1,
+          hadPhysicalActionReceipt: true,
+          hadVisualFrameReceipt: false,
+          toolsExecuted: [
+            { tool: 'control_posture_or_expression', mode: 'posture', status: 'completed' },
+          ],
+        },
+      },
+    },
+    // 4) Clean autonomy companion observation turn -> KEEP
+    {
+      id: 'autonomy-u',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:09:00.000Z',
+      content: 'Autonomous state snapshot (human: Greg visible at 6.0deg / 1.5m; body: stance=stand).',
+      metadata: { role: 'user', origin: 'autonomy', sessionId: 's-auto', cognitiveMode: 'environment', idempotencyKey: 'auto-1:user' },
+    },
+    {
+      id: 'autonomy-a',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:09:03.000Z',
+      content: 'I see you focused at the bench — I will rest quietly here and keep watch.',
+      metadata: {
+        role: 'assistant',
+        origin: 'autonomy',
+        source: 'autonomy',
+        inReplyTo: 'auto-1:user',
+        sessionId: 's-auto',
+        cognitiveMode: 'environment',
+        embodiedTurn: {
+          origin: 'autonomy',
+          objectiveStatus: 'completed',
+          stepCount: 1,
+          hadPhysicalActionReceipt: false,
+          hadVisualFrameReceipt: true,
+          toolsExecuted: [
+            { tool: 'sense_environment', mode: 'inspect_frame', status: 'ok' },
+          ],
+        },
+      },
+    },
+    // 5) Legacy flattened multi-step \n\n pre/post-action narration without embodiedTurn -> EXCLUDE
     {
       id: 'flattened-u',
       type: 'conversation',
@@ -489,22 +552,85 @@ test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-hu
       content: 'Standing up to take a look now.\n\nI am upright and the desk in front of me is clear.',
       metadata: { role: 'assistant', origin: 'human', inReplyTo: 'flat-1:user', sessionId: 's-flat', cognitiveMode: 'environment' },
     },
-    // 4) Non-human origin ('autonomy' / 'body_event') paired or curated exchange -> EXCLUDE
+    // 6) Failed / stalled tool execution -> EXCLUDE
     {
-      id: 'nonhuman-u',
+      id: 'failed-tool-u',
       type: 'conversation',
-      timestamp: '2026-12-20T18:15:00.000Z',
-      content: '[Physical body event: rapid_movement]',
-      metadata: { role: 'user', origin: 'body_event', sessionId: 's-body', cognitiveMode: 'environment', idempotencyKey: 'body-1:user' },
+      timestamp: '2026-12-20T18:12:00.000Z',
+      content: 'Walk over to the hallway.',
+      metadata: { role: 'user', origin: 'human', sessionId: 's-fail', cognitiveMode: 'environment', idempotencyKey: 'fail-1:user' },
     },
     {
-      id: 'nonhuman-a',
+      id: 'failed-tool-a',
       type: 'conversation',
-      timestamp: '2026-12-20T18:15:02.000Z',
-      content: 'That was a sudden spin!',
-      metadata: { role: 'assistant', origin: 'body_event', inReplyTo: 'body-1:user', sessionId: 's-body', cognitiveMode: 'environment' },
+      timestamp: '2026-12-20T18:12:04.000Z',
+      content: 'I walked all the way into the hallway.',
+      metadata: {
+        role: 'assistant',
+        origin: 'human',
+        inReplyTo: 'fail-1:user',
+        sessionId: 's-fail',
+        cognitiveMode: 'environment',
+        objectiveStatus: 'failed',
+        embodiedTurn: {
+          origin: 'human',
+          objectiveStatus: 'failed',
+          stepCount: 1,
+          hadPhysicalActionReceipt: false,
+          hadVisualFrameReceipt: false,
+          toolsExecuted: [
+            { tool: 'move_body', mode: 'walk', status: 'obstacle_blocked' },
+          ],
+        },
+      },
     },
-    // 5) Multi-paragraph reflection synthesis -> KEEP (multi-paragraph prose is valid outside embodied conversation turns)
+    // 7) Unverified physical claim (move_body without hadPhysicalActionReceipt) -> EXCLUDE
+    {
+      id: 'unverified-phys-u',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:14:00.000Z',
+      content: 'Turn left toward the doorway.',
+      metadata: { role: 'user', origin: 'human', sessionId: 's-unver', cognitiveMode: 'environment', idempotencyKey: 'unver-1:user' },
+    },
+    {
+      id: 'unverified-phys-a',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:14:03.000Z',
+      content: 'Turned left to face the doorway.',
+      metadata: {
+        role: 'assistant',
+        origin: 'human',
+        inReplyTo: 'unver-1:user',
+        sessionId: 's-unver',
+        cognitiveMode: 'environment',
+        embodiedTurn: {
+          origin: 'human',
+          objectiveStatus: 'completed',
+          stepCount: 1,
+          hadPhysicalActionReceipt: false,
+          hadVisualFrameReceipt: false,
+          toolsExecuted: [
+            { tool: 'move_body', mode: 'relative_turn', status: 'ok' },
+          ],
+        },
+      },
+    },
+    // 8) Raw tool-result JSON dump leaked into assistant reply -> EXCLUDE
+    {
+      id: 'raw-json-u',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:16:00.000Z',
+      content: 'What is in front of you?',
+      metadata: { role: 'user', origin: 'human', sessionId: 's-json', cognitiveMode: 'environment', idempotencyKey: 'json-1:user' },
+    },
+    {
+      id: 'raw-json-a',
+      type: 'conversation',
+      timestamp: '2026-12-20T18:16:02.000Z',
+      content: '{"status":"completed","action_id":"act-42","visible_hits":[{"label":"desk"}]}',
+      metadata: { role: 'assistant', origin: 'human', inReplyTo: 'json-1:user', sessionId: 's-json', cognitiveMode: 'environment' },
+    },
+    // 9) Multi-paragraph reflection synthesis -> KEEP (multi-paragraph prose is valid outside embodied conversation turns)
     {
       id: 'reflection-1',
       type: 'reflection',
@@ -528,10 +654,14 @@ test('Persona SFT excludes tool-executing, multi-paragraph flattened, and non-hu
   const kept = [...selected.train, ...selected.evaluation]
   const keptResponses = kept.map(row => row.messages.at(-1)?.content)
 
-  assert.equal(kept.length, 2)
+  assert.equal(kept.length, 5)
   assert.ok(keptResponses.includes('Rested and glad to hear your voice, Greg.\n\nThe evening feels calm and unhurried.'))
+  assert.ok(keptResponses.includes('Settled right beside your workbench — the soldering mat looks busy tonight.'))
+  assert.ok(keptResponses.includes('That was a sudden lift — steady on all four paws again.'))
+  assert.ok(keptResponses.includes('I see you focused at the bench — I will rest quietly here and keep watch.'))
   assert.ok(keptResponses.includes('Quiet evening in the workshop.\n\nListening before moving keeps our rhythm natural.'))
   assert.equal(selected.excluded['contaminated-harness-or-meta'], 3)
+  assert.equal(selected.excluded.rejected, 1)
 })
 
 test('Stage-3/4 graduatedPersonaStage admits inner_dialogue, curiosity_question, daydream, and dual+environment conversations while blocking operational/HTML/refusal artifacts', () => {

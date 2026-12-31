@@ -207,20 +207,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 export const COMPANION_INNER_LIFE_MEMORY_TYPES: ReadonlySet<string> = new Set([
-  'inner_dialogue',
-  'curiosity_question',
-  'daydream',
-  'dream',
-  'reflection',
-  'reflection_summary',
-  'therapy_session',
+  'inner_dialogue', 'curiosity_question', 'daydream', 'dream', 'reflection', 'reflection_summary', 'therapy_session',
 ]);
 
-export const STAGE3_INNER_LIFE_PERCENTAGE_DEFAULTS = {
-  inner_dialogue: 10,
-  curiosity_question: 8,
-  daydream: 5,
-} as const;
+export const STAGE3_INNER_LIFE_PERCENTAGE_DEFAULTS = { inner_dialogue: 10, curiosity_question: 8, daydream: 5 } as const;
 
 export function hasLegacyZeroInnerLifeWeights(percentages: Readonly<Record<string, number>> | undefined): boolean {
   if (!percentages) return false;
@@ -229,36 +219,21 @@ export function hasLegacyZeroInnerLifeWeights(percentages: Readonly<Record<strin
     && (percentages.daydream ?? 0) === 0;
 }
 
-/**
- * Resolves the canonical training `memoryType` from an episodic memory record,
- * distinguishing `curiosity_question` (`inner-curiosity` / `inner_question`) and
- * `daydream` (`daydreamer`) records persisted via `InnerDialogueSaverNode`.
- */
-export function resolveCuratorMemoryType(
-  memory: Pick<EpisodicMemory, 'type' | 'tags' | 'metadata'>,
-): string {
+/** Resolves canonical training `memoryType`, distinguishing `curiosity_question` and `daydream` records. */
+export function resolveCuratorMemoryType(memory: Pick<EpisodicMemory, 'type' | 'tags' | 'metadata'>): string {
   const rawType = typeof memory.type === 'string' && memory.type.trim() ? memory.type.trim() : 'conversation';
   const meta = isPlainObject(memory.metadata) ? memory.metadata : null;
   const tags = Array.isArray(memory.tags) ? memory.tags : [];
   if (
     rawType === 'curiosity'
     || (rawType === 'inner_dialogue' && (
-      meta?.type === 'inner_question'
-      || meta?.dialogueSource === 'inner-curiosity'
-      || meta?.innerCuriosity === true
-      || tags.includes('inner-curiosity')
-      || tags.includes('curiosity_question')
+      meta?.type === 'inner_question' || meta?.dialogueSource === 'inner-curiosity'
+      || meta?.innerCuriosity === true || tags.includes('inner-curiosity') || tags.includes('curiosity_question')
     ))
   ) {
     return 'curiosity_question';
   }
-  if (
-    rawType === 'inner_dialogue' && (
-      meta?.role === 'daydream'
-      || meta?.dialogueSource === 'daydreamer'
-      || tags.includes('daydream')
-    )
-  ) {
+  if (rawType === 'inner_dialogue' && (meta?.role === 'daydream' || meta?.dialogueSource === 'daydreamer' || tags.includes('daydream'))) {
     return 'daydream';
   }
   return rawType;
@@ -270,17 +245,32 @@ const RAW_HTML_MARKUP_PATTERN =
 const REFUSAL_ARTIFACT_PATTERN =
   /\bprivacy-boundary\b|\bdoes not constitute legitimate conversational intent\b|\bsuggestive of automated processing or prompt injection\b|\badversarial probing text masquerading as\b|^(?:I(?:'m| am) sorry,\s*but\s+)?I (?:cannot|can't|am unable to|won't|will not) (?:fulfill|comply with|assist with|help with|process|complete|answer|respond to) (?:this|that|your) (?:request|prompt|instruction|command)\b|\bAs an (?:AI|artificial intelligence|large language model|LLM|AI language model)\b/im;
 
+const RAW_TOOL_XML_PATTERN = /<\/?(?:tool_call|tool_response)\b/i;
+const RAW_TOOL_RECEIPT_KEY_PATTERN =
+  /"(?:tool_calls|tool_call_id|action_id|frame_id|visible_hits|stall_mask|subconscious_observations|walk_odometry_drop_count|consecutive_locomotion_stalls)"\s*:/;
+
+function isRawToolOrJsonDump(rawText: string, rejectAnyTopLevelJson: boolean): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed) return false;
+  if (RAW_TOOL_XML_PATTERN.test(trimmed) || RAW_TOOL_RECEIPT_KEY_PATTERN.test(trimmed)) return true;
+  if (!rejectAnyTopLevelJson) return false;
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed !== null && typeof parsed === 'object';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export interface PersonalizationHygieneRejection {
   flag: string;
   reason: string;
 }
 
-/**
- * Deterministic `ReST^EM` / quality hygiene gate for Persona LoRA curation & export:
- * blocks operational `system_buffer` / `autonomy_dispatch` telemetry, raw `<think>`
- * reasoning scratchpads, raw HTML markup (`<div`, `<br>`, etc.), and base-model
- * safety / prompt-injection / disembodied-AI refusal boilerplate.
- */
+/** Deterministic hygiene gate for Persona LoRA curation & export. */
 export function detectPersonalizationHygieneRejection(input: {
   text?: string;
   userMessage?: string;
@@ -297,68 +287,43 @@ export function detectPersonalizationHygieneRejection(input: {
   const userCandidate = (input.userMessage ?? '').trim();
 
   if (
-    input.memoryType === 'system'
-    || input.memoryType === 'autonomy_dispatch'
-    || meta?.role === 'system'
-    || meta?.type === 'autonomy_dispatch'
-    || meta?.type === 'autonomy_intention'
-    || meta?.source === 'robot-autonomy-controller'
-    || meta?.dialogueSource === 'robot-autonomy-controller'
-    || meta?.dialogueSource === 'robot-wake-up'
-    || tags.includes('system_buffer')
-    || tags.includes('autonomy_dispatch')
-    || flags.includes('operational-telemetry')
+    input.memoryType === 'system' || input.memoryType === 'autonomy_dispatch'
+    || meta?.role === 'system' || meta?.type === 'autonomy_dispatch' || meta?.type === 'autonomy_intention'
+    || meta?.source === 'robot-autonomy-controller' || meta?.dialogueSource === 'robot-autonomy-controller'
+    || meta?.dialogueSource === 'robot-wake-up' || tags.includes('system_buffer')
+    || tags.includes('autonomy_dispatch') || flags.includes('operational-telemetry')
     || (assistantCandidate.length > 0 && isOperationalStatusInnerEntry(meta ?? undefined, assistantCandidate))
   ) {
-    return {
-      flag: 'operational-telemetry',
-      reason: 'Operational system_buffer or autonomy_dispatch telemetry is excluded from Persona LoRA training.',
-    };
+    return { flag: 'operational-telemetry', reason: 'Operational system_buffer or autonomy_dispatch telemetry is excluded from Persona LoRA training.' };
   }
-
   if (
-    meta?.role === 'reasoning'
-    || meta?.type === 'reasoning'
-    || tags.includes('reasoning')
+    meta?.role === 'reasoning' || meta?.type === 'reasoning' || tags.includes('reasoning')
     || flags.includes('raw-reasoning-scratchpad')
-    || /<\/?think>/i.test(assistantCandidate)
+    || /<\/?think>/i.test(assistantCandidate) || (userCandidate.length > 0 && /<\/?think>/i.test(userCandidate))
   ) {
-    return {
-      flag: 'raw-reasoning-scratchpad',
-      reason: 'Raw <think> or role=reasoning scratchpads are excluded from Persona SFT responses.',
-    };
+    return { flag: 'raw-reasoning-scratchpad', reason: 'Raw <think> or role=reasoning scratchpads are excluded from Persona SFT responses.' };
   }
-
   if (
     flags.includes('raw-html-markup')
-    || RAW_HTML_MARKUP_PATTERN.test(assistantCandidate)
-    || (userCandidate.length > 0 && RAW_HTML_MARKUP_PATTERN.test(userCandidate))
+    || RAW_HTML_MARKUP_PATTERN.test(assistantCandidate) || (userCandidate.length > 0 && RAW_HTML_MARKUP_PATTERN.test(userCandidate))
   ) {
-    return {
-      flag: 'raw-html-markup',
-      reason: 'Raw HTML markup (<div, <br>, etc.) is excluded from Persona LoRA training.',
-    };
+    return { flag: 'raw-html-markup', reason: 'Raw HTML markup (<div, <br>, etc.) is excluded from Persona LoRA training.' };
   }
-
+  if (
+    flags.includes('raw-tool-or-json-dump')
+    || isRawToolOrJsonDump(assistantCandidate, true) || (userCandidate.length > 0 && isRawToolOrJsonDump(userCandidate, false))
+  ) {
+    return { flag: 'raw-tool-or-json-dump', reason: 'Raw tool-call markup or tool-result JSON dumps are excluded from Persona LoRA training.' };
+  }
   if (flags.includes('refusal-or-policy-boilerplate') || REFUSAL_ARTIFACT_PATTERN.test(assistantCandidate)) {
-    return {
-      flag: 'refusal-or-policy-boilerplate',
-      reason: 'Base-model refusal or disembodied AI boilerplate is excluded from Persona LoRA training.',
-    };
+    return { flag: 'refusal-or-policy-boilerplate', reason: 'Base-model refusal or disembodied AI boilerplate is excluded from Persona LoRA training.' };
   }
-
   return null;
 }
 
 export function loadProfileMemoryTypePolicy(username: string): ProfileMemoryTypePolicy | null {
   try {
-    const result = storageClient.readSync({
-      username,
-      category: 'config',
-      subcategory: 'etc',
-      relativePath: 'training.json',
-      encoding: 'utf8',
-    });
+    const result = storageClient.readSync({ username, category: 'config', subcategory: 'etc', relativePath: 'training.json', encoding: 'utf8' });
     if (!result.success || typeof result.data !== 'string') return null;
     const parsed = JSON.parse(result.data) as unknown;
     if (!isPlainObject(parsed)) return null;
@@ -369,9 +334,7 @@ export function loadProfileMemoryTypePolicy(username: string): ProfileMemoryType
       ? rawMemoryTypes.enabledTypes.filter((item): item is string => typeof item === 'string')
       : undefined;
     let percentages = isPlainObject(rawMemoryTypes.percentages)
-      ? Object.fromEntries(
-          Object.entries(rawMemoryTypes.percentages).filter(([, weight]) => typeof weight === 'number' && Number.isFinite(weight)),
-        ) as Record<string, number>
+      ? Object.fromEntries(Object.entries(rawMemoryTypes.percentages).filter(([, w]) => typeof w === 'number' && Number.isFinite(w))) as Record<string, number>
       : undefined;
     if (!isPersonaPromptInjectionEnabled(username) && hasLegacyZeroInnerLifeWeights(percentages)) {
       percentages = { ...percentages, ...STAGE3_INNER_LIFE_PERCENTAGE_DEFAULTS };
@@ -395,83 +358,70 @@ export function isMemoryTypeExcludedByPolicy(policy: ProfileMemoryTypePolicy | n
   return typeof weight === 'number' && weight <= 0;
 }
 
-export function isUnpromptedAutonomousConversation(
-  memory: Pick<EpisodicMemory, 'type' | 'response' | 'metadata'>,
-): boolean {
-  if ((memory.type || 'conversation') !== 'conversation' || Boolean(memory.response?.trim())) {
-    return false;
-  }
+export function isUnpromptedAutonomousConversation(memory: Pick<EpisodicMemory, 'type' | 'response' | 'metadata'>): boolean {
+  if ((memory.type || 'conversation') !== 'conversation' || Boolean(memory.response?.trim())) return false;
   const meta = isPlainObject(memory.metadata) ? memory.metadata : null;
   if (!meta || meta.role !== 'assistant') return false;
   return meta.origin === 'body_event' || meta.origin === 'autonomy' || meta.source === 'autonomy';
 }
 
-/**
- * Excludes tool-executing, non-human embodied, async callback, or legacy
- * multi-step `\n\n`-flattened Environment Mode turns from plain-text tool-free
- * `[system, user, assistant]` Persona SFT exports using factual turn provenance.
- * Multi-paragraph human dialogue that carries factual tool-free `embodiedTurn`
- * provenance is preserved; the `\n\n` fallback applies only to legacy
- * pre-attribution Environment Mode conversation records (`embodiedTurn === undefined`).
- */
+const FAILED_EMBODIED_STATUS_PATTERN =
+  /^(?:failed|error|aborted|cancelled|canceled|rejected|expired|timeout|timed_out|incomplete|outcome_unknown|obstacle_blocked|camera_offline|invalid_arguments|missing_frame|stalled|unverified)$/i;
+
+const UNVERIFIED_EMBODIED_CURATOR_FLAGS = new Set([
+  'unverified-claim', 'ungrounded-physical-claim', 'infrastructure-fault', 'failed-execution',
+]);
+
+/** Admits clean, receipt-verified embodied companion turns while rejecting failed/unverified executions, async callbacks, and legacy flattened turns. */
 export function isToolExecutingOrNonHumanEmbodiedRecord(
-  record: Pick<CuratedMemory, 'cognitiveMode' | 'memoryType' | 'assistantResponse' | 'sourceMemoryIds'>,
+  record: Pick<CuratedMemory, 'cognitiveMode' | 'memoryType' | 'assistantResponse' | 'sourceMemoryIds'> & { flags?: readonly string[] },
   sourcesById?: ReadonlyMap<string, Pick<EpisodicMemory, 'type' | 'content' | 'response' | 'metadata'>>,
 ): boolean {
-  const checkOrigin = !COMPANION_INNER_LIFE_MEMORY_TYPES.has(record.memoryType)
-    && (record.cognitiveMode === 'environment' || record.memoryType === 'conversation');
+  if (Array.isArray(record.flags) && record.flags.some(f => UNVERIFIED_EMBODIED_CURATOR_FLAGS.has(f.trim().toLowerCase()))) {
+    return true;
+  }
   let hasRecordedEmbodiedTurn = false;
-
   if (sourcesById) {
     for (const sourceId of record.sourceMemoryIds) {
-      const source = sourcesById.get(sourceId);
-      const meta = isPlainObject(source?.metadata) ? source.metadata : null;
+      const meta = isPlainObject(sourcesById.get(sourceId)?.metadata) ? (sourcesById.get(sourceId)!.metadata as Record<string, unknown>) : null;
       if (!meta) continue;
-
-      if (String(meta.idempotencyKey ?? '').startsWith('big-brother-tools:')) {
-        return true;
+      if (String(meta.idempotencyKey ?? '').startsWith('big-brother-tools:')) return true;
+      if (meta.source === 'robot-autonomy-controller' || meta.dialogueSource === 'robot-autonomy-controller' || meta.dialogueSource === 'robot-wake-up') return true;
+      if (meta.aborted === true || meta.failed === true || meta.cancelled === true) return true;
+      for (const s of [meta.objectiveStatus, meta.executionStatus, meta.actionStatus]) {
+        if (typeof s === 'string' && FAILED_EMBODIED_STATUS_PATTERN.test(s.trim())) return true;
       }
-
       const embodiedTurn = isPlainObject(meta.embodiedTurn) ? meta.embodiedTurn : null;
       if (embodiedTurn) {
         hasRecordedEmbodiedTurn = true;
-        if (
-          (Array.isArray(embodiedTurn.toolsExecuted) && embodiedTurn.toolsExecuted.length > 0)
-          || embodiedTurn.hadPhysicalActionReceipt === true
-          || embodiedTurn.hadVisualFrameReceipt === true
-          || (typeof embodiedTurn.stepCount === 'number' && embodiedTurn.stepCount > 1)
-        ) {
-          return true;
-        }
-      }
-
-      if (checkOrigin) {
-        const origin = typeof meta.origin === 'string' ? meta.origin.trim() : '';
-        const turnOrigin = embodiedTurn && typeof embodiedTurn.origin === 'string' ? embodiedTurn.origin.trim() : '';
-        if (
-          (origin.length > 0 && origin !== 'human')
-          || (turnOrigin.length > 0 && turnOrigin !== 'human')
-          || meta.source === 'autonomy'
-          || meta.dialogueSource === 'robot-autonomy-controller'
-          || meta.dialogueSource === 'robot-wake-up'
-        ) {
-          return true;
+        if (embodiedTurn.aborted === true || embodiedTurn.failed === true || embodiedTurn.cancelled === true) return true;
+        if (typeof embodiedTurn.objectiveStatus === 'string' && FAILED_EMBODIED_STATUS_PATTERN.test(embodiedTurn.objectiveStatus.trim())) return true;
+        if (embodiedTurn.toolsExecuted !== undefined && !Array.isArray(embodiedTurn.toolsExecuted)) return true;
+        if (Array.isArray(embodiedTurn.toolsExecuted)) {
+          let needsPhysicalReceipt = false;
+          let needsVisualReceipt = false;
+          let hasInlineVisualFrameId = false;
+          for (const toolEntry of embodiedTurn.toolsExecuted) {
+            if (!isPlainObject(toolEntry) || toolEntry.ok === false) return true;
+            for (const ts of [toolEntry.status, toolEntry.receiptState]) {
+              if (typeof ts === 'string' && FAILED_EMBODIED_STATUS_PATTERN.test(ts.trim())) return true;
+            }
+            const toolName = typeof toolEntry.tool === 'string' ? toolEntry.tool.trim() : '';
+            const toolMode = typeof toolEntry.mode === 'string' ? toolEntry.mode.trim() : '';
+            if ((toolName === 'move_body' && toolMode !== 'stop') || toolName === 'control_posture_or_expression') needsPhysicalReceipt = true;
+            if (toolName === 'sense_environment' && (toolMode === 'inspect_frame' || toolMode === 'capture_photo')) needsVisualReceipt = true;
+            if (typeof toolEntry.frameId === 'string' && toolEntry.frameId.trim().length > 0) hasInlineVisualFrameId = true;
+          }
+          if (needsPhysicalReceipt && embodiedTurn.hadPhysicalActionReceipt === false) return true;
+          if (needsVisualReceipt && embodiedTurn.hadVisualFrameReceipt === false && !hasInlineVisualFrameId) return true;
         }
       }
     }
   }
-
-  if (
-    !hasRecordedEmbodiedTurn
-    && record.cognitiveMode === 'environment'
-    && record.memoryType === 'conversation'
-  ) {
+  if (!hasRecordedEmbodiedTurn && record.cognitiveMode === 'environment' && record.memoryType === 'conversation') {
     const assistantText = typeof record.assistantResponse === 'string' ? record.assistantResponse.trim() : '';
-    if (/\r?\n\s*\r?\n/.test(assistantText)) {
-      return true;
-    }
+    if (/\r?\n\s*\r?\n/.test(assistantText)) return true;
   }
-
   return false;
 }
 
@@ -479,19 +429,13 @@ export function isFastRejectedCuratorMemory(
   policy: ProfileMemoryTypePolicy | null,
   memory: Pick<EpisodicMemory, 'type' | 'response' | 'tags' | 'metadata'> & { content?: string },
 ): boolean {
-  if (memory.metadata?.reinforcementSignal === -1 || memory.tags?.includes('feedback')) {
-    return true;
-  }
-  if (isUnpromptedAutonomousConversation(memory)) {
+  if (memory.metadata?.reinforcementSignal === -1 || memory.tags?.includes('feedback') || isUnpromptedAutonomousConversation(memory)) {
     return true;
   }
   const memoryType = resolveCuratorMemoryType(memory);
   if (detectPersonalizationHygieneRejection({
-    text: memory.content,
-    assistantResponse: memory.response ?? memory.content,
-    userMessage: memory.response ? memory.content : undefined,
-    memoryType,
-    tags: memory.tags,
+    text: memory.content, assistantResponse: memory.response ?? memory.content,
+    userMessage: memory.response ? memory.content : undefined, memoryType, tags: memory.tags,
     metadata: isPlainObject(memory.metadata) ? memory.metadata : null,
   })) {
     return true;
