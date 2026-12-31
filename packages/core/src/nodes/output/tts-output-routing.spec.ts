@@ -894,3 +894,88 @@ test('split innerProvider (provider=kokoro, innerProvider=kiolec) and all-kiolec
   assert.equal(outwardHdr.flags & KIOLEC_FLAG_INNER_MODE, 0);
   assert.notEqual(innerHdr.flags & KIOLEC_FLAG_INNER_MODE, 0);
 });
+
+test('per-feature overrides unmute or mute individual cognitive graph nodes and apply robot mix balance', async () => {
+  const { claimRobotSpeech } = await import('../../tts/robot-audio.js');
+  const featureUser = 'feature-robot-mix-user';
+  const cfgPath = getProfilePaths(featureUser).voiceConfig;
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+
+  setEnvironmentBridgeEnabled(true);
+  recordEnvironmentObservation({
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId: 'feature-mix-body',
+    timestamp: new Date().toISOString(),
+    capabilities: { actions: ['speak'] },
+    state: { body: { authenticated: true, speakerReady: true, activeFace: 'happy' } },
+  });
+
+  // speakInnerDialogue=false globally, dreamer='kiolec' (explicitly unmuted), curiosity='muted', kiolecPercent=50 (attenuated PCM)
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    tts: {
+      provider: 'kokoro',
+      innerProvider: 'same',
+      speakInnerDialogue: false,
+      featureProviders: {
+        dreamer: 'kiolec',
+        curiosity: 'muted',
+      },
+      volume: {
+        masterPercent: 100,
+        robotPercent: 80,
+        kokoroPercent: 100,
+        kiolecPercent: 50,
+        piperPercent: 100,
+        innerPercent: 100,
+      },
+      outputTarget: 'robot',
+      speechDisabled: false,
+      kiolec: { rootMidiQ2: 100, tempoScaleQ6: 64, warmthTiltQ7: 70, affectModulation: false },
+    },
+    cache: { enabled: false, directory: path.join(isolatedRoot, 'cache') },
+  }));
+
+  // 1. Default-muted dreamer node unmutes because featureProviders.dreamer === 'kiolec'
+  const dreamEffects: any[] = [];
+  const dreamRes = await TTSNode.execute(
+    { innerDialogue: 'Dreaming of cyan floorboards.', sessionId: 'feature-mix-body' },
+    {
+      username: featureUser,
+      graphExecution: { occurrenceId: 'dream-occ', dispatch: (e: unknown) => { dreamEffects.push(e); return { effectId: 'dream-eff' }; } },
+    } as any,
+    { source: 'dreamer', defaultMode: 'inner', muted: true },
+  );
+  assert.equal(dreamRes.queued, true);
+  assert.equal(dreamEffects.length, 1);
+  assert.equal(dreamEffects[0].payload.input.source, 'dreamer');
+
+  // Preparing robot speech chunks for attenuated Kiolec (kiolecPercent=50, robotPercent=80 -> 40%) yields scaled pcm_s16le
+  const dreamChunks = [];
+  for await (const chunk of prepareRobotSpeechChunks({
+    ...dreamEffects[0].payload.input,
+    username: featureUser,
+  })) {
+    dreamChunks.push(chunk);
+  }
+  assert.equal(dreamChunks.length, 1);
+  assert.equal(dreamChunks[0]!.action.metadata?.speechFormat, 'pcm_s16le');
+  const claimed = claimRobotSpeech(String(dreamChunks[0]!.action.speechArtifactId));
+  assert.ok(claimed && claimed.pcm.length > 0 && claimed.pcm.length % 640 === 0);
+
+  // 2. Default-muted reflector node stays muted because featureProviders.reflector is not overridden and speakInnerDialogue=false
+  const reflRes = await TTSNode.execute(
+    { innerDialogue: 'Silent reflection.', sessionId: 'feature-mix-body' },
+    { username: featureUser } as any,
+    { source: 'reflector', defaultMode: 'inner', muted: true },
+  );
+  assert.equal(reflRes.queued, false);
+
+  // 3. Default-unmuted outward curiosity node is muted because featureProviders.curiosity === 'muted'
+  const curRes = await TTSNode.execute(
+    { conversation: 'Muted curiosity question?', sessionId: 'feature-mix-body' },
+    { username: featureUser } as any,
+    { source: 'curiosity', defaultMode: 'conversation', muted: false },
+  );
+  assert.equal(curRes.queued, false);
+});

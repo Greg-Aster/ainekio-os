@@ -11,10 +11,17 @@ import {
   updateVoiceServiceDevice,
 } from '../../voice-service-manager.js';
 import {
+  normalizeTTSFeatureProviders,
+  normalizeTTSVolumeConfig,
   parseOptionalKiolecOverrides,
+  parseOptionalTTSFeatureProviders,
+  parseOptionalTTSVolumeConfig,
   isSupportedTTSInnerProvider,
   isSupportedTTSProvider,
   ttsSettingsRequireExternalDaemon,
+  type TTSFeatureProviders,
+  type TTSRoutingSettingsLike,
+  type TTSVolumeConfig,
 } from '../../tts/interface.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -45,54 +52,19 @@ function isLockedStorageError(errorMessage: string | undefined): boolean {
   return Boolean(errorMessage && isProfileLockedError(new Error(errorMessage)));
 }
 
-interface InternalPiperVoice {
-  id: string;
-  name: string;
-  language: string;
-  quality: string;
-  modelPath: string;
-  configPath: string;
-}
+interface InternalPiperVoice { id: string; name: string; language: string; quality: string; modelPath: string; configPath: string; }
+interface PublicPiperVoice { id: string; name: string; language: string; quality: string; }
+interface PublicKokoroVoice { id: string; name: string; lang: string; gender: string; quality: string; isCustom: boolean; }
 
-interface PublicPiperVoice {
-  id: string;
-  name: string;
-  language: string;
-  quality: string;
-}
-
-interface PublicKokoroVoice {
-  id: string;
-  name: string;
-  lang: string;
-  gender: string;
-  quality: string;
-  isCustom: boolean;
-}
-
-/**
- * Scan voices directory for available Piper voice models
- */
 function getAvailableVoices(voicesDir: string): InternalPiperVoice[] {
+  if (!fs.existsSync(voicesDir)) return [];
   const voices: InternalPiperVoice[] = [];
-
-  if (!fs.existsSync(voicesDir)) {
-    return voices;
-  }
-
-  const files = fs.readdirSync(voicesDir);
-  const onnxFiles = files.filter(f => f.endsWith('.onnx'));
-
-  for (const file of onnxFiles) {
+  for (const file of fs.readdirSync(voicesDir).filter(f => f.endsWith('.onnx'))) {
     const modelPath = path.join(voicesDir, file);
     const configPath = `${modelPath}.json`;
-
-    // Parse voice name: en_US-ryan-high.onnx -> { lang: en_US, name: ryan, quality: high }
     const match = file.match(/^([^-]+)-([^-]+)-([^.]+)\.onnx$/);
     if (!match) continue;
-
     const [, language, name, quality] = match;
-
     voices.push({
       id: file.replace('.onnx', ''),
       name: name.charAt(0).toUpperCase() + name.slice(1),
@@ -102,7 +74,6 @@ function getAvailableVoices(voicesDir: string): InternalPiperVoice[] {
       configPath: fs.existsSync(configPath) ? configPath : '',
     });
   }
-
   return voices;
 }
 
@@ -190,31 +161,19 @@ type VoiceConfig = {
     provider: string;
     innerProvider?: string;
     speakInnerDialogue?: boolean;
+    featureProviders?: TTSFeatureProviders;
+    volume?: TTSVolumeConfig;
+    robotVolumePercent?: number;
     outputTarget: 'local' | 'robot';
     speechDisabled?: boolean;
-    piper: {
-      binary: string;
-      model: string;
-      config: string;
-      speakingRate: number;
-      outputFormat: string;
-    };
+    piper: { binary: string; model: string; config: string; speakingRate: number; outputFormat: string; };
     kokoro?: {
-      langCode: string;
-      voice: string;
-      speed: number;
-      autoFallbackToPiper: boolean;
-      useCustomVoicepack: boolean;
-      customVoicepackPath?: string;
-      normalizeCustomVoicepacks?: boolean;
+      langCode: string; voice: string; speed: number; autoFallbackToPiper: boolean;
+      useCustomVoicepack: boolean; customVoicepackPath?: string; normalizeCustomVoicepacks?: boolean;
     };
     kiolec?: {
-      rootMidiQ2: number;
-      tempoScaleQ6: number;
-      tractScaleQ6: number;
-      warmthTiltQ7: number;
-      affectModulation: boolean;
-      outputFormat?: string;
+      rootMidiQ2: number; tempoScaleQ6: number; tractScaleQ6: number;
+      warmthTiltQ7: number; affectModulation: boolean; outputFormat?: string;
     };
     [key: string]: any;
   };
@@ -222,15 +181,8 @@ type VoiceConfig = {
     provider: string;
     whisper: {
       language: string;
-      server: {
-        useServer: boolean;
-        autoStart: boolean;
-      };
-      vad: {
-        voiceThreshold: number;
-        silenceDelay: number;
-        minDuration: number;
-      };
+      server: { useServer: boolean; autoStart: boolean; };
+      vad: { voiceThreshold: number; silenceDelay: number; minDuration: number; };
       [key: string]: any;
     };
     [key: string]: any;
@@ -240,68 +192,25 @@ type VoiceConfig = {
 };
 
 function buildDefaultVoiceConfig(
-  profileRoot: string | undefined,
-  rootDir: string,
-  voicesDir: string,
-  defaultVoice?: InternalPiperVoice,
+  profileRoot: string | undefined, rootDir: string, voicesDir: string, defaultVoice?: InternalPiperVoice,
 ): VoiceConfig {
   const defaultBinary = path.join(rootDir, 'bin', 'piper', 'piper');
   const defaultModel = defaultVoice?.modelPath ?? path.join(voicesDir, 'en_US-lessac-medium.onnx');
   const defaultConfig = defaultVoice?.configPath ?? `${defaultModel}.json`;
-
   return {
     tts: {
-      provider: 'piper',
-      innerProvider: 'same',
-      speakInnerDialogue: false,
-      outputTarget: 'local',
-      speechDisabled: false,
-      piper: {
-        binary: defaultBinary,
-        model: defaultModel,
-        config: defaultConfig,
-        speakingRate: 1.0,
-        outputFormat: 'wav',
-      },
-      kokoro: {
-        langCode: 'a',
-        voice: 'af_heart',
-        speed: 1.0,
-        autoFallbackToPiper: true,
-        useCustomVoicepack: false,
-        normalizeCustomVoicepacks: true,
-      },
-      kiolec: {
-        rootMidiQ2: 100,
-        tempoScaleQ6: 46,
-        tractScaleQ6: 64,
-        warmthTiltQ7: 70,
-        affectModulation: true,
-        outputFormat: 'wav',
-      },
+      provider: 'piper', innerProvider: 'same', speakInnerDialogue: false,
+      featureProviders: {}, volume: normalizeTTSVolumeConfig(undefined), robotVolumePercent: 90,
+      outputTarget: 'local', speechDisabled: false,
+      piper: { binary: defaultBinary, model: defaultModel, config: defaultConfig, speakingRate: 1.0, outputFormat: 'wav' },
+      kokoro: { langCode: 'a', voice: 'af_heart', speed: 1.0, autoFallbackToPiper: true, useCustomVoicepack: false, normalizeCustomVoicepacks: true },
+      kiolec: { rootMidiQ2: 100, tempoScaleQ6: 46, tractScaleQ6: 64, warmthTiltQ7: 70, affectModulation: true, outputFormat: 'wav' },
     },
     stt: {
       provider: 'whisper',
-      whisper: {
-        language: 'en',
-        server: {
-          useServer: true,
-          autoStart: true,
-        },
-        vad: {
-          voiceThreshold: 12,
-          silenceDelay: 5000,
-          minDuration: 500,
-        },
-      },
+      whisper: { language: 'en', server: { useServer: true, autoStart: true }, vad: { voiceThreshold: 12, silenceDelay: 5000, minDuration: 500 } },
     },
-    cache: {
-      enabled: true,
-      directory: profileRoot
-        ? path.join(profileRoot, 'out', 'voice-cache')
-        : '{PROFILE_DIR}/out/voice-cache',
-      maxSizeMB: 500,
-    },
+    cache: { enabled: true, directory: profileRoot ? path.join(profileRoot, 'out', 'voice-cache') : '{PROFILE_DIR}/out/voice-cache', maxSizeMB: 500 },
   };
 }
 
@@ -332,6 +241,9 @@ function normalizeVoiceConfig(
   if (typeof config.tts.speechDisabled !== 'boolean') {
     config.tts.speechDisabled = false;
   }
+  config.tts.featureProviders = normalizeTTSFeatureProviders(config.tts.featureProviders);
+  config.tts.volume = normalizeTTSVolumeConfig(config.tts.volume, config.tts.robotVolumePercent);
+  config.tts.robotVolumePercent = config.tts.volume.robotPercent;
 
   config.tts.piper = config.tts.piper ?? ({} as VoiceConfig['tts']['piper']);
   const defaultBinary = path.join(rootDir, 'bin', 'piper', 'piper');
@@ -596,6 +508,9 @@ export async function handleGetVoiceSettings(req: UnifiedRequest): Promise<Unifi
       provider: providerForUI,
       innerProvider: config.tts.innerProvider ?? 'same',
       speakInnerDialogue: config.tts.speakInnerDialogue === true,
+      featureProviders: config.tts.featureProviders ?? {},
+      volume: config.tts.volume ?? normalizeTTSVolumeConfig(undefined, config.tts.robotVolumePercent),
+      robotVolumePercent: config.tts.volume?.robotPercent ?? config.tts.robotVolumePercent ?? 90,
       outputTarget: config.tts.outputTarget,
       speechDisabled: config.tts.speechDisabled === true,
       piper: {
@@ -661,6 +576,9 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
     const provider = body.provider ?? ttsInput?.provider;
     const innerProvider = body.innerProvider ?? ttsInput?.innerProvider;
     const speakInnerDialogue = body.speakInnerDialogue ?? ttsInput?.speakInnerDialogue;
+    const featureProvidersRaw = body.featureProviders ?? ttsInput?.featureProviders;
+    const volumeRaw = body.volume ?? ttsInput?.volume;
+    const robotVolumePercentRaw = body.robotVolumePercent ?? ttsInput?.robotVolumePercent;
     const outputTarget = body.outputTarget ?? ttsInput?.outputTarget;
     const speechDisabled = body.speechDisabled ?? ttsInput?.speechDisabled;
     const piper = body.piper ?? ttsInput?.piper;
@@ -706,6 +624,23 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
     if (speakInnerDialogue !== undefined && typeof speakInnerDialogue !== 'boolean') {
       return errorResponse('speakInnerDialogue must be boolean', 400);
     }
+    const parsedFeatureProviders = parseOptionalTTSFeatureProviders(featureProvidersRaw);
+    if (parsedFeatureProviders === null) {
+      return errorResponse('Invalid TTS featureProviders configuration', 400);
+    }
+    const parsedVolume = parseOptionalTTSVolumeConfig(volumeRaw);
+    if (parsedVolume === null) {
+      return errorResponse('Invalid TTS volume configuration', 400);
+    }
+    if (
+      robotVolumePercentRaw !== undefined
+      && (typeof robotVolumePercentRaw !== 'number'
+        || !Number.isFinite(robotVolumePercentRaw)
+        || robotVolumePercentRaw < 1
+        || robotVolumePercentRaw > 100)
+    ) {
+      return errorResponse('robotVolumePercent must be a number between 1 and 100', 400);
+    }
 
     // Reject direct customVoicepackPath injection from request bodies
     if (
@@ -724,7 +659,12 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
       return errorResponse(loaded.error, loaded.status);
     }
     const { config, profileRoot } = loaded;
-    const previousTts = { provider: config.tts.provider, innerProvider: config.tts.innerProvider };
+    const previousTts: TTSRoutingSettingsLike = {
+      provider: config.tts.provider,
+      innerProvider: config.tts.innerProvider,
+      speakInnerDialogue: config.tts.speakInnerDialogue,
+      featureProviders: config.tts.featureProviders ? { ...config.tts.featureProviders } : undefined,
+    };
 
     // Update the selected provider and speech output preferences
     if (provider) {
@@ -735,6 +675,30 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
     }
     if (typeof speakInnerDialogue === 'boolean') {
       config.tts.speakInnerDialogue = speakInnerDialogue;
+    }
+    if (parsedFeatureProviders !== undefined) {
+      const mergedFeatures: Record<string, any> = {
+        ...(config.tts.featureProviders ?? {}),
+        ...parsedFeatureProviders,
+      };
+      if (parsedFeatureProviders.conversation && isSupportedTTSProvider(parsedFeatureProviders.conversation) && !provider) {
+        config.tts.provider = parsedFeatureProviders.conversation;
+      }
+      config.tts.featureProviders = normalizeTTSFeatureProviders(mergedFeatures);
+    }
+    if (parsedVolume !== undefined || robotVolumePercentRaw !== undefined) {
+      const nextVol = normalizeTTSVolumeConfig(
+        {
+          ...(config.tts.volume ?? {}),
+          ...(parsedVolume ?? {}),
+          ...(parsedVolume?.robotPercent === undefined && typeof robotVolumePercentRaw === 'number'
+            ? { robotPercent: robotVolumePercentRaw }
+            : {}),
+        },
+        config.tts.robotVolumePercent,
+      );
+      config.tts.volume = nextVol;
+      config.tts.robotVolumePercent = nextVol.robotPercent;
     }
     if (outputTarget === 'local' || outputTarget === 'robot') {
       config.tts.outputTarget = outputTarget;
@@ -922,6 +886,8 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
         await syncTTSBackends(previousTts, {
           provider: config.tts.provider,
           innerProvider: config.tts.innerProvider,
+          speakInnerDialogue: config.tts.speakInnerDialogue,
+          featureProviders: config.tts.featureProviders,
         });
       }
 
@@ -940,6 +906,9 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
         success: true,
         provider: responseProvider,
         innerProvider: config.tts.innerProvider ?? 'same',
+        featureProviders: config.tts.featureProviders ?? {},
+        volume: config.tts.volume,
+        robotVolumePercent: config.tts.robotVolumePercent,
         kokoroDevice: appliedKokoroConfig.device,
         kokoroActiveDevice: appliedKokoroStatus.health?.device ?? null,
         kokoroFallbackReason: appliedKokoroStatus.health?.fallback_reason ?? null,
@@ -966,10 +935,10 @@ export async function handleSaveVoiceSettings(req: UnifiedRequest): Promise<Unif
 }
 
 async function syncTTSBackends(
-  previous: { provider: string; innerProvider?: string },
-  next: { provider: string; innerProvider?: string },
+  previous: TTSRoutingSettingsLike,
+  next: TTSRoutingSettingsLike,
 ): Promise<void> {
-  // Require the external Kokoro daemon iff either conversation or effective innerProvider uses kokoro.
+  // Require the external Kokoro daemon iff any active feature or dialogue lane resolves to kokoro.
   const prevNeedsKokoro = ttsSettingsRequireExternalDaemon(previous, 'kokoro');
   const nextNeedsKokoro = ttsSettingsRequireExternalDaemon(next, 'kokoro');
   if (prevNeedsKokoro === nextNeedsKokoro) return;

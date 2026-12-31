@@ -17,26 +17,39 @@ const log = createLogger('tts');
 import { KokoroService } from './tts/providers/kokoro-service.js';
 import { KiolecService } from './tts/providers/kiolec-service.js';
 import {
-  TTS_PROVIDER_CAPABILITIES, getTTSProviderCapabilities, isSupportedTTSInnerProvider,
-  isSupportedTTSProvider, resolveEffectiveTTSProvider, ttsSettingsRequireExternalDaemon,
+  DEFAULT_TTS_VOLUME_CONFIG, TTS_FEATURE_KEYS, TTS_PROVIDER_CAPABILITIES,
+  computeBrowserSpeechGain, computeRobotSpeechVolume, getProviderVolumePercent,
+  getTTSProviderCapabilities, isInnerTTSFeature, isSupportedTTSFeatureKey,
+  isSupportedTTSFeatureSelection, isSupportedTTSInnerProvider, isSupportedTTSProvider,
+  normalizeTTSFeatureProviders, normalizeTTSVolumeConfig, parseOptionalTTSFeatureProviders,
+  parseOptionalTTSVolumeConfig, resolveActiveTTSProviders, resolveEffectiveTTSProvider,
+  resolveFeatureTTSRoute, resolveTTSFeatureKey, ttsSettingsRequireExternalDaemon,
   type CacheConfig, type ITextToSpeechService, type ITTSService, type KiolecConfig,
   type KokoroConfig, type PiperConfig, type TTSAffectScalars, type TTSConfig,
-  type TTSDialogueMode, type TTSInnerProvider, type TTSProvider, type TTSProviderCapabilities,
+  type TTSDialogueMode, type TTSFeatureKey, type TTSFeatureProviders, type TTSFeatureSelection,
+  type TTSInnerProvider, type TTSProvider, type TTSProviderCapabilities,
   type TTSRobotSpeechChunk, type TTSStatus, type TTSStreamChunk, type TTSSynthesizeOptions,
+  type TTSVolumeConfig,
 } from './tts/interface.js';
 import { normalizeSpeechText } from './tts/text-normalizer.js';
 
 export {
-  TTS_PROVIDER_CAPABILITIES, getTTSProviderCapabilities, isSupportedTTSInnerProvider,
-  isSupportedTTSProvider, resolveEffectiveTTSProvider, ttsSettingsRequireExternalDaemon,
+  DEFAULT_TTS_VOLUME_CONFIG, TTS_FEATURE_KEYS, TTS_PROVIDER_CAPABILITIES,
+  computeBrowserSpeechGain, computeRobotSpeechVolume, getProviderVolumePercent,
+  getTTSProviderCapabilities, isInnerTTSFeature, isSupportedTTSFeatureKey,
+  isSupportedTTSFeatureSelection, isSupportedTTSInnerProvider, isSupportedTTSProvider,
+  normalizeTTSFeatureProviders, normalizeTTSVolumeConfig, parseOptionalTTSFeatureProviders,
+  parseOptionalTTSVolumeConfig, resolveActiveTTSProviders, resolveEffectiveTTSProvider,
+  resolveFeatureTTSRoute, resolveTTSFeatureKey, ttsSettingsRequireExternalDaemon,
   normalizeSpeechText, KiolecService,
 };
 export * from './tts/kiolec-codec.js';
 export * from './tts/kiolec-synth.js';
 export type {
   CacheConfig, ITextToSpeechService, ITTSService, KiolecConfig, KokoroConfig, PiperConfig,
-  TTSAffectScalars, TTSConfig, TTSDialogueMode, TTSInnerProvider, TTSProvider,
-  TTSProviderCapabilities, TTSRobotSpeechChunk, TTSStatus, TTSStreamChunk, TTSSynthesizeOptions,
+  TTSAffectScalars, TTSConfig, TTSDialogueMode, TTSFeatureKey, TTSFeatureProviders,
+  TTSFeatureSelection, TTSInnerProvider, TTSProvider, TTSProviderCapabilities,
+  TTSRobotSpeechChunk, TTSStatus, TTSStreamChunk, TTSSynthesizeOptions, TTSVolumeConfig,
 };
 
 interface VoiceConfig {
@@ -212,6 +225,18 @@ function loadUserConfig(username?: string): VoiceConfig {
     const override = userConfig?.tts?.[provider];
     if (base || override) Object.assign(merged.tts, { [provider]: { ...base, ...override } });
   }
+  if (globalConfig?.tts?.featureProviders || userConfig?.tts?.featureProviders) {
+    merged.tts.featureProviders = {
+      ...globalConfig?.tts?.featureProviders,
+      ...userConfig?.tts?.featureProviders,
+    };
+  }
+  if (globalConfig?.tts?.volume || userConfig?.tts?.volume) {
+    merged.tts.volume = {
+      ...globalConfig?.tts?.volume,
+      ...userConfig?.tts?.volume,
+    } as TTSVolumeConfig;
+  }
   // Never allow an authenticated profile without an explicit cache directory to inherit
   // the shared installation root voice-cache.
   if (target.profilePaths && !userConfig?.cache?.directory && merged.cache && typeof merged.cache.enabled === 'boolean') {
@@ -220,8 +245,8 @@ function loadUserConfig(username?: string): VoiceConfig {
   if (!merged.tts.provider) {
     throw new Error('Voice configuration is incomplete. Configure speech and its cache in Voice Settings.');
   }
-  const requiresCache = resolveEffectiveTTSProvider(merged.tts, 'conversation') !== 'kiolec'
-    || resolveEffectiveTTSProvider(merged.tts, 'inner') !== 'kiolec';
+  const activeProviders = resolveActiveTTSProviders(merged.tts);
+  const requiresCache = Array.from(activeProviders).some(p => p !== 'kiolec');
   if (requiresCache && (
     typeof merged.cache.enabled !== 'boolean'
     || typeof merged.cache.directory !== 'string'
@@ -363,7 +388,7 @@ function buildKokoroService(config: VoiceConfig): KokoroService {
 export function createTTSService(
   provider?: TTSProvider,
   username?: string,
-  options?: { mode?: TTSDialogueMode; kiolec?: Partial<KiolecConfig> },
+  options?: { mode?: TTSDialogueMode; source?: string; kiolec?: Partial<KiolecConfig> },
 ): ITextToSpeechService {
   if (provider === 'kiolec') {
     let kiolecCfg: Partial<KiolecConfig> | undefined;
@@ -379,7 +404,7 @@ export function createTTSService(
 
   // Load user-specific config (with installation defaults for omitted fields) and resolve paths
   const rawConfig = loadUserConfig(username);
-  const selectedProvider = provider || resolveEffectiveTTSProvider(rawConfig.tts, options?.mode);
+  const selectedProvider = provider || resolveEffectiveTTSProvider(rawConfig.tts, options?.mode, options?.source);
   if (selectedProvider === 'kiolec') {
     return new KiolecService(
       options?.kiolec ? { ...rawConfig.tts.kiolec, ...options.kiolec } : rawConfig.tts.kiolec,
@@ -413,7 +438,11 @@ export async function generateSpeech(
   const mode = synthesizeOptions.mode ?? (synthesizeOptions.innerMode ? 'inner' : 'conversation');
 
   // The service reads current profile preferences and optional installation defaults
-  const service = createTTSService(provider, username, { mode, kiolec: synthesizeOptions.kiolec });
+  const service = createTTSService(provider, username, {
+    mode,
+    source: synthesizeOptions.source,
+    kiolec: synthesizeOptions.kiolec,
+  });
   return service.synthesize(text, {
     ...synthesizeOptions,
     mode,
@@ -617,20 +646,9 @@ async function pitchShiftAudio(
   try {
     await fs.promises.writeFile(inputFile, audioBuffer, { mode: 0o600 });
 
-    // Detect the actual sample rate from the input file
     const probe = await runProcessWithAbort(
       'ffprobe',
-      [
-        '-v',
-        'error',
-        '-select_streams',
-        'a:0',
-        '-show_entries',
-        'stream=sample_rate',
-        '-of',
-        'default=noprint_wrappers=1:nokey=1',
-        inputFile,
-      ],
+      ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=sample_rate', '-of', 'default=noprint_wrappers=1:nokey=1', inputFile],
       signal,
     );
     const sampleRate = parseInt(probe.stdout.trim(), 10);
@@ -638,39 +656,18 @@ async function pitchShiftAudio(
       throw new Error(`ffprobe returned an invalid sample rate: ${probe.stdout.trim()}`);
     }
 
-    // Use ffmpeg to pitch-shift
     const pitchRatio = Math.pow(2, semitones / 12);
-
-    // atempo filter has constraints: values must be between 0.5 and 2.0
     let tempoFactor = 1 / pitchRatio;
     const atempoFilters: string[] = [];
-
-    while (tempoFactor < 0.5) {
-      atempoFilters.push('atempo=0.5');
-      tempoFactor *= 2;
-    }
-    while (tempoFactor > 2.0) {
-      atempoFilters.push('atempo=2.0');
-      tempoFactor /= 2;
-    }
-
+    while (tempoFactor < 0.5) { atempoFilters.push('atempo=0.5'); tempoFactor *= 2; }
+    while (tempoFactor > 2.0) { atempoFilters.push('atempo=2.0'); tempoFactor /= 2; }
     atempoFilters.push(`atempo=${tempoFactor}`);
 
     const newSampleRate = Math.round(sampleRate * pitchRatio);
     const audioFilter = `asetrate=${newSampleRate},${atempoFilters.join(',')}`;
-
     await runProcessWithAbort(
       'ffmpeg',
-      [
-        '-i',
-        inputFile,
-        '-af',
-        audioFilter,
-        '-ar',
-        sampleRate.toString(),
-        '-y',
-        outputFile,
-      ],
+      ['-i', inputFile, '-af', audioFilter, '-ar', sampleRate.toString(), '-y', outputFile],
       signal,
     );
 

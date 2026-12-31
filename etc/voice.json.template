@@ -3,6 +3,15 @@
     "provider": "kokoro",
     "innerProvider": "kiolec",
     "speakInnerDialogue": false,
+    "featureProviders": {},
+    "volume": {
+      "masterPercent": 100,
+      "robotPercent": 90,
+      "kokoroPercent": 100,
+      "kiolecPercent": 100,
+      "piperPercent": 100,
+      "innerPercent": 100
+    },
     "piper": {
       "binary": "./bin/piper/piper",
       "model": "./out/voices/en_US-ryan-high.onnx",

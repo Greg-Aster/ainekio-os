@@ -21,6 +21,7 @@ import { readForegroundMindState } from '../../subconscious-governor/foreground-
 
 const LOGICAL_VOICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const LANG_CODE_RE = /^[A-Za-z-]{1,16}$/;
+const SOURCE_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 function isValidLogicalVoiceId(value: unknown): value is string {
   return (
@@ -91,6 +92,7 @@ export async function handleTtsGenerate(req: UnifiedRequest): Promise<UnifiedRes
     speed,
     langCode,
     mode,
+    source,
     innerMode,
     affect,
     kiolec,
@@ -106,6 +108,10 @@ export async function handleTtsGenerate(req: UnifiedRequest): Promise<UnifiedRes
 
   if (mode !== undefined && mode !== 'conversation' && mode !== 'inner') {
     return badRequestResponse('mode must be "conversation" or "inner"');
+  }
+
+  if (source !== undefined && (typeof source !== 'string' || !SOURCE_ID_RE.test(source))) {
+    return badRequestResponse('Invalid source');
   }
 
   if (innerMode !== undefined && typeof innerMode !== 'boolean') {
@@ -179,6 +185,7 @@ export async function handleTtsGenerate(req: UnifiedRequest): Promise<UnifiedRes
         speakingRate: resolvedRate,
         langCode,
         mode: resolvedMode,
+        ...(source ? { source } : {}),
         innerMode: resolvedInnerMode,
         displayFace: activeDisplayFace,
         ...(parsedKiolec ? { kiolec: parsedKiolec } : {}),

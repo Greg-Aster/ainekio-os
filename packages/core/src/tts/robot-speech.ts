@@ -9,16 +9,24 @@ import {
 import { emitCoarticulationSignal } from '../environment-interface/coarticulation.js';
 import {
   discardRobotSpeech,
+  scaleRobotSpeechVolume,
   stageRobotSpeech,
 } from './robot-audio.js';
+import { synthesizeKiolecPcm } from './kiolec-synth.js';
 import { ROBOT_SPEECH_CHUNK_POLICY } from './speech-chunks.js';
 import { createTTSService } from '../tts.js';
 import {
+  computeRobotSpeechVolume,
   getTTSProviderCapabilities,
+  normalizeTTSFeatureProviders,
+  parseOptionalTTSVolumeConfig,
   resolveEffectiveTTSProvider,
+  resolveFeatureTTSRoute,
   type TTSAffectScalars,
   type TTSDialogueMode,
+  type TTSFeatureProviders,
   type TTSProvider,
+  type TTSVolumeConfig,
 } from './interface.js';
 import { normalizeSpeechText } from './text-normalizer.js';
 import type { EnvironmentAction } from '../environment-interface/types.js';
@@ -27,6 +35,9 @@ export interface SpeechOutputSettings {
   provider: string;
   innerProvider?: string;
   speakInnerDialogue?: boolean;
+  featureProviders?: TTSFeatureProviders;
+  volume?: Partial<TTSVolumeConfig>;
+  robotVolumePercent?: number;
   outputTarget: 'local' | 'robot';
   speechDisabled: boolean;
 }
@@ -77,6 +88,7 @@ export interface RobotSpeechOptions {
   text: string;
   requestId: string;
   mode?: 'conversation' | 'inner';
+  source?: string;
   innerMode?: boolean;
   affect?: TTSAffectScalars;
   signal?: AbortSignal;
@@ -121,10 +133,22 @@ function readVoiceConfig(username: string): Record<string, any> {
 export function getSpeechOutputSettings(username: string): SpeechOutputSettings {
   const config = readVoiceConfig(username);
   const rawInner = config.tts?.innerProvider;
+  const featureProviders = normalizeTTSFeatureProviders(config.tts?.featureProviders);
+  const parsedVolume = parseOptionalTTSVolumeConfig(config.tts?.volume) ?? undefined;
+  const configuredRobotVolume = config.tts?.robotVolumePercent;
+  const robotVolumePercent = typeof configuredRobotVolume === 'number'
+    && Number.isFinite(configuredRobotVolume)
+    && configuredRobotVolume >= 1
+    && configuredRobotVolume <= 100
+    ? configuredRobotVolume
+    : undefined;
   return {
     provider: typeof config.tts?.provider === 'string' ? config.tts.provider : 'kokoro',
     ...(typeof rawInner === 'string' && rawInner.trim() ? { innerProvider: rawInner.trim() } : {}),
     speakInnerDialogue: config.tts?.speakInnerDialogue === true,
+    ...(Object.keys(featureProviders).length > 0 ? { featureProviders } : {}),
+    ...(parsedVolume && Object.keys(parsedVolume).length > 0 ? { volume: parsedVolume } : {}),
+    ...(robotVolumePercent !== undefined ? { robotVolumePercent } : {}),
     outputTarget: config.tts?.outputTarget === 'robot' ? 'robot' : 'local',
     speechDisabled: config.tts?.speechDisabled === true,
   };
@@ -142,7 +166,8 @@ export function isInnerDialogueSpeechEnabled(username: string): boolean {
 async function assertRobotSpeechEnabled(
   username: string,
   mode: TTSDialogueMode = 'conversation',
-): Promise<TTSProvider> {
+  source?: string,
+): Promise<{ provider: TTSProvider; settings: SpeechOutputSettings }> {
   const { getSpeechOutputSettings: readCurrentSettings } = await import('./robot-speech.js');
   const settings = readCurrentSettings(username);
   if (settings.speechDisabled) {
@@ -151,11 +176,15 @@ async function assertRobotSpeechEnabled(
   if (settings.outputTarget !== 'robot') {
     throw new DOMException('Speech output target is no longer set to robot', 'AbortError');
   }
-  const effectiveProvider = resolveEffectiveTTSProvider(settings, mode);
+  const route = resolveFeatureTTSRoute(settings, { mode, source });
+  if (route.muted) {
+    throw new DOMException(`Speech is muted for feature: ${route.feature}`, 'AbortError');
+  }
+  const effectiveProvider = resolveEffectiveTTSProvider(settings, mode, source);
   if (!getTTSProviderCapabilities(effectiveProvider)?.robotSpeechFormat) {
     throw new Error(`Unsupported robot speech TTS provider: ${effectiveProvider}`);
   }
-  return effectiveProvider as TTSProvider;
+  return { provider: effectiveProvider as TTSProvider, settings };
 }
 
 export function getRobotSpeakerSession(): string | undefined {
@@ -168,15 +197,10 @@ export function getRobotSpeakerSession(): string | undefined {
   return speakerReady ? observation?.sessionId : undefined;
 }
 
-function getRobotVolumePercent(username: string): number | undefined {
-  const config = readVoiceConfig(username);
-  const configuredRobotVolume = config.tts?.robotVolumePercent;
-  return typeof configuredRobotVolume === 'number'
-    && Number.isFinite(configuredRobotVolume)
-    && configuredRobotVolume >= 1
-    && configuredRobotVolume <= 100
-    ? configuredRobotVolume
-    : undefined;
+function getActiveRobotFace(): string | undefined {
+  const observation = getLatestEnvironmentObservation();
+  const body = observation?.state?.body as Record<string, unknown> | undefined;
+  return body && typeof body.activeFace === 'string' ? body.activeFace : undefined;
 }
 
 export function normalizeRobotSpeechText(text: string): string {
@@ -188,7 +212,11 @@ export async function* prepareRobotSpeechChunks(
   options: RobotSpeechOptions,
 ): AsyncGenerator<{ action: Partial<EnvironmentAction>; index: number; totalChunks: number }> {
   const speechMode: TTSDialogueMode = options.mode ?? (options.innerMode ? 'inner' : 'conversation');
-  const effectiveProvider = await assertRobotSpeechEnabled(options.username, speechMode);
+  const { provider: effectiveProvider, settings } = await assertRobotSpeechEnabled(
+    options.username,
+    speechMode,
+    options.source,
+  );
   const text = normalizeRobotSpeechText(options.text);
   if (!text) throw new Error('Robot speech contains no speakable text');
   const verifiedBridgeSessionId = resolveEnvironmentSessionId(options.sessionId, {
@@ -201,8 +229,16 @@ export async function* prepareRobotSpeechChunks(
     return speakerSessionId || (!hasBridgeState && typeof options.sessionId === 'string' ? options.sessionId.trim() : '');
   })();
   if (!sessionId) throw new Error('The Environment Bridge robot speaker is not ready');
-  const service = createTTSService(effectiveProvider, options.username, { mode: speechMode });
-  const robotVolumePercent = getRobotVolumePercent(options.username);
+  const service = createTTSService(effectiveProvider, options.username, {
+    mode: speechMode,
+    source: options.source,
+  });
+  const { robotVolumePercent, kiolecForcePcmForVolume } = computeRobotSpeechVolume(
+    settings,
+    effectiveProvider,
+    speechMode,
+    options.source,
+  );
   const innerMode = options.innerMode ?? (speechMode === 'inner');
   let count = 0;
   for await (const chunk of service.synthesizeRobotFrames(text, {
@@ -213,14 +249,28 @@ export async function* prepareRobotSpeechChunks(
     requestId: options.requestId,
     chunkPolicy: ROBOT_SPEECH_CHUNK_POLICY,
     mode: speechMode,
+    source: options.source,
     innerMode,
     affect: options.affect,
     robotVolumePercent,
   })) {
     options.signal?.throwIfAborted();
-    await assertRobotSpeechEnabled(options.username, speechMode);
+    await assertRobotSpeechEnabled(options.username, speechMode, options.source);
     const artifact = chunk.format === 'kiolec_v2'
-      ? stageRobotSpeech({ format: 'kiolec_v2', kiolec: chunk.kiolec, durationMs: chunk.durationMs })
+      ? (kiolecForcePcmForVolume && robotVolumePercent !== undefined
+        ? (() => {
+            const rawPcm = synthesizeKiolecPcm(chunk.kiolec, getActiveRobotFace());
+            const remainder = rawPcm.length % 640;
+            const alignedPcm = remainder === 0
+              ? rawPcm
+              : Buffer.concat([rawPcm, Buffer.alloc(640 - remainder)]);
+            return stageRobotSpeech({
+              format: 'pcm_s16le',
+              pcm: scaleRobotSpeechVolume(alignedPcm, robotVolumePercent),
+              durationMs: Math.round((alignedPcm.length / 640) * 20),
+            });
+          })()
+        : stageRobotSpeech({ format: 'kiolec_v2', kiolec: chunk.kiolec, durationMs: chunk.durationMs }))
       : stageRobotSpeech({ format: 'pcm_s16le', pcm: chunk.pcm, durationMs: chunk.durationMs });
     count++;
     yield {
@@ -261,13 +311,13 @@ export async function runRobotSpeechWork(
   const actionIds: string[] = [];
   const speechMode: TTSDialogueMode = input.mode ?? (input.innerMode ? 'inner' : 'conversation');
   try {
-    await assertRobotSpeechEnabled(username, speechMode);
+    await assertRobotSpeechEnabled(username, speechMode, input.source);
     const { admitDurableChildDispatch } = await import('../durable-execution/runtime.js');
     for await (const prepared of prepareRobotSpeechChunks({ ...input, username, signal })) {
       let artifactCommitted = false;
       try {
         signal.throwIfAborted();
-        await assertRobotSpeechEnabled(username, speechMode);
+        await assertRobotSpeechEnabled(username, speechMode, input.source);
         const durable = await admitDurableChildDispatch(
           username,
           `speech-chunk:${prepared.index}`,

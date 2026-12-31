@@ -65,6 +65,7 @@ const queueStreamConnections = new Map<string, QueueStreamConnection[]>();
 function resolveConfiguredItemProvider(
   username: string,
   mode: TTSDialogueMode,
+  source?: string,
   fallback?: TTSProvider,
 ): TTSProvider | undefined {
   try {
@@ -88,8 +89,16 @@ function resolveConfiguredItemProvider(
     const innerProvider = typeof profileTts?.innerProvider === 'string'
       ? profileTts.innerProvider
       : (typeof globalTts?.innerProvider === 'string' ? globalTts.innerProvider : undefined);
+    const featureProviders = {
+      ...(globalTts?.featureProviders && typeof globalTts.featureProviders === 'object' && !Array.isArray(globalTts.featureProviders)
+        ? globalTts.featureProviders as Record<string, any>
+        : {}),
+      ...(profileTts?.featureProviders && typeof profileTts.featureProviders === 'object' && !Array.isArray(profileTts.featureProviders)
+        ? profileTts.featureProviders as Record<string, any>
+        : {}),
+    };
     if (!baseProvider) return fallback;
-    const resolved = resolveEffectiveTTSProvider({ provider: baseProvider, innerProvider }, mode);
+    const resolved = resolveEffectiveTTSProvider({ provider: baseProvider, innerProvider, featureProviders }, mode, source);
     return isSupportedTTSProvider(resolved) ? resolved : fallback;
   } catch {
     return fallback;
@@ -258,7 +267,7 @@ async function* ttsQueueEvents(
       // Preparing audio confers no playback lease. Publish queued text, mode, and
       // effective provider to the active consumer while the current utterance keeps its lease.
       const items = peekTTSQueue(username).map(({ id, text, mode, provider, source, generation }) => {
-        const effectiveProvider = resolveConfiguredItemProvider(username, mode, provider);
+        const effectiveProvider = resolveConfiguredItemProvider(username, mode, source, provider);
         return {
           id,
           text,
@@ -274,7 +283,12 @@ async function* ttsQueueEvents(
         push(data('prepare', { items }));
       }
       if (claim.item) {
-        const effectiveProvider = resolveConfiguredItemProvider(username, claim.item.mode, claim.item.provider);
+        const effectiveProvider = resolveConfiguredItemProvider(
+          username,
+          claim.item.mode,
+          claim.item.source,
+          claim.item.provider,
+        );
         push(data('tts', {
           item: {
             ...claim.item,

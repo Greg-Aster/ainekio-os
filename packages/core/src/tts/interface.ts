@@ -9,6 +9,29 @@ export type TTSProvider = 'piper' | 'kokoro' | 'kiolec';
 export type TTSDialogueMode = 'conversation' | 'inner';
 export type TTSInnerProvider = 'same' | TTSProvider;
 
+export const TTS_FEATURE_KEYS = [
+  'conversation', 'embodiedInner', 'curiosity', 'innerCuriosity',
+  'reflector', 'dreamer', 'trainOfThought', 'readAloud',
+] as const;
+
+export type TTSFeatureKey = typeof TTS_FEATURE_KEYS[number];
+export type TTSFeatureSelection = 'default' | 'muted' | TTSProvider;
+export type TTSFeatureProviders = Partial<Record<TTSFeatureKey, TTSFeatureSelection>>;
+
+export interface TTSVolumeConfig {
+  masterPercent: number;
+  robotPercent: number;
+  kokoroPercent: number;
+  kiolecPercent: number;
+  piperPercent: number;
+  innerPercent: number;
+}
+
+export const DEFAULT_TTS_VOLUME_CONFIG: Readonly<TTSVolumeConfig> = Object.freeze({
+  masterPercent: 100, robotPercent: 90, kokoroPercent: 100,
+  kiolecPercent: 100, piperPercent: 100, innerPercent: 100,
+});
+
 export interface TTSAffectScalars {
   /** [-1..1] emotional valence */
   valence?: number;
@@ -47,6 +70,10 @@ export interface TTSSynthesizeOptions {
   kiolec?: Partial<KiolecConfig>;
   /** Optional robot speaker volume percentage (1..100) for host-rendered PCM providers */
   robotVolumePercent?: number;
+  /** When true, Kiolec robot delivery renders scaled PCM instead of unscaled KLC2 packets */
+  kiolecForcePcmForVolume?: boolean;
+  /** Originating cognitive workflow or UI feature identifier */
+  source?: string;
   /** Additional provider-specific options */
   [key: string]: any;
 }
@@ -62,48 +89,19 @@ export interface TTSStreamChunk {
 }
 
 export type TTSRobotSpeechChunk =
-  | {
-      format: 'pcm_s16le';
-      index: number;
-      total: number;
-      text: string;
-      pcm: Buffer;
-      durationMs: number;
-    }
-  | {
-      format: 'kiolec_v2';
-      index: number;
-      total: number;
-      text: string;
-      kiolec: Buffer;
-      durationMs: number;
-    };
+  | { format: 'pcm_s16le'; index: number; total: number; text: string; pcm: Buffer; durationMs: number }
+  | { format: 'kiolec_v2'; index: number; total: number; text: string; kiolec: Buffer; durationMs: number };
 
 export interface TTSProviderCapabilities {
-  /** Supports phrase-by-phrase streaming WAV synthesis (`synthesizeStream`). */
   streamingWav: boolean;
-  /** Supported robot speech wire format (`null` if unsupported). */
   robotSpeechFormat: 'kiolec_v2' | 'pcm_s16le' | null;
-  /** Whether the provider requires a background server in `etc/voice-servers.json`. */
   requiresExternalDaemon: boolean;
 }
 
 export const TTS_PROVIDER_CAPABILITIES: Readonly<Record<TTSProvider, Readonly<TTSProviderCapabilities>>> = Object.freeze({
-  kokoro: Object.freeze({
-    streamingWav: true,
-    robotSpeechFormat: 'pcm_s16le',
-    requiresExternalDaemon: true,
-  }),
-  piper: Object.freeze({
-    streamingWav: true,
-    robotSpeechFormat: 'pcm_s16le',
-    requiresExternalDaemon: false,
-  }),
-  kiolec: Object.freeze({
-    streamingWav: true,
-    robotSpeechFormat: 'kiolec_v2',
-    requiresExternalDaemon: false,
-  }),
+  kokoro: Object.freeze({ streamingWav: true, robotSpeechFormat: 'pcm_s16le', requiresExternalDaemon: true }),
+  piper: Object.freeze({ streamingWav: true, robotSpeechFormat: 'pcm_s16le', requiresExternalDaemon: false }),
+  kiolec: Object.freeze({ streamingWav: true, robotSpeechFormat: 'kiolec_v2', requiresExternalDaemon: false }),
 });
 
 export function isSupportedTTSProvider(value: unknown): value is TTSProvider {
@@ -114,21 +112,137 @@ export function isSupportedTTSInnerProvider(value: unknown): value is TTSInnerPr
   return value === 'same' || isSupportedTTSProvider(value);
 }
 
-/**
- * Canonical single resolver for per-mode TTS provider selection.
- * Returns `settings.innerProvider` when `mode === 'inner'` and `innerProvider` is set and not `'same'`;
- * otherwise returns `settings.provider`.
- */
-export function resolveEffectiveTTSProvider(
-  settings: { provider: TTSProvider; innerProvider?: TTSInnerProvider | null },
-  mode?: TTSDialogueMode,
-): TTSProvider;
-export function resolveEffectiveTTSProvider(
-  settings: { provider: string; innerProvider?: string | null },
-  mode?: TTSDialogueMode,
-): string;
-export function resolveEffectiveTTSProvider(
-  settings: { provider: string; innerProvider?: string | null },
+const FEATURE_KEY_SET = new Set<string>(TTS_FEATURE_KEYS);
+
+export function isSupportedTTSFeatureKey(value: unknown): value is TTSFeatureKey {
+  return typeof value === 'string' && FEATURE_KEY_SET.has(value);
+}
+
+export function isSupportedTTSFeatureSelection(value: unknown): value is TTSFeatureSelection {
+  return value === 'default' || value === 'muted' || isSupportedTTSProvider(value);
+}
+
+function hasForbiddenObjectKeys(obj: Record<string, unknown>): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, '__proto__')
+    || Object.prototype.hasOwnProperty.call(obj, 'constructor')
+    || Object.prototype.hasOwnProperty.call(obj, 'prototype');
+}
+
+export function parseOptionalTTSFeatureProviders(raw: unknown): TTSFeatureProviders | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (hasForbiddenObjectKeys(obj)) return null;
+  const out: TTSFeatureProviders = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (!isSupportedTTSFeatureKey(key)) return null;
+    if (value === undefined) continue;
+    if (!isSupportedTTSFeatureSelection(value)) return null;
+    out[key] = value;
+  }
+  return out;
+}
+
+export function normalizeTTSFeatureProviders(raw: unknown): TTSFeatureProviders {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: TTSFeatureProviders = {};
+  for (const key of TTS_FEATURE_KEYS) {
+    const val = obj[key];
+    if (isSupportedTTSFeatureSelection(val) && val !== 'default') {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function parseOptionalTTSVolumeConfig(raw: unknown): Partial<TTSVolumeConfig> | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (hasForbiddenObjectKeys(obj)) return null;
+  const bounds: ReadonlyArray<readonly [keyof TTSVolumeConfig, number, number]> = [
+    ['masterPercent', 0, 100],
+    ['robotPercent', 1, 100],
+    ['kokoroPercent', 10, 100],
+    ['kiolecPercent', 10, 100],
+    ['piperPercent', 10, 100],
+    ['innerPercent', 10, 100],
+  ];
+  const allowedKeys = new Set<string>(bounds.map(([k]) => k));
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.has(key)) return null;
+  }
+  const out: Partial<TTSVolumeConfig> = {};
+  for (const [key, min, max] of bounds) {
+    const val = obj[key];
+    if (val === undefined) continue;
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < min || val > max) return null;
+    out[key] = Math.round(val);
+  }
+  return out;
+}
+
+export function normalizeTTSVolumeConfig(
+  raw: unknown,
+  legacyRobotVolumePercent?: unknown,
+): TTSVolumeConfig {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  const clampInt = (val: unknown, min: number, max: number, fallback: number): number => (
+    typeof val === 'number' && Number.isFinite(val)
+      ? Math.round(Math.min(max, Math.max(min, val)))
+      : fallback
+  );
+  const robotFallback = typeof legacyRobotVolumePercent === 'number' && Number.isFinite(legacyRobotVolumePercent)
+    ? Math.round(Math.min(100, Math.max(1, legacyRobotVolumePercent)))
+    : DEFAULT_TTS_VOLUME_CONFIG.robotPercent;
+  return {
+    masterPercent: clampInt(obj.masterPercent, 0, 100, DEFAULT_TTS_VOLUME_CONFIG.masterPercent),
+    robotPercent: clampInt(obj.robotPercent, 1, 100, robotFallback),
+    kokoroPercent: clampInt(obj.kokoroPercent, 10, 100, DEFAULT_TTS_VOLUME_CONFIG.kokoroPercent),
+    kiolecPercent: clampInt(obj.kiolecPercent, 10, 100, DEFAULT_TTS_VOLUME_CONFIG.kiolecPercent),
+    piperPercent: clampInt(obj.piperPercent, 10, 100, DEFAULT_TTS_VOLUME_CONFIG.piperPercent),
+    innerPercent: clampInt(obj.innerPercent, 10, 100, DEFAULT_TTS_VOLUME_CONFIG.innerPercent),
+  };
+}
+
+export function resolveTTSFeatureKey(
+  source?: string | null,
+  mode: TTSDialogueMode = 'conversation',
+): TTSFeatureKey {
+  const normalized = typeof source === 'string' ? source.trim().toLowerCase() : '';
+  if (normalized === 'environment-mode-inner') return 'embodiedInner';
+  if (normalized === 'curiosity') return 'curiosity';
+  if (normalized === 'inner-curiosity') return 'innerCuriosity';
+  if (normalized === 'reflector') return 'reflector';
+  if (normalized === 'dreamer' || normalized === 'daydreamer') return 'dreamer';
+  if (normalized === 'train-of-thought') return 'trainOfThought';
+  if (normalized === 'architecture-map' || normalized === 'read-aloud' || normalized === 'message-replay') {
+    return 'readAloud';
+  }
+  return mode === 'inner' ? 'embodiedInner' : 'conversation';
+}
+
+export function isInnerTTSFeature(feature: TTSFeatureKey, mode: TTSDialogueMode = 'conversation'): boolean {
+  if (mode === 'inner') return true;
+  return feature === 'embodiedInner'
+    || feature === 'innerCuriosity'
+    || feature === 'reflector'
+    || feature === 'dreamer'
+    || feature === 'trainOfThought';
+}
+
+export interface TTSRoutingSettingsLike {
+  provider: string;
+  innerProvider?: string | null;
+  speakInnerDialogue?: boolean;
+  featureProviders?: TTSFeatureProviders | null;
+}
+
+function resolveFallbackModeProvider(
+  settings: TTSRoutingSettingsLike,
   mode: TTSDialogueMode = 'conversation',
 ): string {
   if (
@@ -139,27 +253,196 @@ export function resolveEffectiveTTSProvider(
   ) {
     return settings.innerProvider.trim();
   }
+  const convOverride = settings.featureProviders?.conversation;
+  if (isSupportedTTSProvider(convOverride)) {
+    return convOverride;
+  }
   return settings.provider;
 }
 
+export function resolveFeatureTTSRoute(
+  settings: TTSRoutingSettingsLike,
+  options: {
+    feature?: TTSFeatureKey;
+    source?: string | null;
+    mode?: TTSDialogueMode;
+    nodeDefaultMuted?: boolean;
+  } = {},
+): { feature: TTSFeatureKey; muted: boolean; provider: string; explicitSelection?: TTSFeatureSelection } {
+  const mode = options.mode ?? 'conversation';
+  const feature = options.feature ?? resolveTTSFeatureKey(options.source, mode);
+  const explicit = settings.featureProviders?.[feature];
+  const fallbackMode: TTSDialogueMode = isInnerTTSFeature(feature, mode) ? 'inner' : mode;
+  const fallbackProvider = resolveFallbackModeProvider(settings, fallbackMode);
+
+  if (explicit === 'muted') {
+    return { feature, muted: true, provider: fallbackProvider, explicitSelection: explicit };
+  }
+  if (isSupportedTTSProvider(explicit)) {
+    return { feature, muted: false, provider: explicit, explicitSelection: explicit };
+  }
+  const defaultMuted = options.nodeDefaultMuted === true && !(mode === 'inner' && settings.speakInnerDialogue === true);
+  return {
+    feature,
+    muted: defaultMuted,
+    provider: fallbackProvider,
+    ...(explicit ? { explicitSelection: explicit } : {}),
+  };
+}
+
 /**
- * Returns true when either outward conversation or inner dialogue resolves to a provider
- * requiring the managed external daemon (e.g. `'kokoro'`), and false when all effective
- * lanes run in-process or without that daemon (`'kiolec'` / `'piper'`).
+ * Canonical single resolver for per-mode / per-feature TTS provider selection.
+ * Honors explicit `featureProviders` overrides first, then `settings.innerProvider`
+ * when `mode === 'inner'` (and not `'same'`), otherwise `settings.provider`.
+ */
+export function resolveEffectiveTTSProvider(
+  settings: { provider: TTSProvider; innerProvider?: TTSInnerProvider | null; featureProviders?: TTSFeatureProviders | null },
+  mode?: TTSDialogueMode,
+  source?: string | null,
+): TTSProvider;
+export function resolveEffectiveTTSProvider(
+  settings: { provider: string; innerProvider?: string | null; featureProviders?: TTSFeatureProviders | null },
+  mode?: TTSDialogueMode,
+  source?: string | null,
+): string;
+export function resolveEffectiveTTSProvider(
+  settings: { provider: string; innerProvider?: string | null; featureProviders?: TTSFeatureProviders | null },
+  mode: TTSDialogueMode = 'conversation',
+  source?: string | null,
+): string {
+  if (settings.featureProviders && (source || mode === 'conversation')) {
+    const feature = resolveTTSFeatureKey(source, mode);
+    const explicit = settings.featureProviders[feature];
+    if (isSupportedTTSProvider(explicit)) {
+      return explicit;
+    }
+  }
+  return resolveFallbackModeProvider(settings, mode);
+}
+
+/**
+ * Collect all unmuted TTS providers that may be invoked under the current routing settings.
+ */
+export function resolveActiveTTSProviders(settings: TTSRoutingSettingsLike): Set<string> {
+  const active = new Set<string>();
+  const convExplicit = settings.featureProviders?.conversation;
+  if (convExplicit !== 'muted') {
+    active.add(resolveFallbackModeProvider(settings, 'conversation'));
+  }
+  const innerDefaultProvider = resolveFallbackModeProvider(settings, 'inner');
+  if (settings.speakInnerDialogue !== false) {
+    active.add(innerDefaultProvider);
+  }
+  for (const key of TTS_FEATURE_KEYS) {
+    const sel = settings.featureProviders?.[key];
+    if (isSupportedTTSProvider(sel)) {
+      active.add(sel);
+    } else if (sel === undefined || sel === 'default') {
+      if (!isInnerTTSFeature(key, key === 'conversation' || key === 'curiosity' || key === 'readAloud' ? 'conversation' : 'inner')) {
+        active.add(resolveFallbackModeProvider(settings, 'conversation'));
+      }
+    }
+  }
+  if (active.size === 0) {
+    active.add(settings.provider);
+  }
+  return active;
+}
+
+/**
+ * Returns true when any active voice route resolves to a provider requiring the
+ * managed external daemon (e.g. `'kokoro'`), and false when all effective lanes
+ * run in-process or without that daemon (`'kiolec'` / `'piper'`).
  */
 export function ttsSettingsRequireExternalDaemon(
-  settings: { provider: string; innerProvider?: string | null },
+  settings: TTSRoutingSettingsLike,
   daemonId?: 'kokoro',
 ): boolean {
-  const convProvider = resolveEffectiveTTSProvider(settings, 'conversation');
-  const innerProvider = resolveEffectiveTTSProvider(settings, 'inner');
+  const candidates = new Set<string>([
+    ...resolveActiveTTSProviders(settings),
+    resolveFallbackModeProvider(settings, 'inner'),
+  ]);
   if (daemonId === 'kokoro') {
-    return convProvider === 'kokoro' || innerProvider === 'kokoro';
+    return candidates.has('kokoro');
   }
-  return Boolean(
-    getTTSProviderCapabilities(convProvider)?.requiresExternalDaemon
-    || getTTSProviderCapabilities(innerProvider)?.requiresExternalDaemon,
-  );
+  for (const candidate of candidates) {
+    if (getTTSProviderCapabilities(candidate)?.requiresExternalDaemon) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function getProviderVolumePercent(
+  volume: Partial<TTSVolumeConfig> | undefined | null,
+  provider: string,
+): number {
+  if (!volume) return 100;
+  if (provider === 'kokoro' && typeof volume.kokoroPercent === 'number') return volume.kokoroPercent;
+  if (provider === 'kiolec' && typeof volume.kiolecPercent === 'number') return volume.kiolecPercent;
+  if (provider === 'piper' && typeof volume.piperPercent === 'number') return volume.piperPercent;
+  return 100;
+}
+
+export function computeBrowserSpeechGain(
+  volume: Partial<TTSVolumeConfig> | undefined | null,
+  provider: string,
+  mode: TTSDialogueMode = 'conversation',
+  source?: string | null,
+): number {
+  if (!volume) return 1;
+  const master = typeof volume.masterPercent === 'number' && Number.isFinite(volume.masterPercent)
+    ? Math.min(100, Math.max(0, volume.masterPercent)) / 100
+    : 1;
+  const providerGain = Math.min(100, Math.max(10, getProviderVolumePercent(volume, provider))) / 100;
+  const feature = resolveTTSFeatureKey(source, mode);
+  const innerGain = isInnerTTSFeature(feature, mode) && typeof volume.innerPercent === 'number' && Number.isFinite(volume.innerPercent)
+    ? Math.min(100, Math.max(10, volume.innerPercent)) / 100
+    : 1;
+  return Math.min(1, Math.max(0, master * providerGain * innerGain));
+}
+
+export function computeRobotSpeechVolume(
+  settings: {
+    volume?: Partial<TTSVolumeConfig> | null;
+    robotVolumePercent?: number;
+  },
+  provider: string,
+  mode: TTSDialogueMode = 'conversation',
+  source?: string | null,
+): { robotVolumePercent?: number; kiolecForcePcmForVolume: boolean } {
+  const configuredBase = typeof settings.volume?.robotPercent === 'number' && Number.isFinite(settings.volume.robotPercent)
+    ? Math.min(100, Math.max(1, settings.volume.robotPercent))
+    : (typeof settings.robotVolumePercent === 'number' && Number.isFinite(settings.robotVolumePercent)
+        && settings.robotVolumePercent >= 1 && settings.robotVolumePercent <= 100
+      ? settings.robotVolumePercent
+      : undefined);
+  const providerTrim = Math.min(100, Math.max(10, getProviderVolumePercent(settings.volume, provider))) / 100;
+  const feature = resolveTTSFeatureKey(source, mode);
+  const innerTrim = isInnerTTSFeature(feature, mode) && typeof settings.volume?.innerPercent === 'number' && Number.isFinite(settings.volume.innerPercent)
+    ? Math.min(100, Math.max(10, settings.volume.innerPercent)) / 100
+    : 1;
+  const relativeTrim = providerTrim * innerTrim;
+
+  if (provider === 'kiolec') {
+    if (relativeTrim >= 0.999) {
+      return { robotVolumePercent: undefined, kiolecForcePcmForVolume: false };
+    }
+    const base = configuredBase ?? 100;
+    return {
+      robotVolumePercent: Math.min(100, Math.max(1, Math.round(base * relativeTrim))),
+      kiolecForcePcmForVolume: true,
+    };
+  }
+
+  if (configuredBase === undefined && relativeTrim >= 0.999) {
+    return { robotVolumePercent: undefined, kiolecForcePcmForVolume: false };
+  }
+  const base = configuredBase ?? 100;
+  return {
+    robotVolumePercent: Math.min(100, Math.max(1, Math.round(base * relativeTrim))),
+    kiolecForcePcmForVolume: false,
+  };
 }
 
 export function getTTSProviderCapabilities(provider: string): Readonly<TTSProviderCapabilities> | null {
@@ -180,35 +463,11 @@ export interface TTSStatus {
 export interface ITextToSpeechService {
   readonly provider?: TTSProvider;
   readonly capabilities?: Readonly<TTSProviderCapabilities>;
-
-  /**
-   * Synthesize text to speech WAV buffer.
-   */
   synthesize(text: string, options?: TTSSynthesizeOptions): Promise<Buffer>;
-
-  /**
-   * Stream synthesized phrase WAV chunks.
-   */
   synthesizeStream(text: string, options?: TTSSynthesizeOptions): AsyncGenerator<TTSStreamChunk>;
-
-  /**
-   * Stream robot-ready speech chunks (`kiolec_v2` compact packets or `pcm_s16le` 16 kHz frames).
-   */
   synthesizeRobotFrames(text: string, options?: TTSSynthesizeOptions): AsyncGenerator<TTSRobotSpeechChunk>;
-
-  /**
-   * Get provider status and configuration.
-   */
   getStatus(): TTSStatus | Promise<TTSStatus>;
-
-  /**
-   * Clear provider cache (if applicable).
-   */
   clearCache?(): void;
-
-  /**
-   * Shutdown provider and cleanup resources (if applicable).
-   */
   shutdown?(): Promise<void>;
 }
 
@@ -281,6 +540,10 @@ export function parseOptionalKiolecOverrides(raw: unknown): Partial<KiolecConfig
 export interface TTSConfig {
   provider: TTSProvider;
   innerProvider?: TTSInnerProvider;
+  speakInnerDialogue?: boolean;
+  featureProviders?: TTSFeatureProviders;
+  volume?: TTSVolumeConfig;
+  robotVolumePercent?: number;
   piper?: PiperConfig;
   kokoro?: KokoroConfig;
   kiolec?: KiolecConfig;

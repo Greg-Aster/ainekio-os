@@ -22,6 +22,7 @@ import { readForegroundMindState } from '../../subconscious-governor/foreground-
 
 const LOGICAL_VOICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const LANG_CODE_RE = /^[A-Za-z-]{1,16}$/;
+const SOURCE_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 function isValidLogicalVoiceId(value: unknown): value is string {
   return (
@@ -88,9 +89,11 @@ function resolveUserProvider(
   username: string,
   role: string,
   mode: TTSDialogueMode = 'conversation',
+  source?: string,
 ): ProviderResolution {
   let profileProvider: unknown;
   let profileInnerProvider: unknown;
+  let profileFeatureProviders: unknown;
 
   if (role !== 'guest') {
     const profileRead = storageClient.readSync({
@@ -109,6 +112,7 @@ function resolveUserProvider(
       }
       profileProvider = parsed.tts?.provider;
       profileInnerProvider = parsed.tts?.innerProvider;
+      profileFeatureProviders = parsed.tts?.featureProviders;
     } else if (!profileRead.success && profileRead.error) {
       if (isProfileLockedError(new Error(profileRead.error))) {
         return { ok: false, status: 423, error: 'Profile is locked. Please unlock with your encryption password.' };
@@ -122,8 +126,9 @@ function resolveUserProvider(
 
   let globalProvider: unknown;
   let globalInnerProvider: unknown;
+  let globalFeatureProviders: unknown;
   const globalPath = path.join(systemPaths.etc, 'voice.json');
-  if ((profileProvider === undefined || profileInnerProvider === undefined) && fs.existsSync(globalPath)) {
+  if ((profileProvider === undefined || profileInnerProvider === undefined || profileFeatureProviders === undefined) && fs.existsSync(globalPath)) {
     const parsed = readJsonObject(fs.readFileSync(globalPath, 'utf8'));
     if (!parsed) {
       console.error('[TTS Stream] Invalid global voice configuration JSON');
@@ -131,18 +136,25 @@ function resolveUserProvider(
     }
     globalProvider = parsed.tts?.provider;
     globalInnerProvider = parsed.tts?.innerProvider;
+    globalFeatureProviders = parsed.tts?.featureProviders;
   }
 
   const configuredProvider = profileProvider ?? globalProvider;
   const configuredInnerProvider = profileInnerProvider ?? globalInnerProvider;
+  const mergedFeatureProviders = {
+    ...(globalFeatureProviders && typeof globalFeatureProviders === 'object' && !Array.isArray(globalFeatureProviders) ? globalFeatureProviders as Record<string, any> : {}),
+    ...(profileFeatureProviders && typeof profileFeatureProviders === 'object' && !Array.isArray(profileFeatureProviders) ? profileFeatureProviders as Record<string, any> : {}),
+  };
 
   if (typeof configuredProvider === 'string') {
     const effective = resolveEffectiveTTSProvider(
       {
         provider: configuredProvider,
         innerProvider: typeof configuredInnerProvider === 'string' ? configuredInnerProvider : undefined,
+        featureProviders: mergedFeatureProviders,
       },
       mode,
+      source,
     );
     if (isSupportedTTSProvider(effective)) {
       return { ok: true, provider: effective };
@@ -171,6 +183,7 @@ export const handleTtsStream: UnifiedHandler = async (req) => {
       langCode,
       requestId,
       mode,
+      source,
       innerMode,
       affect,
       kiolec,
@@ -186,6 +199,10 @@ export const handleTtsStream: UnifiedHandler = async (req) => {
 
     if (mode !== undefined && mode !== 'conversation' && mode !== 'inner') {
       return badRequestResponse('mode must be "conversation" or "inner"');
+    }
+
+    if (source !== undefined && (typeof source !== 'string' || !SOURCE_ID_RE.test(source))) {
+      return badRequestResponse('Invalid source');
     }
 
     if (innerMode !== undefined && typeof innerMode !== 'boolean') {
@@ -233,7 +250,7 @@ export const handleTtsStream: UnifiedHandler = async (req) => {
     if (isSupportedTTSProvider(provider)) {
       selectedProvider = provider;
     } else {
-      const resolved = resolveUserProvider(req.user.username, req.user.role, resolvedMode);
+      const resolved = resolveUserProvider(req.user.username, req.user.role, resolvedMode, source);
       if (!resolved.ok) {
         return errorResponse(resolved.error, resolved.status);
       }
@@ -250,6 +267,7 @@ export const handleTtsStream: UnifiedHandler = async (req) => {
     const resolvedAffect = parsedAffect ?? (selectedProvider === 'kiolec' ? readAmbientAffect(req.user.username) : undefined);
     const service = createTTSService(selectedProvider, req.user.username, {
       mode: resolvedMode,
+      ...(source ? { source } : {}),
       ...(parsedKiolec ? { kiolec: parsedKiolec } : {}),
     });
 
@@ -260,6 +278,7 @@ export const handleTtsStream: UnifiedHandler = async (req) => {
       langCode,
       requestId,
       mode: resolvedMode,
+      ...(source ? { source } : {}),
       innerMode: resolvedInnerMode,
       displayFace: activeDisplayFace,
       ...(parsedKiolec ? { kiolec: parsedKiolec } : {}),

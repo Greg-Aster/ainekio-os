@@ -17,10 +17,14 @@ const { storageClient } = await import('./storage-client.js');
 const { withUserContext } = await import('./context.js');
 const {
   clearTTSCache,
+  computeBrowserSpeechGain,
+  computeRobotSpeechVolume,
   createTTSService,
   generateSpeech,
   getTTSStatus,
   mixWAVBuffers,
+  resolveFeatureTTSRoute,
+  ttsSettingsRequireExternalDaemon,
 } = await import('./tts.js');
 const { PiperService } = await import('./tts/providers/piper-service.js');
 const { handleTtsGenerate } = await import('./api/handlers/tts.js');
@@ -590,5 +594,172 @@ test('innerProvider split routing and unsaved kiolec live-preview tuning work ac
     path: '/api/tts-stream',
     body: { text: 'Bad override', provider: 'kiolec', kiolec: { warmthTiltQ7: -5 } },
     user: userAuth,
+  } as any)).status, 400);
+});
+
+test('per-feature voice routing, mix volume balance, validation, and daemon detection work end-to-end', async () => {
+  const username = 'feature-mix-user';
+  writeProfile(username, voiceConfig('af_heart', 1.0));
+  const userAuth = { username, isAuthenticated: true, role: 'user' as const };
+
+  let kokoroCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/health')) return Response.json({ status: 'ok', device: 'cpu' });
+    if (String(url).endsWith('/synthesize')) {
+      kokoroCalls += 1;
+      requests.push(JSON.parse(String(init?.body)));
+      return new Response(Buffer.from('KOKORO_FEATURE_WAV'));
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  // Save per-feature routing & Kokoro/Kiolec/Inner volume balance
+  const saveRes = await handleSaveVoiceSettings({
+    method: 'POST',
+    path: '/api/voice-settings',
+    user: userAuth,
+    body: {
+      provider: 'kiolec',
+      innerProvider: 'kiolec',
+      speakInnerDialogue: false,
+      featureProviders: {
+        conversation: 'kiolec',
+        curiosity: 'kokoro',
+        dreamer: 'kiolec',
+        reflector: 'muted',
+        readAloud: 'kokoro',
+      },
+      volume: {
+        masterPercent: 80,
+        robotPercent: 85,
+        kokoroPercent: 95,
+        kiolecPercent: 60,
+        piperPercent: 100,
+        innerPercent: 50,
+      },
+    },
+  } as any);
+  assert.equal(saveRes.status, 200);
+
+  const getRes = await handleGetVoiceSettings({
+    method: 'GET',
+    path: '/api/voice-settings',
+    user: userAuth,
+  } as any);
+  assert.equal(getRes.status, 200);
+  const loaded = getRes.data as any;
+  assert.equal(loaded.provider, 'kiolec');
+  assert.deepEqual(loaded.featureProviders, {
+    conversation: 'kiolec',
+    curiosity: 'kokoro',
+    dreamer: 'kiolec',
+    reflector: 'muted',
+    readAloud: 'kokoro',
+  });
+  assert.deepEqual(loaded.volume, {
+    masterPercent: 80,
+    robotPercent: 85,
+    kokoroPercent: 95,
+    kiolecPercent: 60,
+    piperPercent: 100,
+    innerPercent: 50,
+  });
+  assert.equal(loaded.robotVolumePercent, 85);
+
+  // Daemon detection notices Kokoro assigned on secondary features even when provider & innerProvider are kiolec
+  assert.equal(
+    ttsSettingsRequireExternalDaemon({
+      provider: 'kiolec',
+      innerProvider: 'kiolec',
+      speakInnerDialogue: false,
+      featureProviders: loaded.featureProviders,
+    }, 'kokoro'),
+    true,
+  );
+  assert.equal(
+    ttsSettingsRequireExternalDaemon({
+      provider: 'kiolec',
+      innerProvider: 'kiolec',
+      speakInnerDialogue: false,
+      featureProviders: { curiosity: 'kiolec', dreamer: 'muted' },
+    }, 'kokoro'),
+    false,
+  );
+
+  // Selective unmuting & muting across features
+  assert.deepEqual(
+    resolveFeatureTTSRoute(loaded, { source: 'dreamer', mode: 'inner', nodeDefaultMuted: true }),
+    { feature: 'dreamer', muted: false, provider: 'kiolec', explicitSelection: 'kiolec' },
+  );
+  assert.deepEqual(
+    resolveFeatureTTSRoute(loaded, { source: 'reflector', mode: 'inner', nodeDefaultMuted: true }),
+    { feature: 'reflector', muted: true, provider: 'kiolec', explicitSelection: 'muted' },
+  );
+  assert.deepEqual(
+    resolveFeatureTTSRoute(loaded, { source: 'train-of-thought', mode: 'inner', nodeDefaultMuted: true }),
+    { feature: 'trainOfThought', muted: true, provider: 'kiolec' },
+  );
+
+  // /api/tts & /api/tts-stream resolve omitted provider from `source`
+  const convAudio = await handleTtsGenerate({
+    method: 'POST',
+    path: '/api/tts',
+    body: { text: 'Kiolec main conversation.', source: 'environment-mode' },
+    user: userAuth,
+  } as any);
+  assert.equal(convAudio.status, 200);
+  assert.equal(convAudio.binary?.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(kokoroCalls, 0);
+
+  const curiosityAudio = await handleTtsGenerate({
+    method: 'POST',
+    path: '/api/tts',
+    body: { text: 'Kokoro outward curiosity question?', source: 'curiosity' },
+    user: userAuth,
+  } as any);
+  assert.equal(curiosityAudio.status, 200);
+  assert.equal(curiosityAudio.binary?.toString(), 'KOKORO_FEATURE_WAV');
+  assert.equal(kokoroCalls, 1);
+
+  const readAloudStream = await handleTtsStream({
+    method: 'POST',
+    path: '/api/tts-stream',
+    body: { text: 'Reading architecture docs aloud.', source: 'architecture-map' },
+    user: userAuth,
+  } as any);
+  assert.equal(readAloudStream.status, 200);
+  for await (const _ of readAloudStream.stream!) { /* consume */ }
+  assert.equal(kokoroCalls, 2);
+
+  // Browser & robot mix gain computation
+  assert.ok(Math.abs(computeBrowserSpeechGain(loaded.volume, 'kokoro', 'conversation', 'curiosity') - (0.8 * 0.95)) < 1e-6);
+  assert.ok(Math.abs(computeBrowserSpeechGain(loaded.volume, 'kiolec', 'inner', 'dreamer') - (0.8 * 0.6 * 0.5)) < 1e-6);
+  assert.deepEqual(
+    computeRobotSpeechVolume({ volume: loaded.volume }, 'kiolec', 'conversation', 'environment-mode'),
+    { robotVolumePercent: Math.round(85 * 0.6), kiolecForcePcmForVolume: true },
+  );
+  assert.deepEqual(
+    computeRobotSpeechVolume({ volume: { ...loaded.volume, kiolecPercent: 100, innerPercent: 100 } }, 'kiolec', 'conversation'),
+    { robotVolumePercent: undefined, kiolecForcePcmForVolume: false },
+  );
+
+  // Reject invalid featureProviders or out-of-range volume values
+  assert.equal((await handleSaveVoiceSettings({
+    method: 'POST',
+    path: '/api/voice-settings',
+    user: userAuth,
+    body: { featureProviders: { unknownFeature: 'kokoro' } },
+  } as any)).status, 400);
+  assert.equal((await handleSaveVoiceSettings({
+    method: 'POST',
+    path: '/api/voice-settings',
+    user: userAuth,
+    body: { volume: { kiolecPercent: 5 } },
+  } as any)).status, 400);
+  assert.equal((await handleSaveVoiceSettings({
+    method: 'POST',
+    path: '/api/voice-settings',
+    user: userAuth,
+    body: { volume: { masterPercent: 120 } },
   } as any)).status, 400);
 });

@@ -30,6 +30,7 @@ import {
 import {
   getTTSProviderCapabilities,
   resolveEffectiveTTSProvider,
+  resolveFeatureTTSRoute,
   type TTSAffectScalars,
 } from '../../tts/interface.js';
 import { readForegroundMindState } from '../../subconscious-governor/foreground-mind.js';
@@ -53,6 +54,7 @@ interface TTSOutputDependencies {
     requestId: string;
     sessionId?: string;
     mode?: 'conversation' | 'inner';
+    source?: string;
     innerMode?: boolean;
     affect?: TTSAffectScalars;
     utteranceId?: string;
@@ -137,13 +139,23 @@ export async function deliverTTSOutput(
     return { accepted: false, deliveryId: '', route, reason };
   }
 
+  const featureRoute = resolveFeatureTTSRoute(settings, {
+    source: request.source,
+    mode: request.mode,
+  });
+  if (featureRoute.muted) {
+    const reason = `Speech is muted for feature: ${featureRoute.feature}`;
+    failOpenCoarticulation(reason);
+    return { accepted: false, deliveryId: '', route, reason };
+  }
+
   if (route === 'robot') {
     if (request.generation !== undefined && request.generation !== getTTSQueueState(request.username).generation) {
       const reason = 'Speech belongs to an interrupted user turn';
       failOpenCoarticulation(reason);
       return { accepted: false, deliveryId: '', route, reason };
     }
-    const effectiveProvider = resolveEffectiveTTSProvider(settings, request.mode);
+    const effectiveProvider = resolveEffectiveTTSProvider(settings, request.mode, request.source);
     if (!getTTSProviderCapabilities(effectiveProvider)?.robotSpeechFormat) {
       const reason = `Unsupported robot speech TTS provider: ${effectiveProvider}`;
       failOpenCoarticulation(reason);
@@ -178,7 +190,7 @@ export async function deliverTTSOutput(
         const work = request.execution.dispatch({ kind: 'coordinator_work', payload: {
           type: 'generic', handler: 'tts.robot-speech', resource: 'robot-speech-render', executionScope: 'invocation', source: 'system',
           username: request.username, maxAttempts: 1,
-          input: { text: request.text, mode: request.mode, sessionId: effectiveSessionId, requestId,
+          input: { text: request.text, mode: request.mode, source: request.source, sessionId: effectiveSessionId, requestId,
             generation: request.generation,
             ...(innerMode ? { innerMode: true } : {}),
             ...(affect ? { affect } : {}),
@@ -195,6 +207,7 @@ export async function deliverTTSOutput(
         requestId: dependencies.createRequestId(),
         sessionId: effectiveSessionId || undefined,
         mode: request.mode,
+        source: request.source,
         ...(innerMode ? { innerMode: true } : {}),
         ...(affect ? { affect } : {}),
         ...(request.utteranceId ? { utteranceId: request.utteranceId } : {}),
@@ -322,8 +335,27 @@ export const TTSNode: NodeDefinition = defineNode({
   execute: async (inputs, context, properties) => {
     // Use profile username (never a raw unmapped userId UUID)
     const username = resolveTargetUsername(context);
-    const unmutedByVoiceSetting = properties?.defaultMode === 'inner' && isInnerDialogueSpeechEnabled(username);
-    if (properties?.muted === true && !unmutedByVoiceSetting) {
+    const nodeSource = (typeof context.ttsSource === 'string' && context.ttsSource.trim())
+      || properties?.source
+      || context.cognitiveMode
+      || 'graph';
+    const nodeDefaultMode: 'conversation' | 'inner' = properties?.defaultMode === 'inner' ? 'inner' : 'conversation';
+    let featureRouteMuted = properties?.muted === true;
+    if (username && username !== 'anonymous' && username !== 'guest') {
+      try {
+        const settings = getSpeechOutputSettings(username);
+        const routeCheck = resolveFeatureTTSRoute(settings, {
+          source: nodeSource,
+          mode: nodeDefaultMode,
+          nodeDefaultMuted: properties?.muted === true,
+        });
+        featureRouteMuted = routeCheck.muted;
+      } catch {
+        const unmutedByVoiceSetting = properties?.defaultMode === 'inner' && isInnerDialogueSpeechEnabled(username);
+        featureRouteMuted = properties?.muted === true && !unmutedByVoiceSetting;
+      }
+    }
+    if (featureRouteMuted) {
       const mutedUser = username;
       const rawMutedBeats = Array.isArray(inputs?.speechBeats) ? inputs.speechBeats : [];
       for (const entry of rawMutedBeats) {
@@ -352,46 +384,30 @@ export const TTSNode: NodeDefinition = defineNode({
     }
 
     console.log('[TTS Node] Execute called:', {
-      username,
-      contextUsername: context.username,
-      contextUserId: context.userId,
-      inputKeys: Object.keys(inputs || {}),
-      hasInnerDialogue: !!inputs?.innerDialogue,
-      hasConversation: !!inputs?.conversation,
-      hasText: !!inputs?.text,
-      innerDialogueType: typeof inputs?.innerDialogue,
+      username, contextUsername: context.username, contextUserId: context.userId,
+      inputKeys: Object.keys(inputs || {}), hasInnerDialogue: !!inputs?.innerDialogue,
+      hasConversation: !!inputs?.conversation, hasText: !!inputs?.text,
     });
 
     if (!username || username === 'anonymous' || username === 'guest') {
       console.log('[TTS Node] Skipping - no authenticated user');
-      return {
-        queued: false,
-        reason: 'No authenticated user',
-      };
+      return { queued: false, reason: 'No authenticated user' };
     }
 
-    // Check for conversation input
     const conversationText = inputs['conversation'] || inputs.conversation;
     const conversationStr = typeof conversationText === 'string'
       ? conversationText
       : conversationText?.response || conversationText?.question || conversationText?.content || '';
-
-    // Check for inner dialogue input
     const innerText = inputs['innerDialogue'] || inputs.innerDialogue;
     const innerStr = typeof innerText === 'string'
       ? innerText
       : innerText?.reflection || innerText?.dream || innerText?.response || innerText?.content || '';
-
-    // Check for generic text input (backward compatibility)
     const genericText = inputs['text'] || inputs.text || inputs[0];
     const genericStr = typeof genericText === 'string'
       ? genericText
       : genericText?.response || genericText?.content || '';
 
-    const source = (typeof context.ttsSource === 'string' && context.ttsSource.trim())
-      || properties?.source
-      || context.cognitiveMode
-      || 'graph';
+    const source = nodeSource;
     const defaultMode = properties?.defaultMode || 'conversation';
     let queued = false;
     let conversationQueued = false;
@@ -401,11 +417,8 @@ export const TTSNode: NodeDefinition = defineNode({
     let lastDelivery: TTSOutputDelivery | undefined;
 
     console.log('[TTS Node] Parsed inputs:', {
-      conversationLength: conversationStr?.length || 0,
-      innerLength: innerStr?.length || 0,
-      genericLength: genericStr?.length || 0,
-      source,
-      defaultMode,
+      conversationLength: conversationStr?.length || 0, innerLength: innerStr?.length || 0,
+      genericLength: genericStr?.length || 0, source, defaultMode,
     });
 
     const deliver = async (
