@@ -956,7 +956,7 @@ function renderedComponent(file: string, dependencies: Record<string, unknown>, 
   } }).outputText;
   const context = vm.createContext({ ...globals, __renderState: initialState, exports: {}, require: (id: string) => {
     if (Object.hasOwn(dependencies, id)) return dependencies[id];
-    if ((id.startsWith('./server-status/') || id.startsWith('./chat-interface/')) && id.endsWith('.svelte')) {
+    if ((id.startsWith('./server-status/') || id.startsWith('./chat-interface/') || id.startsWith('./voice-settings/')) && id.endsWith('.svelte')) {
       return compileServerStatusSubcomponent(new URL(id, rootUrl), dependencies, globals, rootUrl);
     }
     return componentRequire(id);
@@ -1613,6 +1613,30 @@ test('Voice Settings previews preserve draft options, failed saves and request o
   assert.deepEqual((saved.at(-1) as Record<string, any>).kiolec, {
     rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true, tractScaleQ6: 72,
   });
+
+  // Loudness balance cross-trim, per-feature routing selection, per-feature preview, and saved payload.
+  state.handleBalanceChange(35); // +35 toward Kiolec -> Kokoro 65%, Kiolec 100%
+  state.handleVolumeChange({ masterPercent: 85, robotPercent: 75, innerPercent: 60 });
+  state.handleFeatureChange('dreamer', 'kiolec');
+  state.handleFeatureChange('readAloud', 'muted');
+  await state.handlePreviewFeature('dreamer', 'inner', 'dreamer');
+  assert.equal(spoken.at(-1)!.options.provider, 'kiolec');
+  assert.equal(spoken.at(-1)!.options.source, 'dreamer');
+  assert.deepEqual(JSON.parse(JSON.stringify(spoken.at(-1)!.options.volumeOverride)), {
+    masterPercent: 85, robotPercent: 75, kokoroPercent: 65, kiolecPercent: 100, piperPercent: 100, innerPercent: 60,
+  });
+  const spokenCountBeforeMuted = spoken.length;
+  state.handlePreviewFeature('readAloud', 'conversation', 'architecture-map');
+  assert.equal(spoken.length, spokenCountBeforeMuted, 'muted feature preview is a no-op');
+  assert.equal(await state.saveSettings(), true);
+  assert.deepEqual((saved.at(-1) as Record<string, any>).featureProviders, {
+    dreamer: 'kiolec',
+    readAloud: 'muted',
+  });
+  assert.deepEqual((saved.at(-1) as Record<string, any>).volume, {
+    masterPercent: 85, robotPercent: 75, kokoroPercent: 65, kiolecPercent: 100, piperPercent: 100, innerPercent: 60,
+  });
+  assert.equal((saved.at(-1) as Record<string, any>).robotVolumePercent, 75);
 });
 
 test('Voice Settings renders Kiolec tuning panel, presets, inner dialogue note, and Server Status displays Kiolec active in-process', () => {
@@ -1645,6 +1669,34 @@ test('Voice Settings renders Kiolec tuning panel, presets, inner dialogue note, 
   assert.match(voiceBody, /Confused/);
   assert.match(voiceBody, /Test Conversation Voice/);
   assert.match(voiceBody, /Test Inner Dialogue Voice/);
+  // Simultaneous panels + Volume & Balance + Feature Voice Routing controls:
+  assert.match(voiceBody, /Kokoro ONNX Settings/, 'Kokoro tuning card renders alongside Kiolec when both are active');
+  assert.match(voiceBody, /Kiolec Melodic Formant Tuning/, 'Kiolec tuning card renders alongside Kokoro when both are active');
+  assert.match(voiceBody, /id="voice-master-volume"/);
+  assert.match(voiceBody, /id="voice-robot-volume"/);
+  assert.match(voiceBody, /id="voice-kokoro-kiolec-balance"/);
+  assert.match(voiceBody, /id="feature-voice-dreamer"/);
+  assert.match(voiceBody, /id="feature-voice-curiosity"/);
+  assert.match(voiceBody, /id="feature-voice-readAloud"/);
+
+  // Also verify simultaneous rendering when primary is 'kiolec' and only one feature ('curiosity') selects 'kokoro':
+  const splitFeatureVoice = renderedComponent('./VoiceSettings.svelte', {
+    '../lib/client/composables/useTTS': { useTTS: () => ({}) },
+    '../lib/client/api-config': { apiFetch() { throw new Error('Rendering must not fetch'); } },
+  }, {}, {
+    loading: false,
+    config: {
+      provider: 'kiolec',
+      innerProvider: 'same',
+      featureProviders: { curiosity: 'kokoro' },
+      outputTarget: 'local',
+      kiolec: { tractScaleQ6: 64, rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true },
+      kokoro: { voice: 'af_heart', langCode: 'a', speed: 1.0, autoFallbackToPiper: true },
+    },
+  });
+  const splitFeatureBody = render(splitFeatureVoice).body;
+  assert.match(splitFeatureBody, /Kiolec Melodic Formant Tuning/);
+  assert.match(splitFeatureBody, /Kokoro ONNX Settings/);
 
   // ServerStatus / VoiceServicesSection: when all lanes resolve to Kiolec, show active in-process Kiolec TTS
   // and mark stopped/offline Kokoro daemon as Standby without a false banner-error.
@@ -1665,6 +1717,22 @@ test('Voice Settings renders Kiolec tuning panel, presets, inner dialogue note, 
   assert.match(statusBody, /No external Kokoro daemon required/);
   assert.match(statusBody, /Standby \(not required while Kiolec is active\)/);
   assert.doesNotMatch(statusBody, /Connection refused/);
+
+  // When a single feature ('curiosity') overrides to 'kokoro', Kokoro is no longer marked Standby.
+  const splitStatusComponent = renderedComponent('./ServerStatus.svelte', statusDeps, {}, {
+    loading: false,
+    voicePrefsLoaded: true,
+    voiceTtsProvider: 'kiolec',
+    voiceTtsInnerProvider: 'same',
+    voiceTtsFeatureProviders: { curiosity: 'kokoro' },
+    servers: [
+      { name: 'kokoro', displayName: 'Kokoro TTS', endpoint: '/api/kokoro-server', status: 'stopped', healthy: false, installed: true, details: { error: 'Connection refused' } },
+    ],
+  });
+  const splitStatusBody = render(splitStatusComponent).body;
+  assert.match(splitStatusBody, /Split voice routing enabled/);
+  assert.doesNotMatch(splitStatusBody, /Standby \(not required while Kiolec is active\)/);
+  assert.match(splitStatusBody, /Connection refused/);
 });
 
 test('TTSQueueConsumer forwards per-item mode and provider across split-mode preparation and playback', async () => {

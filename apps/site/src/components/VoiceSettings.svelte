@@ -3,15 +3,20 @@
   import { useTTS } from '../lib/client/composables/useTTS';
   import { calculateVoiceVolume } from '../lib/client/utils/audio-utils.js';
   import { apiFetch } from '../lib/client/api-config';
-  import {
-    applyAssistantSpeechPreference,
-    createClientId,
-  } from '../lib/client/assistant-speech-preference';
+  import { applyAssistantSpeechPreference, createClientId } from '../lib/client/assistant-speech-preference';
+  import VoiceMixAndRoutingSection from './voice-settings/VoiceMixAndRoutingSection.svelte';
+  import VoiceSttSection from './voice-settings/VoiceSttSection.svelte';
 
   interface PiperVoice { id: string; name: string; language: string; quality: string; }
   interface KokoroVoice { id: string; name: string; lang: string; gender: string; quality: string; isCustom?: boolean; }
   interface KiolecSettings { tractScaleQ6: number; rootMidiQ2: number; tempoScaleQ6: number; warmthTiltQ7: number; affectModulation: boolean; }
   type InnerVoiceProvider = 'same' | 'piper' | 'kokoro' | 'kiolec';
+  type FeatureKey = 'conversation' | 'embodiedInner' | 'curiosity' | 'innerCuriosity' | 'reflector' | 'dreamer' | 'trainOfThought' | 'readAloud';
+  type FeatureSelection = 'default' | 'muted' | 'piper' | 'kokoro' | 'kiolec';
+  interface VoiceVolumeSettings {
+    masterPercent: number; robotPercent: number; kokoroPercent: number;
+    kiolecPercent: number; piperPercent: number; innerPercent: number;
+  }
 
   interface VoiceConfig {
     systemVoiceControl?: {
@@ -24,6 +29,9 @@
     provider: 'piper' | 'kokoro' | 'kiolec';
     innerProvider?: InnerVoiceProvider;
     speakInnerDialogue?: boolean;
+    featureProviders?: Partial<Record<FeatureKey, FeatureSelection>>;
+    volume?: VoiceVolumeSettings;
+    robotVolumePercent?: number;
     outputTarget: 'local' | 'robot';
     speechDisabled?: boolean;
     kiolec?: KiolecSettings;
@@ -48,39 +56,19 @@
   }
 
   let config: VoiceConfig | null = null;
-  let savedOutputTarget: 'local' | 'robot' = 'local';
-  let savedSpeechDisabled = false;
-  let loading = true;
-  let saving = false;
-  let error: string | null = null;
-  let successMessage: string | null = null;
+  let savedOutputTarget: 'local' | 'robot' = 'local', savedSpeechDisabled = false;
+  let loading = true, saving = false, error: string | null = null, successMessage: string | null = null;
   let previewFace: NonNullable<import('../lib/client/composables/useTTS').KiolecPreviewTuning['facePreset']> = 'auto';
   let testText = 'Hello! This is a test of the text to speech system.';
   const ttsApi = useTTS();
-  let previewRequestId: string | null = null;
-  let testingVoice = false;
-  let ignoringSelfVoiceUpdate = false;
-  let externalSyncRead: AbortController | null = null;
-
-  let hardwareButtonsEnabled = false;
-
-  let vadTestRecording = false;
-  let vadTestVolume = 0;
-  let vadTestSpeaking = false;
-  let vadTestTranscription = '';
+  let previewRequestId: string | null = null, testingVoice = false, ignoringSelfVoiceUpdate = false;
+  let externalSyncRead: AbortController | null = null, hardwareButtonsEnabled = false;
+  let vadTestRecording = false, vadTestVolume = 0, vadTestSpeaking = false, vadTestTranscription = '';
   let vadTestError: string | null = null;
   interface VADCapture {
-    controller: AbortController;
-    chunks: Blob[];
-    startedAt: number;
-    contentType: string;
-    queryFormat: 'webm' | 'wav' | 'mp3';
-    recorder?: MediaRecorder;
-    stream?: MediaStream;
-    context?: AudioContext;
-    analyser?: AnalyserNode;
-    frame?: number;
-    silenceTimer?: number;
+    controller: AbortController; chunks: Blob[]; startedAt: number; contentType: string;
+    queryFormat: 'webm' | 'wav' | 'mp3'; recorder?: MediaRecorder; stream?: MediaStream;
+    context?: AudioContext; analyser?: AnalyserNode; frame?: number; silenceTimer?: number;
   }
   let vadCapture: VADCapture | null = null;
 
@@ -102,6 +90,65 @@
 
   function defaultKiolecSettings(): KiolecSettings {
     return { tractScaleQ6: 64, rootMidiQ2: 100, tempoScaleQ6: 46, warmthTiltQ7: 70, affectModulation: true };
+  }
+
+  const FEATURE_KEYS: readonly FeatureKey[] = [
+    'conversation', 'embodiedInner', 'curiosity', 'innerCuriosity', 'reflector', 'dreamer', 'trainOfThought', 'readAloud',
+  ];
+
+  function defaultVolumeSettings(robotFallback = 90): VoiceVolumeSettings {
+    return {
+      masterPercent: 100,
+      robotPercent: Math.max(1, Math.min(100, Math.round(robotFallback))),
+      kokoroPercent: 100,
+      kiolecPercent: 100,
+      piperPercent: 100,
+      innerPercent: 100,
+    };
+  }
+
+  function normalizeVolumeSettings(raw: any, robotFallback?: any): VoiceVolumeSettings {
+    const base = defaultVolumeSettings(typeof robotFallback === 'number' && Number.isFinite(robotFallback) ? robotFallback : 90);
+    if (!raw || typeof raw !== 'object') return base;
+    const cl = (v: any, min: number, max: number, fb: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : fb;
+    return {
+      masterPercent: cl(raw.masterPercent, 0, 100, base.masterPercent),
+      robotPercent: cl(raw.robotPercent, 1, 100, base.robotPercent),
+      kokoroPercent: cl(raw.kokoroPercent, 10, 100, base.kokoroPercent),
+      kiolecPercent: cl(raw.kiolecPercent, 10, 100, base.kiolecPercent),
+      piperPercent: cl(raw.piperPercent, 10, 100, base.piperPercent),
+      innerPercent: cl(raw.innerPercent, 10, 100, base.innerPercent),
+    };
+  }
+
+  function normalizeFeatureProviders(raw: any): Partial<Record<FeatureKey, FeatureSelection>> {
+    if (!raw || typeof raw !== 'object') return {};
+    const out: Partial<Record<FeatureKey, FeatureSelection>> = {};
+    for (const key of FEATURE_KEYS) {
+      const v = raw[key];
+      if (v === 'muted' || v === 'kokoro' || v === 'kiolec' || v === 'piper') out[key] = v;
+    }
+    return out;
+  }
+
+  function isProviderActiveInConfig(cfg: VoiceConfig | null, target: Provider): boolean {
+    if (!cfg) return false;
+    if (cfg.provider === target || cfg.innerProvider === target) return true;
+    const fp = cfg.featureProviders;
+    if (fp) {
+      for (const key of FEATURE_KEYS) {
+        if (fp[key] === target) return true;
+      }
+    }
+    return false;
+  }
+
+  function hasCustomBrowserMix(vol?: VoiceVolumeSettings): boolean {
+    return Boolean(vol && (
+      vol.masterPercent !== 100 || vol.kokoroPercent !== 100
+      || vol.kiolecPercent !== 100 || vol.piperPercent !== 100 || vol.innerPercent !== 100
+    ));
   }
 
   function formatKiolecPitch(rootMidiQ2: number): string {
@@ -137,6 +184,8 @@
     const innerProvider: InnerVoiceProvider =
       rawInner === 'piper' || rawInner === 'kokoro' || rawInner === 'kiolec' ? rawInner : 'same';
     const speakInnerDialogue = Boolean(raw.speakInnerDialogue ?? raw.tts?.speakInnerDialogue ?? false);
+    const featureProviders = normalizeFeatureProviders(raw.featureProviders ?? raw.tts?.featureProviders);
+    const volume = normalizeVolumeSettings(raw.volume ?? raw.tts?.volume, raw.robotVolumePercent ?? raw.tts?.robotVolumePercent);
     const outputTarget: 'local' | 'robot' = (raw.outputTarget ?? raw.tts?.outputTarget) === 'robot' ? 'robot' : 'local';
     const speechDisabled = Boolean(raw.speechDisabled ?? raw.tts?.speechDisabled ?? false);
     const kiolecRaw = raw.kiolec ?? raw.tts?.kiolec;
@@ -160,7 +209,8 @@
         ? kokoroRaw.customVoicepacks
         : undefined;
     return {
-      ...raw, provider, innerProvider, speakInnerDialogue, outputTarget, speechDisabled, kiolec,
+      ...raw, provider, innerProvider, speakInnerDialogue, featureProviders, volume,
+      robotVolumePercent: volume.robotPercent, outputTarget, speechDisabled, kiolec,
       ...(piperRaw ? {
         piper: {
           voices: piperVoices.map((v: any) => ({ id: v.id, name: v.name, language: v.language, quality: v.quality })),
@@ -260,6 +310,8 @@
       config = {
         ...config, provider: synced.provider, innerProvider: synced.innerProvider,
         speakInnerDialogue: synced.speakInnerDialogue, outputTarget: synced.outputTarget,
+        featureProviders: synced.featureProviders ?? config.featureProviders,
+        volume: synced.volume ?? config.volume,
         speechDisabled: synced.speechDisabled, kiolec: synced.kiolec ?? config.kiolec,
       };
     } catch {
@@ -278,6 +330,8 @@
         provider: config.provider,
         ...(config.innerProvider ? { innerProvider: config.innerProvider } : {}),
         ...(typeof config.speakInnerDialogue === 'boolean' ? { speakInnerDialogue: config.speakInnerDialogue } : {}),
+        ...(config.featureProviders ? { featureProviders: { ...config.featureProviders } } : {}),
+        ...(config.volume ? { volume: { ...config.volume }, robotVolumePercent: config.volume.robotPercent } : {}),
         outputTarget: config.outputTarget,
         speechDisabled: Boolean(config.speechDisabled),
         ...(config.kiolec ? { kiolec: { ...config.kiolec } } : {}),
@@ -376,6 +430,8 @@
         ttsApi.refreshVoiceSettings?.({
           provider: config.provider,
           ...(config.innerProvider ? { innerProvider: config.innerProvider } : {}),
+          ...(config.featureProviders ? { featureProviders: { ...config.featureProviders } } : {}),
+          ...(config.volume ? { volume: { ...config.volume } } : {}),
         });
       }
 
@@ -386,6 +442,8 @@
           const detail = config ? {
             provider: config.provider,
             ...(config.innerProvider ? { innerProvider: config.innerProvider } : {}),
+            ...(config.featureProviders ? { featureProviders: { ...config.featureProviders } } : {}),
+            ...(config.volume ? { volume: { ...config.volume } } : {}),
             outputTarget: config.outputTarget,
             speechDisabled: Boolean(config.speechDisabled),
           } : undefined;
@@ -407,7 +465,7 @@
     }
   }
 
-  async function testVoice(forceProvider?: Provider, previewMode?: 'conversation' | 'inner') {
+  async function testVoice(forceProvider?: Provider, previewMode?: 'conversation' | 'inner', previewSource?: string) {
     if (!config) return;
     const provider: Provider = forceProvider
       || (previewMode === 'inner' && config.innerProvider && config.innerProvider !== 'same'
@@ -426,6 +484,8 @@
         provider,
         requestId,
         ...(previewMode ? { mode: previewMode } : {}),
+        ...(previewSource ? { source: previewSource } : {}),
+        ...(hasCustomBrowserMix(config.volume) ? { volumeOverride: { ...config.volume! } } : {}),
       };
       if (provider === 'piper' && config.piper) {
         const piper = config.piper;
@@ -471,6 +531,50 @@
       innerProvider: next,
       ...(next === 'kiolec' && !config.kiolec ? { kiolec: defaultKiolecSettings() } : {}),
     };
+  }
+
+  function handleVolumeChange(patch: Partial<VoiceVolumeSettings>) {
+    if (!config) return;
+    const current = config.volume ?? defaultVolumeSettings(config.robotVolumePercent);
+    const next = normalizeVolumeSettings({ ...current, ...patch }, current.robotPercent);
+    config = { ...config, volume: next, robotVolumePercent: next.robotPercent };
+  }
+
+  function handleBalanceChange(balance: number) {
+    if (!config) return;
+    const b = Math.max(-90, Math.min(90, Math.round(balance)));
+    const kokoroPercent = b <= 0 ? 100 : Math.max(10, 100 - b);
+    const kiolecPercent = b >= 0 ? 100 : Math.max(10, 100 + b);
+    handleVolumeChange({ kokoroPercent, kiolecPercent });
+  }
+
+  function handleResetMix() {
+    if (!config) return;
+    handleVolumeChange({ masterPercent: 100, kokoroPercent: 100, kiolecPercent: 100, piperPercent: 100, innerPercent: 100 });
+  }
+
+  function handleFeatureChange(feature: FeatureKey, selection: FeatureSelection) {
+    if (!config) return;
+    const nextFeatures = { ...(config.featureProviders ?? {}) };
+    if (selection === 'default') delete nextFeatures[feature];
+    else nextFeatures[feature] = selection;
+    const nextProvider = feature === 'conversation' && (selection === 'kokoro' || selection === 'kiolec' || selection === 'piper')
+      ? selection
+      : config.provider;
+    config = {
+      ...config,
+      provider: nextProvider,
+      featureProviders: nextFeatures,
+      ...(selection === 'kiolec' && !config.kiolec ? { kiolec: defaultKiolecSettings() } : {}),
+    };
+  }
+
+  function handlePreviewFeature(feature: FeatureKey, mode: 'conversation' | 'inner', source: string) {
+    if (!config) return;
+    const sel = config.featureProviders?.[feature];
+    if (sel === 'muted') return;
+    const forced = sel === 'kokoro' || sel === 'kiolec' || sel === 'piper' ? sel : undefined;
+    void testVoice(forced, mode, source);
   }
 
   function selectVADRecorderFormat(): { mimeType?: string; contentType: string; queryFormat: 'webm' | 'wav' | 'mp3' } {
@@ -777,8 +881,24 @@
       </p>
     </div>
 
-    <!-- Kiolec Tuning Panel (shown whenever Conversation or Inner Dialogue uses Kiolec) -->
-    {#if (config.provider === 'kiolec' || config.innerProvider === 'kiolec') && config.kiolec}
+    <VoiceMixAndRoutingSection
+      volume={config.volume ?? defaultVolumeSettings(config.robotVolumePercent)}
+      featureProviders={config.featureProviders ?? {}}
+      primaryProvider={config.provider}
+      innerProvider={config.innerProvider ?? 'same'}
+      speakInnerDialogue={Boolean(config.speakInnerDialogue)}
+      piperActive={isProviderActiveInConfig(config, 'piper')}
+      {saving}
+      {testingVoice}
+      onVolumeChange={handleVolumeChange}
+      onBalanceChange={handleBalanceChange}
+      onResetMix={handleResetMix}
+      onFeatureChange={handleFeatureChange}
+      onPreviewFeature={handlePreviewFeature}
+    />
+
+    <!-- Kiolec Tuning Panel (shown whenever any feature or lane uses Kiolec) -->
+    {#if isProviderActiveInConfig(config, 'kiolec') && config.kiolec}
       <div class="bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-500/30 rounded-xl p-6 mb-6">
         <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
           <div>
@@ -849,15 +969,10 @@
         <div class="pt-5 border-t border-emerald-500/25">
           <label for="kiolec-face" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Face expression for Kiolec preview</label>
           <select id="kiolec-face" class="input-field" bind:value={previewFace} disabled={testingVoice || saving}>
-            <option value="auto">Auto · current face</option>
-            <option value="neutral">Neutral</option>
-            <option value="happy">Happy</option>
-            <option value="angry">Angry</option>
-            <option value="curious">Curious</option>
-            <option value="sleepy">Sleepy</option>
-            <option value="confused">Confused</option>
-            <option value="affectionate">Affectionate</option>
-            <option value="focused">Focused</option>
+            <option value="auto">Auto · current face</option><option value="neutral">Neutral</option>
+            <option value="happy">Happy</option><option value="angry">Angry</option><option value="curious">Curious</option>
+            <option value="sleepy">Sleepy</option><option value="confused">Confused</option>
+            <option value="affectionate">Affectionate</option><option value="focused">Focused</option>
           </select>
           <p class="mt-1 mb-4 text-xs text-gray-500 dark:text-gray-400">Preview only. The robot follows its displayed face during speech.</p>
           <label for="kiolec-test-text" class="block text-[0.95rem] font-semibold text-gray-800 dark:text-gray-100 mb-2">Live Preview (Browser Audio — Does Not Interrupt Body Control)</label>
@@ -875,7 +990,7 @@
     {/if}
 
     <!-- Provider-Specific Settings -->
-    {#if config.provider === 'piper' && config.piper}
+    {#if isProviderActiveInConfig(config, 'piper') && config.piper}
       <div class="bg-gray-50 dark:bg-gray-900 rounded-xl p-6 mb-6">
         <h4 class="m-0 mb-4 text-lg text-gray-800 dark:text-gray-100">Piper Settings</h4>
 
@@ -906,8 +1021,10 @@
           </button>
         </div>
       </div>
+    {/if}
 
-    {:else if config.provider === 'kokoro' && config.kokoro}
+    <!-- Provider-Specific Settings (shown simultaneously for every active provider across features) -->
+    {#if isProviderActiveInConfig(config, 'kokoro') && config.kokoro}
       <div class="bg-gray-50 dark:bg-gray-900 rounded-xl p-6 mb-6">
         <h4 class="m-0 mb-4 text-lg text-gray-800 dark:text-gray-100">Kokoro ONNX Settings</h4>
 
@@ -1024,159 +1141,23 @@
 
     <!-- STT Settings -->
     {#if config.stt}
-      <div class="mt-8 p-6 bg-gray-50 dark:bg-gray-800 border-2 border-gray-200 dark:border-gray-700 rounded-xl">
-        <h4 class="text-xl font-semibold text-gray-800 dark:text-gray-100 m-0 mb-5">🎤 Speech-to-Text (Whisper)</h4>
-
-        <div class="mb-6">
-          <label for="stt-model" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Model Size</label>
-          <select id="stt-model" bind:value={config.stt.model} disabled class="select-field">
-            <option value="tiny.en">Tiny (~75MB, fastest)</option>
-            <option value="base.en">Base (~140MB, balanced)</option>
-            <option value="small.en">Small (~460MB, more accurate)</option>
-            <option value="medium.en">Medium (~1.5GB, most accurate)</option>
-          </select>
-          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Shared system server setting from etc/voice-servers.json.</p>
-        </div>
-
-        <div class="mb-6">
-          <label for="stt-device" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Processing Device</label>
-          <select
-            id="stt-device"
-            bind:value={config.stt.device}
-            disabled={saving || !config.systemVoiceControl?.canConfigureDevices || config.systemVoiceControl?.whisperDeviceLockedByEnvironment}
-            class="select-field"
-          >
-            <option value="cpu">CPU</option>
-            <option value="cuda">GPU (CUDA)</option>
-          </select>
-          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
-            {#if config.systemVoiceControl?.whisperDeviceLockedByEnvironment}
-              Locked by the MH_WHISPER_DEVICE environment setting.
-            {:else if !config.systemVoiceControl?.canConfigureDevices}
-              Only the installation owner can change this shared system setting.
-            {:else}
-              Changing the device updates the shared server configuration and restarts Whisper if it is running.
-            {/if}
-          </p>
-        </div>
-
-        <div class="mb-6">
-          <label for="stt-compute-type" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Compute Type</label>
-          <select id="stt-compute-type" bind:value={config.stt.computeType} disabled class="select-field">
-            <option value="int8">INT8 (fastest, CPU-friendly)</option>
-            <option value="float16">FLOAT16 (balanced, GPU-optimized)</option>
-            <option value="float32">FLOAT32 (highest precision)</option>
-          </select>
-          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">This machine-level setting comes from etc/voice-servers.json.</p>
-        </div>
-
-        <div class="mb-6">
-          <label for="stt-language" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Language</label>
-          <select id="stt-language" bind:value={config.stt.language} disabled={saving} class="select-field">
-            <option value="en">English</option><option value="es">Spanish</option><option value="fr">French</option>
-            <option value="de">German</option><option value="it">Italian</option><option value="pt">Portuguese</option>
-            <option value="ja">Japanese</option><option value="ko">Korean</option><option value="zh">Chinese</option>
-          </select>
-        </div>
-
-        <div class="mb-6">
-          <label class="flex items-center gap-2 cursor-pointer font-normal">
-            <input type="checkbox" bind:checked={config.stt.useServer} disabled={saving} />
-            Use persistent Whisper server (recommended)
-          </label>
-          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Persistent server keeps model in memory for instant transcription</p>
-        </div>
-
-
-        <div class="mt-8 pt-6 border-t-2 border-gray-200 dark:border-gray-700">
-          <h5 class="my-4 text-gray-500 dark:text-gray-400 text-base font-semibold">🎧 Hardware Button Capture</h5>
-
-          <div class="mb-6">
-            <label class="flex items-center gap-2 cursor-pointer font-normal">
-              <input type="checkbox" checked={hardwareButtonsEnabled} on:change={(e) => {
-                hardwareButtonsEnabled = e.currentTarget.checked;
-                localStorage.setItem('mh-hardware-buttons', hardwareButtonsEnabled ? 'true' : 'false');
-              }} disabled={saving} />
-              Enable earbud/headphone button capture
-            </label>
-            <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Allows play/pause buttons on Bluetooth earbuds and headphones to trigger voice input.</p>
-          </div>
-        </div>
-
-        <div class="mt-8 pt-6 border-t-2 border-gray-200 dark:border-gray-700">
-          <h5 class="my-4 text-gray-500 dark:text-gray-400 text-base font-semibold">⚙️ Voice Activity Detection Settings</h5>
-
-          <div class="mb-6">
-            <label for="vad-threshold" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Voice Threshold: {config.stt.vad.voiceThreshold}</label>
-            <input id="vad-threshold" type="range" min="0" max="100" step="1" bind:value={config.stt.vad.voiceThreshold} disabled={saving} class="range-slider" />
-            <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400 mt-1">
-              <span>0 (Very Sensitive)</span><span>50</span><span>100 (Less Sensitive)</span>
-            </div>
-            <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">How loud audio needs to be to register as speech.</p>
-          </div>
-
-          <div class="mb-6">
-            <label for="vad-silence-delay" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Silence Delay: {config.stt.vad.silenceDelay / 1000} seconds</label>
-            <input id="vad-silence-delay" type="range" min="1000" max="30000" step="500" bind:value={config.stt.vad.silenceDelay} disabled={saving} class="range-slider" />
-            <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400 mt-1">
-              <span>1s (Quick)</span><span>15s</span><span>30s (Patient)</span>
-            </div>
-            <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">How long to wait in silence before auto-stopping.</p>
-          </div>
-
-          <div class="mb-6">
-            <label for="vad-min-duration" class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Minimum Duration: {config.stt.vad.minDuration}ms</label>
-            <input id="vad-min-duration" type="range" min="100" max="5000" step="100" bind:value={config.stt.vad.minDuration} disabled={saving} class="range-slider" />
-            <div class="flex justify-between text-xs text-gray-500 dark:text-gray-400 mt-1">
-              <span>100ms (Short)</span><span>2.5s</span><span>5s (Long)</span>
-            </div>
-            <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Minimum recording length to prevent accidental clicks.</p>
-          </div>
-
-          <!-- VAD Test Recorder -->
-          <div class="mt-6 p-6 bg-blue-50 dark:bg-blue-900/30 border-2 border-blue-500 dark:border-blue-400 rounded-xl">
-            <div class="block font-medium text-gray-700 dark:text-gray-300 mb-2 text-sm">Test Voice Detection</div>
-            <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">Click to start recording. Speak naturally, and the system will auto-stop after silence.</p>
-
-            {#if !vadTestRecording}
-              <button class="w-full py-3 px-6 border-none rounded-lg font-semibold cursor-pointer transition-all mt-3 bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed" on:click={startVADTest} disabled={saving}>
-                🎤 Start VAD Test
-              </button>
-            {:else}
-              <div class="flex flex-col gap-4">
-                <div class="flex flex-col gap-2">
-                  <div class="text-sm font-semibold text-gray-800 dark:text-gray-100 flex justify-between items-center">
-                    Volume: {vadTestVolume.toFixed(0)}
-                    {#if vadTestSpeaking}
-                      <span class="text-red-500 font-bold animate-pulse">🔴 SPEAKING</span>
-                    {:else}
-                      <span class="text-gray-400">⚪ Silence</span>
-                    {/if}
-                  </div>
-                  <div class="relative h-10 bg-gray-200 dark:bg-gray-700 rounded-lg overflow-hidden">
-                    <div class="h-full transition-[width] duration-100 {vadTestSpeaking ? 'bg-gradient-to-r from-red-500 to-red-400' : 'bg-gradient-to-r from-blue-500 to-blue-400'}" style="width: {vadTestVolume}%"></div>
-                    <div class="absolute top-0 bottom-0 w-[3px] bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)]" style="left: {config.stt.vad.voiceThreshold}%"></div>
-                  </div>
-                </div>
-                <button class="w-full py-3 px-6 border-none rounded-lg font-semibold cursor-pointer transition-all bg-red-500 text-white hover:bg-red-600" on:click={cancelVADTest}>
-                  ❌ Cancel
-                </button>
-              </div>
-            {/if}
-
-            {#if vadTestTranscription}
-              <div class="mt-4 p-4 bg-green-100 dark:bg-green-500/10 border border-emerald-500 dark:border-emerald-400 rounded-lg">
-                <strong class="text-emerald-600 dark:text-emerald-400 text-sm">Transcription:</strong>
-                <p class="mt-2 text-gray-800 dark:text-gray-100 text-[0.95rem]">{vadTestTranscription}</p>
-              </div>
-            {/if}
-
-            {#if vadTestError}
-              <div class="mt-4 p-3 bg-red-100 dark:bg-red-500/10 border border-red-500 dark:border-red-400 rounded-lg text-red-600 dark:text-red-400 text-sm">{vadTestError}</div>
-            {/if}
-          </div>
-        </div>
-      </div>
+      <VoiceSttSection
+        bind:stt={config.stt}
+        systemVoiceControl={config.systemVoiceControl}
+        {saving}
+        {hardwareButtonsEnabled}
+        {vadTestRecording}
+        {vadTestVolume}
+        {vadTestSpeaking}
+        {vadTestTranscription}
+        {vadTestError}
+        onToggleHardwareButtons={(enabled) => {
+          hardwareButtonsEnabled = enabled;
+          localStorage.setItem('mh-hardware-buttons', enabled ? 'true' : 'false');
+        }}
+        onStartVadTest={startVADTest}
+        onCancelVadTest={cancelVADTest}
+      />
     {/if}
 
     <!-- Actions -->

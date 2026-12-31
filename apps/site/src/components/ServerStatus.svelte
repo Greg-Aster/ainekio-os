@@ -50,8 +50,8 @@
   let actionInProgress: string | null = null, actionNotice = '', actionError = '';
   let voiceActions: Record<string, boolean> = {}, voiceRemoteUrlInputs: Record<string, string> = {};
   let voiceOutputTarget: SpeechOutputState = 'browser';
-  let voiceTtsProvider: QuickVoiceProvider = 'kokoro';
-  let voiceTtsInnerProvider: QuickVoiceInnerProvider = 'same';
+  let voiceTtsProvider: QuickVoiceProvider = 'kokoro', voiceTtsInnerProvider: QuickVoiceInnerProvider = 'same';
+  let voiceTtsFeatureProviders: Record<string, string> = {};
   let voicePrefsLoaded = false, savingVoicePref = false, ignoringSelfVoiceUpdate = false;
   let mounted = false, closed = false, isPageVisible = true, statusFetchInProgress = false;
   let statusErrors: Record<string, string> = {};
@@ -319,6 +319,7 @@
       voiceOutputTarget = snap.target;
       if (snap.provider) voiceTtsProvider = snap.provider;
       if (snap.innerProvider) voiceTtsInnerProvider = snap.innerProvider;
+      voiceTtsFeatureProviders = snap.featureProviders ?? {};
       voicePrefsLoaded = true;
     } catch {}
   }
@@ -484,7 +485,7 @@
       />
       <VoiceServicesSection
         {servers} {voicePrefsLoaded} {savingVoicePref} {voiceOutputTarget} {voiceTtsProvider} {voiceTtsInnerProvider}
-        {voiceActions} {voiceRemoteUrlInputs} isOwnerAccess={Boolean($isOwner)} canWriteAccess={Boolean($safeCanWriteMemory)}
+        {voiceTtsFeatureProviders} {voiceActions} {voiceRemoteUrlInputs} isOwnerAccess={Boolean($isOwner)} canWriteAccess={Boolean($safeCanWriteMemory)}
         onOpenVoiceSettings={() => activeView.set('voice')} onSaveVoiceQuickPref={saveVoiceQuickPref}
         onControlServer={controlServer} onSetVoiceServiceTarget={setVoiceServiceTarget}
         onUpdateVoiceRemoteUrlInput={(name, val) => { voiceRemoteUrlInputs = { ...voiceRemoteUrlInputs, [name]: val }; }}

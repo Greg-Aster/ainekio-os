@@ -10,23 +10,37 @@ const encoder = new TextEncoder();
 const requests = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
 const pendingHeaderResolvers = new Map<string, { abort: () => void }>();
 const sources: Source[] = [];
+const createdGains: Gain[] = [];
 let syntheses = 0;
 const batchBodies: Record<string, unknown>[] = [];
+const streamBodies: Record<string, unknown>[] = [];
+class Gain {
+  gain = { value: 1 };
+  connectedTo: unknown = null;
+  connect(dest: unknown) { this.connectedTo = dest; }
+  disconnect() {}
+}
 class Source {
   buffer: { duration: number } | null = null;
   onended: (() => void) | null = null;
-  connect() {}
+  connectedTo: unknown = null;
+  connect(dest: unknown) { this.connectedTo = dest; }
   start() { sources.push(this); }
   stop() { this.onended?.(); }
 }
 class Context {
   state = 'running';
   currentTime = 0;
-  destination = {};
+  destination = { kind: 'speakers' };
   async resume() {}
   async close() {}
   async decodeAudioData() { return { duration: 10 }; }
   createBufferSource() { return new Source(); }
+  createGain() {
+    const g = new Gain();
+    createdGains.push(g);
+    return g;
+  }
 }
 async function until(condition: () => boolean) {
   for (let turn = 0; turn < 100; turn++) {
@@ -57,6 +71,7 @@ globalThis.fetch = async (url, init) => {
   }
   assert.equal(String(url), '/api/tts-stream');
   const body = JSON.parse(String(init?.body));
+  streamBodies.push(body);
   syntheses++;
   if (body.requestId === 'pending-headers') {
     return await new Promise<Response>((_resolve, reject) => {
@@ -191,7 +206,71 @@ try {
   sources[5]!.onended?.();
   assert.equal(await kiolecPreview, 'completed');
 
-  console.log('useTTS-preparation.spec.ts: overlapping preparation, ordered playback, cancellation, failure, split innerProvider and kiolec preview passed');
+  // Per-feature voice routing, muted feature suppression, and Web Audio GainNode mix balance:
+  const mixVolume = {
+    masterPercent: 80,
+    robotPercent: 90,
+    kokoroPercent: 75,
+    kiolecPercent: 50,
+    piperPercent: 100,
+    innerPercent: 50,
+  };
+  voiceSettingsFixture = {
+    provider: 'kiolec',
+    innerProvider: 'same',
+    featureProviders: { curiosity: 'kokoro', readAloud: 'muted' },
+    volume: mixVolume,
+  };
+  tts.refreshVoiceSettings({
+    provider: 'kiolec',
+    innerProvider: 'same',
+    featureProviders: { curiosity: 'kokoro', readAloud: 'muted' },
+    volume: mixVolume,
+  });
+
+  // 1) Muted feature ('architecture-map' -> 'readAloud') returns 'suppressed' with zero synthesis requests:
+  const synthesesBeforeMuted = syntheses;
+  const mutedResult = await tts.speak('Architecture node summary.', {
+    source: 'architecture-map',
+    requestId: 'muted-read-aloud',
+  });
+  assert.equal(mutedResult, 'suppressed');
+  assert.equal(syntheses, synthesesBeforeMuted, 'muted feature must not issue /api/tts or /api/tts-stream requests');
+
+  // 2) Inner feature ('dreamer') uses Kiolec batch synthesis scaled by master(0.8) * kiolec(0.5) * inner(0.5) = 0.20:
+  const gainsBeforeInner = createdGains.length;
+  const dreamPlay = tts.speak('Dreaming of neon corridors.', {
+    mode: 'inner',
+    source: 'dreamer',
+    requestId: 'dream-kiolec-mix',
+  });
+  await until(() => sources.length === 7);
+  assert.equal(batchBodies.at(-1)?.provider, 'kiolec');
+  assert.equal(batchBodies.at(-1)?.source, 'dreamer');
+  assert.equal(createdGains.length, gainsBeforeInner + 1, 'non-unity mix inserts a Web Audio GainNode');
+  assert.ok(Math.abs(createdGains.at(-1)!.gain.value - 0.2) < 1e-6, `expected 0.20 gain, got ${createdGains.at(-1)!.gain.value}`);
+  sources[6]!.onended?.();
+  assert.equal(await dreamPlay, 'completed');
+
+  // 3) Feature override ('curiosity' -> 'kokoro') uses Kokoro streaming scaled by master(0.8) * kokoro(0.75) = 0.60:
+  const gainsBeforeCuriosity = createdGains.length;
+  const curiosityPlay = tts.speak('Wait, what is behind that desk?', {
+    mode: 'conversation',
+    source: 'curiosity',
+    requestId: 'curiosity-kokoro-mix',
+  });
+  await until(() => requests.has('curiosity-kokoro-mix'));
+  assert.equal(streamBodies.at(-1)?.provider, 'kokoro');
+  assert.equal(streamBodies.at(-1)?.source, 'curiosity');
+  audio('curiosity-kokoro-mix');
+  finish('curiosity-kokoro-mix');
+  await until(() => sources.length === 8);
+  assert.equal(createdGains.length, gainsBeforeCuriosity + 1);
+  assert.ok(Math.abs(createdGains.at(-1)!.gain.value - 0.6) < 1e-6, `expected 0.60 gain, got ${createdGains.at(-1)!.gain.value}`);
+  sources[7]!.onended?.();
+  assert.equal(await curiosityPlay, 'completed');
+
+  console.log('useTTS-preparation.spec.ts: overlapping preparation, ordered playback, cancellation, failure, split innerProvider, feature routing, and Web Audio GainNode mix passed');
 } finally {
   tts.cleanup();
   globalThis.fetch = originalFetch;

@@ -1,7 +1,13 @@
 <script lang="ts">
   import { getStatusIcon, getStatusText } from './status-helpers';
   import type { ServerInfo, SpeechOutputState } from './types';
-  import { allVoiceLanesUseKiolec, anyVoiceLaneUsesKokoro, type QuickVoiceInnerProvider, type QuickVoiceProvider } from './voice-and-storage';
+  import {
+    allVoiceLanesUseKiolec,
+    anyVoiceLaneUsesKiolec,
+    anyVoiceLaneUsesKokoro,
+    type QuickVoiceInnerProvider,
+    type QuickVoiceProvider,
+  } from './voice-and-storage';
 
   export let servers: ServerInfo[] = [];
   export let voicePrefsLoaded = false;
@@ -9,6 +15,7 @@
   export let voiceOutputTarget: SpeechOutputState = 'browser';
   export let voiceTtsProvider: QuickVoiceProvider = 'kokoro';
   export let voiceTtsInnerProvider: QuickVoiceInnerProvider = 'same';
+  export let voiceTtsFeatureProviders: Record<string, string> = {};
   export let voiceActions: Record<string, boolean> = {};
   export let voiceRemoteUrlInputs: Record<string, string> = {};
   export let isOwnerAccess = false;
@@ -33,9 +40,9 @@
   ];
 
   $: effectiveInnerProvider = voiceTtsInnerProvider === 'same' ? voiceTtsProvider : voiceTtsInnerProvider;
-  $: kiolecOwnsAllLanes = voicePrefsLoaded && allVoiceLanesUseKiolec(voiceTtsProvider, voiceTtsInnerProvider);
-  $: kiolecActiveOnAnyLane = voicePrefsLoaded && (voiceTtsProvider === 'kiolec' || effectiveInnerProvider === 'kiolec');
-  $: kokoroRequired = !voicePrefsLoaded || anyVoiceLaneUsesKokoro(voiceTtsProvider, voiceTtsInnerProvider);
+  $: kiolecOwnsAllLanes = voicePrefsLoaded && allVoiceLanesUseKiolec(voiceTtsProvider, voiceTtsInnerProvider, voiceTtsFeatureProviders);
+  $: kiolecActiveOnAnyLane = voicePrefsLoaded && anyVoiceLaneUsesKiolec(voiceTtsProvider, voiceTtsInnerProvider, voiceTtsFeatureProviders);
+  $: kokoroRequired = !voicePrefsLoaded || anyVoiceLaneUsesKokoro(voiceTtsProvider, voiceTtsInnerProvider, voiceTtsFeatureProviders);
 </script>
 
 <!-- 3. Voice Services (Whisper STT & Kokoro/Piper TTS) -->
@@ -95,11 +102,11 @@
           </div>
           <div class="text-xs text-gray-600 dark:text-gray-300 mt-0.5">
             {#if kiolecOwnsAllLanes}
-              Active (Conversation &amp; Inner Dialogue) • No external Kokoro daemon required
+              Active across all voice features • No external Kokoro daemon required
             {:else if voiceTtsProvider === 'kiolec'}
-              Active for Conversation • Inner Dialogue uses {effectiveInnerProvider}
+              Active for Conversation • Split voice routing enabled
             {:else}
-              Active for Inner Dialogue • Conversation uses {voiceTtsProvider}
+              Active for selected features • Conversation uses {voiceTtsProvider}
             {/if}
           </div>
         </div>

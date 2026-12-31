@@ -37,17 +37,46 @@ export type QuickVoiceInnerProvider = 'same' | QuickVoiceProvider;
 export function allVoiceLanesUseKiolec(
   provider: QuickVoiceProvider,
   innerProvider: QuickVoiceInnerProvider = 'same',
+  featureProviders?: Record<string, string>,
 ): boolean {
   const effectiveInner = innerProvider === 'same' ? provider : innerProvider;
-  return provider === 'kiolec' && effectiveInner === 'kiolec';
+  if (provider !== 'kiolec' || effectiveInner !== 'kiolec') return false;
+  if (featureProviders) {
+    for (const val of Object.values(featureProviders)) {
+      if (val === 'kokoro' || val === 'piper') return false;
+    }
+  }
+  return true;
 }
 
 export function anyVoiceLaneUsesKokoro(
   provider: QuickVoiceProvider,
   innerProvider: QuickVoiceInnerProvider = 'same',
+  featureProviders?: Record<string, string>,
 ): boolean {
   const effectiveInner = innerProvider === 'same' ? provider : innerProvider;
-  return provider === 'kokoro' || effectiveInner === 'kokoro';
+  if (provider === 'kokoro' || effectiveInner === 'kokoro') return true;
+  if (featureProviders) {
+    for (const val of Object.values(featureProviders)) {
+      if (val === 'kokoro') return true;
+    }
+  }
+  return false;
+}
+
+export function anyVoiceLaneUsesKiolec(
+  provider: QuickVoiceProvider,
+  innerProvider: QuickVoiceInnerProvider = 'same',
+  featureProviders?: Record<string, string>,
+): boolean {
+  const effectiveInner = innerProvider === 'same' ? provider : innerProvider;
+  if (provider === 'kiolec' || effectiveInner === 'kiolec') return true;
+  if (featureProviders) {
+    for (const val of Object.values(featureProviders)) {
+      if (val === 'kiolec') return true;
+    }
+  }
+  return false;
 }
 
 export async function fetchVoicePreferencesData(params: {
@@ -56,7 +85,12 @@ export async function fetchVoicePreferencesData(params: {
   signal: AbortSignal;
   speechOutputState: (data: any) => SpeechOutputState;
   applyAssistantSpeechPreference?: (data: any) => void;
-}): Promise<{ target: SpeechOutputState; provider?: QuickVoiceProvider; innerProvider?: QuickVoiceInnerProvider } | null> {
+}): Promise<{
+  target: SpeechOutputState;
+  provider?: QuickVoiceProvider;
+  innerProvider?: QuickVoiceInnerProvider;
+  featureProviders?: Record<string, string>;
+} | null> {
   const response = await params.apiFetch('/api/voice-settings', { signal: params.signal });
   if (!response.ok) return null;
   const data = await params.readJson(response);
@@ -68,10 +102,12 @@ export async function fetchVoicePreferencesData(params: {
   const rawInner = data.innerProvider ?? data.tts?.innerProvider;
   const innerProvider: QuickVoiceInnerProvider | undefined =
     rawInner === 'same' || rawInner === 'kokoro' || rawInner === 'kiolec' || rawInner === 'piper' ? rawInner : undefined;
+  const rawFeatures = data.featureProviders ?? data.tts?.featureProviders;
+  const featureProviders = rawFeatures && typeof rawFeatures === 'object' ? { ...rawFeatures } : undefined;
   if (typeof params.applyAssistantSpeechPreference === 'function') {
     params.applyAssistantSpeechPreference(data);
   }
-  return { target, provider, innerProvider };
+  return { target, provider, innerProvider, featureProviders };
 }
 
 export async function persistVoiceQuickPreference(params: {
