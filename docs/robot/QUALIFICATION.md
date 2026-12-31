@@ -61,7 +61,7 @@ illustrate opportunities; they do not prescribe particular words or actions.
 | Situation | Qualities to examine | Evidence to retain |
 | --- | --- | --- |
 | Greet or return to the companion | Responsiveness, continuity and personal fit | What the companion knew about the person and prior encounter; what it actually did; how the exchange developed and the person's response. |
-| Work beside it on a familiar project | Shared context, initiative and personal fit | Selected observations and relevant history; the timing and relevance of its contribution; whether it supported or disrupted the person's activity. |
+| Work beside it on a familiar project, or share a quiet/heavy moment | Shared context, initiative, coherence and personal fit | Selected observations, persistent human-presence attribution outside the `62°` FOV, and relevant history; whether quiet co-presence, emotional restraint, or a timely check-in fit the moment without launching tone-deaf sector patrols or disrupting the person's activity. |
 | Show it an object and discuss it | Shared context, reciprocity and coherence | The actual image or observation identity, what was said or inferred, and whether the person's explanation influenced the next contribution. |
 | Resume an earlier topic or pursuit | Continuity and coherence | What was saved, selected, delivered and used; whether the follow-up matched the earlier encounter and any remaining uncertainty. |
 | Play, explore or pursue a self-directed interest | Initiative and reciprocity | The chosen purpose and mode, actual activity and outcomes, the person's contributions, and how later choices used those outcomes. |
@@ -269,9 +269,13 @@ Verify all three autonomy modes through the locked qualification gate
      perception, memory, inner dialogue (`reflector`, `train-of-thought`, waking
      `dreamer`, overnight `sleep` dreams), `mood` shifts, `desire-agent`
      formation and cue-triggered recall, and embodied action (`environment-mode.json`).
-  3. *Failure disqualifiers:* Completing one scan and sitting idle, going blind to
-     live perception while moving, repeating ungrounded inner rumination, or
-     relying on hardcoded task rotations fails qualification.
+  3. *Failure disqualifiers:* Going unresponsive to human speech, arrival, or
+     physical body disruptions, launching imperative room-sector patrols that
+     ignore immediate conversational/physical context, going blind to live
+     perception while moving, repeating ungrounded inner rumination, or relying
+     on hardcoded timers/task rotations fails qualification (deliberate,
+     responsive quiet co-presence near a person or on an unsuitable walking
+     perch qualifies positively).
 
 Inspect the existing [locked qualification gate](../../tests/qualification/autonomy-and-architecture-gate.spec.ts),
 [subconscious live qualification](../../packages/core/src/subconscious-governor/subconscious-live-qualification.spec.ts),

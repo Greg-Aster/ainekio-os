@@ -17,13 +17,16 @@ Navigate: [Purpose](#purpose) · [Mandatory agent brief](#mandatory-agent-brief)
 **Ainekio is a quadruped companion, friend, familiar and assistant who can see,
 hear, process experience, respond and learn.** Its identity and relationships
 persist across interactions. It should converse, perceive, move and express
-itself, explore, play, pursue goals, remember experiences and improve through
-reviewed learning.
+itself, keep watchful company, explore meaningful changes in its home, play,
+pursue both helpful and self-authored desires, remember shared experiences and
+improve through reviewed learning.
 
 The owner's acceptance criterion is: “When I say the robot isn't functioning it
 means I turn it on and it doesn't act like a companion.” Successful individual
 nodes, model calls, services or firmware commands support that outcome; they do
 not establish it.
+
+Ainekio's intended presence blends a watchful cat-familiar with a developing sci-fi robot friend: valuing shared room presence, situational memory, physical self-preservation, and quiet company alongside earned speech, helpfulness, and self-authored curiosities—emerging entirely from learned weights (`SubconsciousCore`, `Qwen4-35B-A3B`, and evolved LoRAs) over honest attributed state rather than scripted dispositions or timer loops.
 
 Companionship means participation in a shared life: noticing and responding to
 one another, carrying shared experience forward, and contributing initiative
@@ -56,24 +59,45 @@ Read this section before editing cognitive graphs, autonomy, model roles/LoRAs,
 TTS/inner dialogue, or body capabilities. These seven architectural contracts are
 owner-confirmed and non-negotiable:
 
-1. **Companion first — learned autonomous self-direction, intentional agency (`why` before action), and strict actuator-vs-mind separation:**
-   Ainekio is a companion, friend, familiar, and assistant, not a walking appliance
-   or a state machine simulating companionship. Neural networks, LoRAs, and models
-   make all behavioral decisions dynamically from learned weights and accurate live
-   state; we **do not** code the behaviors or action sequences the robot chooses,
-   and we **do not** add hardcoded gates, timers, reflex quip scripts, or automatic
-   multi-step motion loops onto firmware or runtime code. Every action Ainekio takes
-   must carry an internal **`why`** and a perceived goal: it moves *because* it sees
-   an intriguing doorway, object, or person in the camera frame, *because* natural
-   restlessness/boredom prompts it to look around and stretch or wander toward open
-   space it has visually inspected, or *because* its human asked—never marching
-   blindly forward to burn meters or take mechanical snapshots. Firmware (`Microduck` /
-   `NeuralPose`) and `Active Task` execute **one requested physical primitive at a
-   time** (balance, turn `Δθ`, translate `Δd` along the requested heading vector, or
-   approach a viewed point `[x, y]`) and **stop cleanly in powered standing `hold`
-   to report honest telemetry** the moment that primitive finishes or is physically
-   impeded—never running blind C-firmware reverse-and-ram-forward loops or reverse-homing
-   onto an overshot 2D coordinate. Likewise, **one unified, context-aware mind**
+1. **Companion first — familiar presence, learned autonomous self-direction, intentional agency (`why` before action), and strict actuator-vs-mind separation:**
+   Ainekio is a companion, friend, familiar, and assistant, not a walking appliance,
+   a room-mapping patrol drone, or a state machine simulating companionship. Neural
+   networks, LoRAs, and models make all behavioral decisions dynamically from
+   learned weights and accurate live state; we **do not** code the behaviors or
+   action sequences the robot chooses, and we **do not** add hardcoded gates,
+   timers, reflex quip scripts, or automatic multi-step motion loops onto firmware
+   or runtime code. Every action Ainekio takes — and every deliberate choice to
+   remain settled — must carry an internal **`why`** and a perceived goal: it moves
+   *because* it sees an intriguing doorway, territorial anomaly, object, or person
+   in the camera frame, *because* unfulfilled solitude/curiosity prompts it to look
+   around and stretch or re-establish same-room vantage toward open space it has
+   visually inspected, or *because* its human asked—never marching blindly forward
+   to burn meters or spinning silently through compass-sector checklists.
+   - **Pull-driven relational & ecological meaning (never imperative governor work tickets):**
+     Tier 3 (`SubconsciousCore` / `salience_governor` / [`salience-brief.ts`](../../packages/core/src/nodes/robot-operator/salience-brief.ts))
+     surfaces raw attributed state (visual detections, elapsed time and
+     IMU-compensated bearing since people were last seen or heard, unanswered
+     autonomous speech count, surface slip/stall measurements, and
+     inner/conversation context) to Tier 5
+     ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json))
+     without imperative task directives (`"drive: ...; focus: N unexplored sectors"`).
+     Tier 5 freely chooses whether the situation calls for quiet co-presence, a
+     deliberate posture/gaze shift via `control_posture_or_expression`, private
+     reflection, a brief characterful remark, or physical movement toward a
+     meaningful cue.
+   - **Single-primitive actuator execution vs. unified conscious choice:**
+     Firmware (`Microduck` / `NeuralPose`) and `Active Task` execute **one requested
+     physical primitive at a time** (balance, turn `Δθ`, translate `Δd` along the
+     requested heading vector, or approach a viewed point `[x, y]`) and **stop
+     cleanly in powered standing `hold` to report honest telemetry** the moment that
+     primitive finishes or is physically impeded—never running blind C-firmware
+     reverse-and-ram-forward loops or reverse-homing onto an overshot 2D coordinate
+     (and throttling on-demand `MoGe-2` `depthDemand` during stationary inference
+     windows when no motion or fresh depth query is active). Tier 5
+     ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json))
+     owns deliberate posture/gaze selection via `control_posture_or_expression`
+     (`< 2 ms` `PoseManifold` compilation in Body Control), unless and until a
+     learned neural head predicts continuous gaze from weights. Likewise, **one unified, context-aware mind**
    ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json))
    experiences all physical body events (`wake`, `rapid_movement` when picked up or
    moved, `tipped`, `servo_stall`) alongside conversation, inner thoughts, active
@@ -115,7 +139,7 @@ owner-confirmed and non-negotiable:
      | --- | --- | --- | --- |
      | **1. Instinct** | Spinal/vestibular survival & `50 Hz` closed-loop balance for one primitive | ESP32-P4 `Microduck` (`int8`), `NeuralPose` 4-bar policy, `9–11 s` `I²t` thermal PWM cutoff, `3 min` idle Lay-Down, factual body-event sensing | Zero multi-step retry/unsnag loops, zero speech or quips, zero invented detours |
      | **2. Calculation** | Deterministic spatial geometry & optical tracking without opinion | `3–5 Hz` 3D floor-plane `MoGe-2` projection, LK/RANSAC ground tracking, 1D along-track distance completion, `< 0.30 m` protrusion & `3.5 s` stall stop in standing `hold` | Zero hardcoded obstacle-avoidance turns, zero overshoot sign-reversals, zero mandatory 8-sector checklists |
-     | **3. Unconscious Mind** | Continuous interoceptive feeling, parallel social reflexes & attention ignition | `5 Hz` (`200 ms`) `15.05M`-param CPU `SubconsciousCore` (`0%` idle GPU) + 6-field `HomeostaticAffectState` (`valence`, `arousal`, `socialWarmth`, `curiosityDrive`, `restlessness`, `cognitiveLoad`) | Zero cron timers, fixed task rotations, scalar cooldown hacks, or awake startup `Desire Generator` scans |
+     | **3. Unconscious Mind** | Continuous interoceptive feeling, persistent human-presence attribution, parallel social reflexes & attention ignition | `5 Hz` (`200 ms`) `15.05M`-param CPU `SubconsciousCore` (`0%` idle GPU) + `dt`-scaled 6-field `HomeostaticAffectState` (`valence`, `arousal`, `socialWarmth`, `curiosityDrive`, `restlessness`, `cognitiveLoad`) | Zero cron timers, fixed task rotations, scalar cooldown/listening-lockout hacks, hardcoded servo-scripting thresholds, imperative sector-scan wakeup directives, or awake startup `Desire Generator` scans |
      | **4. Habit & Character** | Expressive motion translation & consolidated weight-space identity | CPU-isolated `Freestyle` motion generator (offline-merged `Q4_K_M` `0.8B` GGUF now; targeting a smaller merged causal model + compact motion DSL for zero-VRAM SBCs) and 4-stage evolving `Qwen4-35B-A3B` Persona LoRA on native `Qwen4-35B-A3B` | Zero memorized stock self-intros (*"Hello, I am Ainekio"*), ungrounded `"GPS"` text, unverified sightings, or `release_servos: true` collapses |
      | **5. Conscious Choice (`The Why`)** | Unified Global Workspace, multimodal comprehension & purposeful agency | Single 14-node `environment-mode.json` (`Qwen4-35B-A3B` `896×672` VLM + Stage-3 Persona LoRA, direct block-anchored KV-cached entry without `0.8B` pre-triage or `promptDistilled` SFT header stripping, `Conversation History` `limit: 24, blockStride: 8` native prefix turns, **Purposeful Reasoning** (`enableThinking: false` for Step 1 interactive `origin: "human"` conversation, idle `body_event` turns without an interrupted goal, and Step 2+ speech/expression-only continuations; `enableThinking: true` with untruncated `reasoning-budget = -1` only for `origin: "autonomy"` deliberation, contemplative background workflows, interrupted active-goal/emergency `body_event` recovery, and Step 2+ `sense_environment` / `move_body` / `delegate_operator` / multi-step objective evaluation, keeping `<|im_start|>system` token-0 invariant across `false <-> true` KV-cache transitions), `Inner Dialogue` `<= 25%` `<think>` cap, `ForegroundMind` `18h`/`4h` dream/daydream residue & active/parked goals) | Zero split-brain amnesiac side graphs; zero global `enableThinking: true` on conversation/reactive turns or `--reasoning-budget` truncation caps; zero hidden TTS calls outside visible `TTS Output` nodes (`tts-thinking-out` `muted: true` by default) |
      | **6. Premeditation** | Self-authorship, dreams, weight consolidation & multi-week desires | 10-stage `Sleep Workflow` (`organizer` → `psychoanalyzer` → `curator` → `environment-training-curator` → `train-personalization` → `train-tool-loop` → `train-coding-lora` → `desire-generator` → `dreamer` → `rebuild-index`) | Never store dreams or self-retries as external physical fact; never hijack awake embodied presence with batch desire synthesis |
@@ -259,20 +283,24 @@ owner-confirmed and non-negotiable:
      silent by default (preventing unsolicited analytical monologues and acoustic
      self-hearing loops on open microphones) and can be toggled on
      (`tts.speakInnerDialogue: true` — **Speak Inner Dialogue Aloud** in Voice
-     Settings, or per-node `muted: false` in the Flow Editor) or off non-destructively
+     Settings, per-workflow `tts.featureProviders` selection via `resolveFeatureTTSRoute`,
+     or per-node `muted: false` in the Flow Editor) or off non-destructively
      at any time (disconnecting or removing the node remains optional). Operational
      dispatch and Agency status graphs (`robot-autonomy-controller-mode.json`,
      `desire-planner.json`, `desire-executor.json`) write solely to `system_buffer`
      and expose zero `TTS Output` nodes.
    - **Switch Stage 1 — MetaHuman Chat Interface speaker control (profile `etc/voice.json`):**
      Selects **`Off`** (`speechDisabled: true`), **`Browser`** (`outputTarget: "local"`,
-     reporting Web Audio `playback_state` transitions via `/api/tts-queue-delivery`
+     applying `tts.volume` Web Audio `GainNode` mix scaling and reporting Web Audio
+     `playback_state` transitions via `/api/tts-queue-delivery`
      to Core [`local-playback-state.ts`](../../packages/core/src/tts/local-playback-state.ts)
      for `+650 ms` reverb-tail robot-mic echo suppression and Bridge
      `environment.external_speech` → Body Control per-socket `set_external_speech`
      duplex leases), or **`Body Control`** (`outputTarget: "robot"`), with
-     per-mode voice selection (`tts.provider` for `conversation` and
-     `tts.innerProvider` for `inner`: `'same' | 'kokoro' | 'kiolec' | 'piper'`).
+     per-mode and per-feature voice selection (`tts.provider` for `conversation`,
+     `tts.innerProvider` for `inner`, and `tts.featureProviders` across the 8
+     companion/UI voice features: `'default' | 'kokoro' | 'kiolec' | 'piper' | 'muted'`)
+     and provider/lane loudness balance (`tts.volume`).
      Per-card in-tab **Speak** replay and Voice Settings previews play locally in
      the browser tab regardless of the Stage-1 setting without interrupting active
      `Body Control` speech.
@@ -297,30 +325,33 @@ owner-confirmed and non-negotiable:
      reaching `100%` (`selectActivatedOperations`), and reset the triggered bar
      to `0%`.
    - **`Full Auto`:** Continuous `5 Hz` CPU subconscious neural governance across
-     live body perception, environment/body identity, conversation, persona/mood,
-     standing persona goals, multi-day Agency desires, environment-scoped
-     short-term goals, inner life, and embodied action
+     live body perception, persistent egocentric human-presence & reciprocity
+     attribution, environment/body identity, conversation gravity, persona/mood,
+     three distinct intent horizons (standing persona goals, dual-stream bonded &
+     self-becoming Agency desires, and short-term embodied goals & situational
+     presence), inner life, and embodied action
      ([`etc/cognitive-graphs/environment-mode.json`](../../etc/cognitive-graphs/environment-mode.json)),
      coordinating parallel reflexive/social responses alongside deliberative
-     objectives on a **learned watchful companion duty-cycle** (`5 Hz` CPU
-     awareness with `0%` GPU idle rest between bounded System-2 episodes — never
-     pegging the GPU with nonstop back-to-back 35B loops). Full Auto separates
-     two operational regimes:
-     - **Awake Embodied Companion Autonomy (`bodyConnected: true`, outside sleep):**
-       Driven at `5 Hz` on CPU by `SubconsciousCore` over continuous `dt`-scaled
-       homeostatic affect (where prolonged physical stillness `secondsStationary`
-       naturally raises `restlessness`/boredom and `curiosityDrive` well before
-       hardware `idle_rest_v1` servo lay-down), spatial & object curiosity
-       (`SpatialCuriosity` unexplored sectors and novel affordances), social
-       presence, and recent conversation/inner streams. Selects **short-term
-       embodied goals** (`robot-autonomy-executor` → `environment-mode.json`:
-       exploring open sectors, boredom-driven wandering/stretching/playful
-       Freestyle gestures, inspecting interesting objects, proactive natural
-       conversation/check-ins with the owner, and pursuing **already-approved**
-       `status: "approved"` embodied desires) alongside **awake curiosity and
-       lightweight inner life** (`curiosity` outward conversational questions,
-       `inner-curiosity` self-directed wondering, `daydreamer` brief waking
-       daydreams, `train-of-thought`, `reflector`, and `mood`).
+     objectives on a learned watchful duty-cycle (`5 Hz` CPU awareness with `0%`
+     GPU idle rest between bounded System-2 episodes — never pegging the GPU with
+     nonstop back-to-back 35B loops or unthrottled stationary `MoGe-2` depth
+     passes). Full Auto separates two operational regimes:
+     - **Awake Embodied Autonomy (`bodyConnected: true`, outside sleep):**
+       Homeostatic affect and escalation evolve from learned `SubconsciousCore`
+       weights over raw attributed state rather than open-loop
+       `secondsStationary` boredom ramps or scripted decay curves.
+       `StateTokenSet` attributes raw `secondsStationary`, raw elapsed seconds
+       and IMU-compensated last-seen bearing for out-of-FOV human presence,
+       raw unanswered autonomous utterance count (`StreamMemoryToken.scalars[14]`),
+       and locomotion telemetry so `SubconsciousCore` and `Environment Mode`
+       decide from weights when quiet co-presence vs. initiative fits the
+       moment—selecting **short-term embodied goals & situational presence**
+       (`robot-autonomy-executor` → `environment-mode.json`: keeping company,
+       inspecting territorial changes or novel affordances, playful Freestyle
+       gestures/stretching, earned check-ins with the owner, and pursuing
+       **already-approved** `status: "approved"` embodied desires) alongside
+       **awake curiosity and lightweight inner life** (`curiosity`,
+       `inner-curiosity`, `daydreamer`, `train-of-thought`, `reflector`, and `mood`).
      - **Sleep & Offline Downtime Consolidation (`sleep-workflow.ts` Stage 8
        `run-desire-agent` & Stage 9 `dream`, or `bodyConnected: false` /
        `sleepWindowActive: true` downtime):** Sole automatic home for
@@ -332,59 +363,53 @@ owner-confirmed and non-negotiable:
        cue resonance is noted passively in
        `ForegroundMindState.cueRecalledDesires` as attributed evidence for later
        Sleep/downtime nurturing while only `approved` desires may execute.
-6. **Golden rule of autonomy — continuous subconscious neural governance and distinct goal horizons (never scalar timers, hardcoded gates, or scripted behaviors):**
+6. **Golden rule of autonomy — continuous subconscious neural governance and three distinct intent horizons (never scalar timers, hardcoded gates, or scripted behaviors):**
    - **What qualifies as robot autonomy:** Just as the 50 Hz `NeuralPose` policy
      maintains closed-loop sensorimotor plasticity (recovering from trips, floor
      friction, and disturbances in real time without stopping to re-prompt an LLM),
      Ainekio's behavioral autonomy must be driven by a **continuous, stateful
      subconscious neural governor** that ingests *all* available live streams —
      Body Control person/object tracks and identities (`RT-DETRv2 + SFace`),
-     depth and proprioception (`MoGe-2`, IMU, joint feedback, battery), active
-     body/environment identity (`robotId`, virtual vs. physical), user voice
-     and text, persona and mood facets, standing persona goals, long-horizon
-     Agency desires, environment-scoped short-term goals, recent conversation,
-     inner dialogue/dreams/reflections, agent outputs, and compute/queue load —
-     continuously upgrading, downgrading, resting, and modulating priorities and
-     actions from learned weights rather than hardcoded rules.
-   - **Three distinct intent horizons (never conflate short-term room curiosity with long-horizon Agency desires):**
-     1. *Standing Persona Goals (`core.json`):* Identity-level developmental and
-        relational values edited only by `psychoanalyzer`.
-     2. *Long-Horizon Agency Desires (`state/agency/`, days to weeks):* Deeper
-        recurring themes noticed across conversations, memories, reflections, and
-        dreams — primarily fulfilling the owner's longer-term wellbeing or projects
-        (for example, easing loneliness, researching a replacement computer, or
-        making a pet happier) alongside genuine companion growth. A desire enters
-        `nascent`, strengthens or weakens gradually over days/weeks of attributed
-        human and experiential evidence (never from transient room props or the
-        robot's own autonomous retries), and progresses through `planning`,
-        `reviewing`, `awaiting_approval` / `approved`, `executing`, and outcome
-        review. Automatic synthesis, nurturing, and planning (`desire-agent` over
-        `nascent`, `evaluating`, `pending`, `planning`, `reviewing` desires or
-        `0`-desire synthesis) run exclusively during **Sleep & Offline Downtime
+     persistent egocentric human-presence & reciprocity attribution beyond the
+     `62°` camera cone, depth and proprioception (`MoGe-2`, IMU, joint feedback,
+     surface slip/stall telemetry, battery), active body/environment identity
+     (`robotId`, virtual vs. physical), user voice and text, persona and mood
+     facets, standing persona goals, long-horizon Agency desires, environment-scoped
+     short-term objectives, recent conversation, inner dialogue/dreams/reflections,
+     agent outputs, and compute/queue load — continuously upgrading, downgrading,
+     resting, and modulating priorities and actions from learned weights rather
+     than hardcoded rules.
+   - **Three distinct intent horizons (bridging identity, developing selfhood, and immediate embodied presence):**
+     1. *Standing Persona Goals (`core.json`, weeks to months):* Identity-level
+        developmental and relational values edited only by `psychoanalyzer`.
+     2. *Long-Horizon Agency Desires (`state/agency/`, days to weeks — relational/helpful
+        and intrinsic self-becoming desires synthesized and nurtured during
+        Sleep/downtime; `approved` only for external execution):* Deeper recurring
+        themes grown or faded gradually from attributed conversations, memories,
+        reflections, and dreams (never from transient room props or the robot's
+        own autonomous retries) across **two co-equal streams**: **(a) Relational
+        & Helpful Desires** supporting the humans' wellbeing, projects, and
+        household life, and **(b) Intrinsic Self-Becoming Desires** expressing
+        Ainekio's own evolving curiosities, preferences, world-understanding, and
+        physical/cognitive mastery. Automatic synthesis, nurturing, and planning
+        (`desire-agent`) run exclusively during **Sleep & Offline Downtime
         Consolidation** (`sleep-workflow.ts` Stage 8 `run-desire-agent`, or
         `bodyConnected: false` / `sleepWindowActive: true` downtime) or manual
-        invocation — never triggered on awake embodied startup. During awake
-        connected-body presence, unapproved desire cue resonance is noted passively
-        in `ForegroundMindState.cueRecalledDesires` as attributed evidence for
-        later Sleep/downtime nurturing, while only `status: "approved"` desires may
-        execute (and unapproved desires are never executed as room-search loops).
-     3. *Short-Term Embodied Goals & Situational Curiosities (seconds to minutes):*
-        Immediate model-chosen pursuits in the current space driven during **Awake
-        Embodied Companion Autonomy** (`bodyConnected: true`, outside sleep) by
-        continuous `dt`-scaled homeostatic affect (`secondsStationary` naturally
-        raising `restlessness`/boredom and `curiosityDrive` well before hardware
-        `idle_rest_v1` servo lay-down), `SpatialCuriosity` unexplored sectors and
-        novel affordances, social presence, and recent conversation/inner streams —
-        spotting boxes and inspecting them, exploring open sectors, boredom-driven
-        wandering/stretching/playful Freestyle gestures, initiating natural
-        conversation or check-ins with the owner, pursuing already-approved
-        embodied desires, or engaging awake curiosity and lightweight inner life
-        (`curiosity`, `inner-curiosity`, `daydreamer`, `train-of-thought`,
-        `reflector`, `mood`). Short-term goals belong to the environment where they
-        formed: when the robot enters a new environment (such as switching between
-        the physical world and a simulator), its models recognize from live visual
-        and body-identity state that prior room goals no longer apply, let them age
-        out or replace them, or ask the owner about the new space.
+        invocation — never on awake embodied startup. During awake connected-body
+        presence, unapproved desire cue resonance is noted passively in
+        `ForegroundMindState.cueRecalledDesires` while only `status: "approved"`
+        desires may execute.
+     3. *Short-Term Embodied Goals & Situational Presence (`ExecutionObjective` /
+        `parkedObjectiveSummary`, seconds to session):* Immediate model-chosen
+        pursuits and presence in the current space (holding quiet company,
+        re-establishing same-room vantage, inspecting a newly arrived object or
+        territorial anomaly, playful Freestyle gestures/stretching, initiating an
+        earned check-in, pursuing already-approved embodied desires, or engaging
+        awake curiosity and lightweight inner life). Short-term goals belong to
+        the environment and surface where they formed: when the robot transitions
+        environments or encounters high-slip/elevated footing unsuitable for
+        locomotion, its models adapt or settle cleanly rather than forcing servos
+        or hallucinating prior-room objects.
    - **Parallel responsiveness and live goal modulation during active work:**
      Pursuing an objective (for example, walking through a room searching for keys)
      must **never** blind the companion to new sensory or social evidence or force
@@ -491,9 +516,10 @@ function has been demonstrated on the current installation.
   workflows (using bootstrap persona prompt injection in Stages 1–2 and the
   co-loaded `Qwen4-35B-A3B` Persona LoRA evolved by Sleep + Psychotherapist in Stages
   3–4), awake connected-body autonomy (`bodyConnected: true`, outside sleep)
-  perceives live Body Control streams, notices environment transitions, responds
-  to stillness-driven `restlessness`/boredom and `curiosityDrive` well before
-  hardware `idle_rest_v1` lay-down, talks naturally and checks in with its owner,
+  perceives live Body Control streams, notices environment transitions, evolves
+  homeostatic affect and escalation from learned `SubconsciousCore` weights over
+  raw attributed state rather than open-loop `secondsStationary` boredom ramps,
+  talks naturally and checks in with its owner,
   acknowledges people and cues in parallel with ongoing motion, pursues
   environment-scoped short-term curiosities and already-`approved` embodied
   desires, engages awake curiosity and lightweight inner life (`curiosity`,
