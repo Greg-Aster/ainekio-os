@@ -11,7 +11,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { systemPaths } from '../storage/path-builder.js';
 import { generateUUID } from '../system/uuid.js';
-import { audit } from '../system/audit.js';
 import { acquireLock, isLocked, type LockHandle } from '../system/locks.js';
 
 /**
@@ -151,44 +150,6 @@ function reclaimExpiredLock(lockPath: string, existingMeta: BufferLock): boolean
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
     return false;
   }
-}
-
-/**
- * Check if a buffer is currently locked.
- */
-export function isBufferLocked(username: string, mode: BufferLockMode): BufferLock | null {
-  const lockName = bufferLockName(username, mode);
-  const lockPath = path.join(getLocksDir(), `${lockName}.lock`);
-  const metaPath = metaPathForLock(lockPath);
-
-  if (!isLocked(lockName)) {
-    try { unlinkQuietly(metaPath); } catch {}
-    return null;
-  }
-
-  const meta = readLockMeta(metaPath);
-  if (meta) {
-    if (isLockExpired(meta, Date.now())) {
-      return null;
-    }
-    return meta;
-  }
-
-  for (const entry of activeLocks.values()) {
-    if (entry.handle.path === lockPath) {
-      return isLockExpired(entry.lock, Date.now()) ? null : entry.lock;
-    }
-  }
-
-  const nowIso = new Date().toISOString();
-  return {
-    lockId: lockName,
-    username,
-    mode,
-    acquiredAt: nowIso,
-    expiresAt: new Date(Date.now() + LOCK_TIMEOUT).toISOString(),
-    operation: 'unknown',
-  };
 }
 
 /**
@@ -343,50 +304,6 @@ export async function withBufferLock<T>(
 }
 
 /**
- * Force release all locks for a user (emergency cleanup).
- */
-export function forceReleaseUserLocks(username: string): number {
-  let count = 0;
-  const releasedPaths = new Set<string>();
-
-  for (const [lockId, entry] of [...activeLocks.entries()]) {
-    if (entry.lock.username !== username) continue;
-    activeLocks.delete(lockId);
-    releasedPaths.add(entry.handle.path);
-    try { unlinkQuietly(entry.metaPath); } catch {}
-    try { entry.handle.release(); } catch {}
-    count++;
-  }
-
-  const locksDir = getLocksDir();
-  if (fs.existsSync(locksDir)) {
-    for (const file of fs.readdirSync(locksDir)) {
-      if (!file.startsWith(BUFFER_LOCK_PREFIX) || !file.endsWith('.lock.meta.json')) continue;
-      const metaPath = path.join(locksDir, file);
-      const lockPath = metaPath.slice(0, -'.meta.json'.length);
-      if (releasedPaths.has(lockPath)) continue;
-      const meta = readLockMeta(metaPath);
-      if (!meta || meta.username !== username) continue;
-      try { unlinkQuietly(metaPath); } catch {}
-      try { unlinkQuietly(lockPath); } catch {}
-      count++;
-    }
-  }
-
-  if (count > 0) {
-    audit({
-      level: 'warn',
-      category: 'system',
-      event: 'buffer_locks_force_released',
-      details: { username, count },
-      actor: 'system',
-    });
-  }
-
-  return count;
-}
-
-/**
  * List all active buffer locks (for debugging and testing).
  */
 export function listActiveLocks(): BufferLock[] {
@@ -437,35 +354,4 @@ export function listActiveLocks(): BufferLock[] {
   }
 
   return locks;
-}
-
-/**
- * Get lock statistics.
- */
-export function getLockStats(): {
-  total: number;
-  byUser: Record<string, number>;
-  byMode: Record<string, number>;
-  oldestLock: string | null;
-} {
-  const locks = listActiveLocks();
-
-  const byUser: Record<string, number> = {};
-  const byMode: Record<string, number> = {};
-
-  for (const lock of locks) {
-    byUser[lock.username] = (byUser[lock.username] || 0) + 1;
-    byMode[lock.mode] = (byMode[lock.mode] || 0) + 1;
-  }
-
-  const oldestLock = locks.length > 0
-    ? [...locks].sort((a, b) => new Date(a.acquiredAt).getTime() - new Date(b.acquiredAt).getTime())[0].acquiredAt
-    : null;
-
-  return {
-    total: locks.length,
-    byUser,
-    byMode,
-    oldestLock,
-  };
 }

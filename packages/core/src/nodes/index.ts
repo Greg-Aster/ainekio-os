@@ -259,35 +259,3 @@ registerNodeContractResolver({
   validateGraph: validateSvelteFlowGraph,
 });
 registerEnvironmentToolsWorkHandler();
-
-
-// ============================================================================
-// DEBUG / INSPECTION
-// ============================================================================
-
-/**
- * Get registry statistics
- */
-export function getRegistryStats(): {
-  totalNodes: number;
-  byCategory: Record<string, number>;
-  withAliases: number;
-  deprecated: number;
-} {
-  const byCategory: Record<string, number> = {};
-  let withAliases = 0;
-  let deprecated = 0;
-
-  for (const node of allNodes) {
-    byCategory[node.category] = (byCategory[node.category] || 0) + 1;
-    if (node.aliases?.length) withAliases++;
-    if (node.deprecated) deprecated++;
-  }
-
-  return {
-    totalNodes: allNodes.length,
-    byCategory,
-    withAliases,
-    deprecated,
-  };
-}

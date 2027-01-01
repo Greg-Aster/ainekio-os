@@ -10,7 +10,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'metahuman-onboarding-'));
 process.env.METAHUMAN_ROOT = root;
 const { setAuditEnabled } = await import('../system/audit.js');
 const { createUser, getUser, updateUserMetadata } = await import('./users.js');
-const { DEFAULT_ONBOARDING_STATE, getOnboardingState, incrementDataCounter, resetOnboarding } = await import('./onboarding.js');
+const { DEFAULT_ONBOARDING_STATE, getOnboardingState } = await import('./onboarding.js');
 const {
   handleUploadInboxFile,
   handleGetOnboardingState,
@@ -109,36 +109,13 @@ test('onboarding state validation rejects arrays, unknown keys, out-of-range ste
   }
 });
 
-test('onboarding core deep-clones defaults, clears skipReason/completedAt on reset, defaults missing counters, and surfaces DB errors', async () => {
+test('onboarding core deep-clones defaults and surfaces DB errors', async () => {
   const user = createUser('onboarding-core', 'fixture-password', 'standard');
   const state = getOnboardingState(user.id)!;
   state.stepsCompleted.welcome = true;
   state.dataCollected.tasksCreated = 99;
   assert.equal(DEFAULT_ONBOARDING_STATE.stepsCompleted.welcome, false, 'mutating returned state must not mutate DEFAULT_ONBOARDING_STATE');
   assert.equal(DEFAULT_ONBOARDING_STATE.dataCollected.tasksCreated, 0);
-
-  // Missing counter defaults cleanly to 0 instead of NaN
-  updateUserMetadata(user.id, {
-    onboardingState: { ...structuredClone(DEFAULT_ONBOARDING_STATE), dataCollected: {} as any },
-  });
-  assert.equal(incrementDataCounter(user.id, 'filesIngested', 3), true);
-  assert.equal(getOnboardingState(user.id)!.dataCollected.filesIngested, 3);
-
-  // Skip then reset clears completedAt and skipReason
-  await handleSkipOnboarding({
-    method: 'POST',
-    path: '/api/onboarding/skip',
-    body: { reason: 'later' },
-    user: { userId: user.id, username: user.username, role: 'standard', isAuthenticated: true },
-  } as UnifiedRequest);
-  assert.ok(getOnboardingState(user.id)!.completedAt);
-  assert.equal(getOnboardingState(user.id)!.skipReason, 'later');
-  assert.equal(resetOnboarding(user.id), true);
-  const reset = getOnboardingState(user.id)!;
-  assert.equal(reset.completedAt, undefined);
-  assert.equal(reset.skipReason, undefined);
-  assert.equal(reset.skipped, false);
-  assert.equal(reset.completed, false);
 
   // Corrupt users.json throws instead of masking DB error as null / 200 OK
   const usersPath = path.join(root, 'persona', 'users.json');

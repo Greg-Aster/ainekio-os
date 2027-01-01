@@ -807,12 +807,6 @@
       "message": "file exceeds 800 lines"
     },
     {
-      "id": "max-file-lines:packages/core/src/help-tickets/index.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/help-tickets/index.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
       "id": "max-file-lines:packages/core/src/infrastructure/event-bus/server.ts:file exceeds 600 lines",
       "rule": "max-file-lines",
       "file": "packages/core/src/infrastructure/event-bus/server.ts",
@@ -871,12 +865,6 @@
       "rule": "max-file-lines",
       "file": "packages/core/src/models/model-router.ts",
       "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/models/ollama.ts:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/models/ollama.ts",
-      "message": "file exceeds 1000 lines"
     },
     {
       "id": "max-file-lines:packages/core/src/models/ollama.ts:file exceeds 600 lines",

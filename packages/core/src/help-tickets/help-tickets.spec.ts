@@ -25,10 +25,8 @@ const {
   getTicket,
   listTickets,
   recordSystemError,
-  resolveTicket,
   startTicketReview,
   updateTicket,
-  wontFixTicket,
 } = await import('./index.js');
 const { handleSubmitFeedback } = await import('../api/handlers/feedback.js');
 const { getDesireFolderPath } = await import('../agency/storage.js');
@@ -104,8 +102,6 @@ test('help-tickets and agency storage enforce strict identifier validation again
     assert.throws(() => getTicket(ownerAccount.username, badId), /Invalid ticket ID/);
     assert.throws(() => updateTicket(ownerAccount.username, badId, { status: 'resolved' }), /Invalid ticket ID/);
     assert.throws(() => startTicketReview(ownerAccount.username, badId), /Invalid ticket ID/);
-    assert.throws(() => resolveTicket(ownerAccount.username, badId, { resolvedAt: new Date().toISOString(), resolvedBy: 'manual', summary: 'ok' }), /Invalid ticket ID/);
-    assert.throws(() => wontFixTicket(ownerAccount.username, badId, 'nope'), /Invalid ticket ID/);
 
     assert.throws(() => getDesireFolderPath(badId), /Invalid desire ID/);
   }

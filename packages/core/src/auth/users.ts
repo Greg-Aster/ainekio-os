@@ -220,28 +220,6 @@ function verifyPassword(password: string, hash: string): boolean {
 }
 
 /**
- * Initialize user system (create empty users file if needed)
- */
-export function initUsers(): void {
-  const usersFile = getUsersFilePath();
-  if (!fs.existsSync(usersFile)) {
-    const store: UserStore = {
-      users: [],
-      version: 1,
-    };
-    saveUsers(store);
-
-    audit({
-      level: 'info',
-      category: 'system',
-      event: 'users_initialized',
-      details: { file: usersFile },
-      actor: 'system',
-    });
-  }
-}
-
-/**
  * Check if any users exist
  */
 export function hasUsers(): boolean {
