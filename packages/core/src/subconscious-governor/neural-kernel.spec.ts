@@ -15,18 +15,13 @@ import {
   SubconsciousGovernorSession,
   SubconsciousRecurrentState,
   type SubconsciousGoldenStep,
-  type SubconsciousRawStepInput,
 } from './neural-kernel.js';
 import {
   BODY_COMPUTE_SCALAR_DIM,
   GOAL_OBJECTIVE_SCALAR_DIM,
   hashSemanticText1024,
-  MAX_GOAL_DESIRE_OBJECTIVES,
-  MAX_SCENE_ENTITIES,
-  MAX_STREAM_MEMORY_TOKENS,
   PERSONA_AFFECT_SCALAR_DIM,
   SCENE_ENTITY_SCALAR_DIM,
-  SEMANTIC_EMBED_DIM,
   STREAM_MEMORY_SCALAR_DIM,
   SUBCONSCIOUS_CONTRACT_VERSION,
   type BodyAndComputeToken,
@@ -355,50 +350,58 @@ test('SubconsciousCore v1 bundle loads >=14M params, passes <1e-4 ONNX Runtime p
 
   for (let stepIdx = 0; stepIdx < golden.steps.length; stepIdx += 1) {
     const gs: SubconsciousGoldenStep = golden.steps[stepIdx]!;
-    const sceneSem = new Float32Array(MAX_SCENE_ENTITIES * SEMANTIC_EMBED_DIM);
-    const sceneScalars = new Float32Array(MAX_SCENE_ENTITIES * SCENE_ENTITY_SCALAR_DIM);
-    const sceneMask = new Float32Array(MAX_SCENE_ENTITIES);
-    for (let i = 0; i < gs.scenePhrases.length; i += 1) {
-      sceneSem.set(hashSemanticText1024(gs.scenePhrases[i]!), i * SEMANTIC_EMBED_DIM);
-      sceneScalars.set(gs.sceneScalars[i]!, i * SCENE_ENTITY_SCALAR_DIM);
-      sceneMask[i] = 1;
-    }
+    const sceneEntities = gs.scenePhrases.map((phrase, i) => ({
+      ...makeSceneEntity({
+        trackId: `golden-scene-${i}`,
+        label: phrase,
+        semanticText: phrase,
+        embedding: hashSemanticText1024(phrase),
+        bearingDeg: 0,
+        rangeMeters: 1.5,
+      }),
+      scalars: Float32Array.from(gs.sceneScalars[i]!),
+    }));
 
-    const goalSem = new Float32Array(MAX_GOAL_DESIRE_OBJECTIVES * SEMANTIC_EMBED_DIM);
-    const goalScalars = new Float32Array(MAX_GOAL_DESIRE_OBJECTIVES * GOAL_OBJECTIVE_SCALAR_DIM);
-    const goalMask = new Float32Array(MAX_GOAL_DESIRE_OBJECTIVES);
-    for (let i = 0; i < gs.goalPhrases.length; i += 1) {
-      goalSem.set(hashSemanticText1024(gs.goalPhrases[i]!), i * SEMANTIC_EMBED_DIM);
-      goalScalars.set(gs.goalScalars[i]!, i * GOAL_OBJECTIVE_SCALAR_DIM);
-      goalMask[i] = 1;
-    }
+    const goalsDesiresObjectives = gs.goalPhrases.map((phrase, i) => ({
+      ...makeGoalToken({
+        id: `golden-goal-${i}`,
+        kind: 'desire',
+        title: phrase,
+        semanticText: phrase,
+        embedding: hashSemanticText1024(phrase),
+      }),
+      scalars: Float32Array.from(gs.goalScalars[i]!),
+    }));
 
-    const streamSem = new Float32Array(MAX_STREAM_MEMORY_TOKENS * SEMANTIC_EMBED_DIM);
-    const streamScalars = new Float32Array(MAX_STREAM_MEMORY_TOKENS * STREAM_MEMORY_SCALAR_DIM);
-    const streamMask = new Float32Array(MAX_STREAM_MEMORY_TOKENS);
-    for (let i = 0; i < gs.streamPhrases.length; i += 1) {
-      streamSem.set(hashSemanticText1024(gs.streamPhrases[i]!), i * SEMANTIC_EMBED_DIM);
-      streamScalars.set(gs.streamScalars[i]!, i * STREAM_MEMORY_SCALAR_DIM);
-      streamMask[i] = 1;
-    }
+    const streamMemories = gs.streamPhrases.map((phrase, i) => ({
+      ...makeStreamToken({
+        id: `golden-stream-${i}`,
+        sourceKind: 'thought',
+        speaker: 'self',
+        text: phrase,
+        ageSeconds: 1,
+      }),
+      semanticEmbedding: hashSemanticText1024(phrase),
+      scalars: Float32Array.from(gs.streamScalars[i]!),
+    }));
 
-    const rawIn: SubconsciousRawStepInput = {
-      sceneSem,
-      sceneScalars,
-      sceneMask,
-      bodyScalars: Float32Array.from(gs.bodyScalars),
-      personaSem: hashSemanticText1024(gs.personaPhrase),
-      personaScalars: Float32Array.from(gs.personaScalars),
-      goalSem,
-      goalScalars,
-      goalMask,
-      streamSem,
-      streamScalars,
-      streamMask,
-    };
+    const goldenTokens = makeTokenSet({
+      tickIndex: stepIdx,
+      sceneEntities,
+      bodyAndCompute: {
+        ...makeBodyToken(),
+        scalars: Float32Array.from(gs.bodyScalars),
+      },
+      personaAffect: {
+        ...makePersonaToken({ personaText: gs.personaPhrase }),
+        semanticEmbedding: hashSemanticText1024(gs.personaPhrase),
+        scalars: Float32Array.from(gs.personaScalars),
+      },
+      goalsDesiresObjectives,
+      streamMemories,
+    });
 
-    const rawOut = model.stepRaw(rawIn, state);
-    state.data.set(rawOut.hOut);
+    const { raw: rawOut } = model.evaluate(goldenTokens, state);
 
     const pairs: Array<[string, Float32Array]> = [
       ['drive_logits', rawOut.driveLogits],

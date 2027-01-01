@@ -35,12 +35,9 @@ import {
   type UnpackedCoreWeights,
 } from './neural-kernel-types.js';
 import {
-  l2NormalizeRow,
-  linear1D,
   packStateTokenSetInputs,
 } from './neural-kernel-math.js';
 import {
-  computeCombinedSem,
   getOrComputeSemBundle,
   unpackSubconsciousCoreWeights,
 } from './neural-kernel-weights.js';
@@ -119,95 +116,6 @@ export class SubconsciousCoreModel {
       goalMask,
       streamMask,
       hOut,
-    );
-  }
-
-  stepRaw(
-    input: SubconsciousRawStepInput,
-    state?: SubconsciousRecurrentState | Float32Array | null,
-  ): SubconsciousRawStepOutput {
-    const arch = this.manifest.architecture;
-    const w = this.w;
-    const buf = this.buf;
-    const D = arch.d_model;
-    const S = arch.max_scene;
-    const G = arch.max_goals;
-    const M = arch.max_stream;
-    const E = arch.sem_dim;
-
-    const hPrev = state instanceof SubconsciousRecurrentState
-      ? state.data
-      : state instanceof Float32Array && state.length === arch.n_recurrent_layers * D
-        ? state
-        : new Float32Array(arch.n_recurrent_layers * D);
-
-    const {
-      sceneSem,
-      sceneScalars,
-      sceneMask,
-      bodyScalars,
-      personaSem,
-      personaScalars,
-      goalSem,
-      goalScalars,
-      goalMask,
-      streamSem,
-      streamScalars,
-      streamMask,
-    } = input;
-
-    buf.sceneU.fill(0);
-    buf.sceneSh.fill(0);
-    buf.sceneShU.fill(0);
-    buf.sceneSemCombBuf.fill(0);
-    for (let s = 0; s < S; s += 1) {
-      if (sceneMask[s]! > 0.5) {
-        l2NormalizeRow(sceneSem, s * E, buf.sceneU, s * E, E);
-        linear1D(w.semShared, sceneSem, s * E, E, buf.sceneSh, s * D, D);
-        l2NormalizeRow(buf.sceneSh, s * D, buf.sceneShU, s * D, D);
-        computeCombinedSem(arch, buf, sceneSem, s * E, buf.sceneSh, s * D, w.sceneSemFc1, w.sceneSemFc2, buf.sceneSemCombBuf, s * D);
-      }
-    }
-
-    linear1D(w.semShared, personaSem, 0, E, buf.personaSh, 0, D);
-    computeCombinedSem(arch, buf, personaSem, 0, buf.personaSh, 0, w.personaSemFc1, w.personaSemFc2, buf.personaSemCombBuf, 0);
-
-    buf.goalU.fill(0);
-    buf.goalSh.fill(0);
-    buf.goalShU.fill(0);
-    buf.goalSemCombBuf.fill(0);
-    for (let g = 0; g < G; g += 1) {
-      if (goalMask[g]! > 0.5) {
-        l2NormalizeRow(goalSem, g * E, buf.goalU, g * E, E);
-        linear1D(w.semShared, goalSem, g * E, E, buf.goalSh, g * D, D);
-        l2NormalizeRow(buf.goalSh, g * D, buf.goalShU, g * D, D);
-        computeCombinedSem(arch, buf, goalSem, g * E, buf.goalSh, g * D, w.goalSemFc1, w.goalSemFc2, buf.goalSemCombBuf, g * D);
-      }
-    }
-
-    buf.streamU.fill(0);
-    buf.streamSh.fill(0);
-    buf.streamShU.fill(0);
-    buf.streamSemCombBuf.fill(0);
-    for (let m = 0; m < M; m += 1) {
-      if (streamMask[m]! > 0.5) {
-        l2NormalizeRow(streamSem, m * E, buf.streamU, m * E, E);
-        linear1D(w.semShared, streamSem, m * E, E, buf.streamSh, m * D, D);
-        l2NormalizeRow(buf.streamSh, m * D, buf.streamShU, m * D, D);
-        computeCombinedSem(arch, buf, streamSem, m * E, buf.streamSh, m * D, w.streamSemFc1, w.streamSemFc2, buf.streamSemCombBuf, m * D);
-      }
-    }
-
-    return this.forwardCoreFromPreprojected(
-      sceneScalars,
-      sceneMask,
-      bodyScalars,
-      personaScalars,
-      goalScalars,
-      goalMask,
-      streamScalars,
-      streamMask,
-      hPrev,
     );
   }
 
@@ -349,22 +257,6 @@ export class SubconsciousGovernorSession {
 
   getState(): SubconsciousRecurrentState {
     return this.state;
-  }
-
-  cloneState(): SubconsciousRecurrentState {
-    return this.state.clone();
-  }
-
-  serializeState(): SerializedSubconsciousState {
-    return this.state.serialize();
-  }
-
-  restoreState(serialized: unknown): void {
-    this.state = SubconsciousRecurrentState.deserialize(
-      serialized,
-      this.model.manifest.architecture.n_recurrent_layers,
-      this.model.manifest.architecture.d_model,
-    );
   }
 }
 
