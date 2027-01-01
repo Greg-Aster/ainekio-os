@@ -753,12 +753,6 @@
       "message": "file exceeds 1000 lines"
     },
     {
-      "id": "max-file-lines:packages/core/src/environment-interface/parallel-reflex.ts:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/environment-interface/parallel-reflex.ts",
-      "message": "file exceeds 1200 lines"
-    },
-    {
       "id": "max-file-lines:packages/core/src/environment-interface/parallel-reflex.ts:file exceeds 600 lines",
       "rule": "max-file-lines",
       "file": "packages/core/src/environment-interface/parallel-reflex.ts",
