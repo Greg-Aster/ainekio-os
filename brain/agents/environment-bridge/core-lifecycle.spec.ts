@@ -30,6 +30,7 @@ let wireCancellations: Record<string, any>[] = [];
 let acknowledgements: Record<string, unknown>[] = [];
 let audioResults: Record<string, any>[] = [];
 let observationAcks: Record<string, any>[] = [];
+let connectMessages: Record<string, any>[] = [];
 let finishFixture = () => {};
 let audioFinished = () => {};
 let observationAcknowledged = () => {};
@@ -60,6 +61,7 @@ class FakeWebSocket extends EventEmitter {
       queueMicrotask(() => this.emit('message', JSON.stringify({ type: 'bridge.availability', version: 1, sessionId: 'robot-session', gatewayInstance: 'fixture',
         robotId: scenario === 'computer-speech' ? undefined : 'body-fixture', connected: scenario !== 'computer-speech' })));
     } else if (message.type === 'bridge.connect') {
+      connectMessages.push(message);
       queueMicrotask(() => this.emit('message', JSON.stringify({ type: 'bridge.ready', sessionId: 'robot-session',
         ...(scenario === 'computer-speech' ? { observation: { environmentId: 'ainekio', adapter: 'ainekio-gateway',
           sessionId: 'robot-session', timestamp: new Date().toISOString(), capabilities: { actions: ['speak'] },
@@ -104,6 +106,13 @@ class FakeWebSocket extends EventEmitter {
           id: `accepted-${message.action.id}`, actionId: message.action.id, type: 'accepted',
           timestamp: '2026-11-28T10:00:00.000Z', message: 'Adapter saved acceptance',
         } }), false));
+      } else if (scenario === 'protocol-error') {
+        queueMicrotask(() => this.emit('message', JSON.stringify({
+          type: 'environment.protocol_error',
+          version: 1,
+          actionId: message.action.id,
+          message: 'action conflict: conflicting payload for action id',
+        }), false));
       } else if (scenario.startsWith('receipt')) {
         queueMicrotask(() => this.emit('message', JSON.stringify({ type: 'environment.feedback', feedback: {
           id: `accepted-${message.action.id}`, actionId: message.action.id, type: 'accepted',
@@ -1288,6 +1297,70 @@ test('environment.observation.ack maps Core acknowledged field independently of 
       false,
       'HTTP 503 failure must never emit environment.observation.ack',
     );
+  } finally {
+    controller.abort();
+    await running;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('bridge.connect identifies the coordinator role and environment.protocol_error clears pending acceptance with a rejected receipt', async () => {
+  scenario = 'protocol-error';
+  connectMessages = [];
+  const controller = new AbortController();
+  const originalFetch = globalThis.fetch;
+  const actionResults: Record<string, any>[] = [];
+  const telemetryBodies: Record<string, any>[] = [];
+  const action = { id: 'conflict-action-1', sessionId: 'robot-session', type: 'captureImage' };
+  const until = async (condition: () => boolean) => {
+    const deadline = Date.now() + 2000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, 'Bridge protocol_error fixture did not settle');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+  globalThis.fetch = async (url, options) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === '/api/environment-bridge/stream') {
+      return new Response(new ReadableStream<Uint8Array>({ start(stream) {
+        stream.enqueue(new TextEncoder().encode(`event: actions\ndata: ${JSON.stringify({ actions: [action] })}\n\n`));
+        options?.signal?.addEventListener('abort', () => stream.close(), { once: true });
+      } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    const body = JSON.parse(String(options?.body));
+    if (pathname === '/api/environment-bridge/action-result') {
+      actionResults.push(body);
+    } else if (pathname === '/api/environment-bridge/telemetry') {
+      telemetryBodies.push(body);
+    }
+    return Response.json({ success: true });
+  };
+  const running = runEnvironmentBridgeAgent(controller.signal, config);
+  try {
+    await until(() => actionResults.length >= 1);
+    assert.equal(connectMessages.length, 1);
+    assert.equal(connectMessages[0].clientId, 'environment-bridge');
+    assert.equal(connectMessages[0].role, 'coordinator');
+
+    assert.equal(actionResults.length, 1);
+    assert.equal(actionResults[0].actionId, 'conflict-action-1');
+    assert.equal(actionResults[0].type, 'rejected');
+    assert.match(actionResults[0].message, /action conflict/i);
+    assert.equal(actionResults[0].data?.protocolError, true);
+
+    // Disconnecting after protocol_error must NOT emit a duplicate outcome_unknown for conflict-action-1.
+    fixtureSocket.close();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    controller.abort();
+    await running;
+
+    assert.equal(actionResults.length, 1, 'Cleared awaitingAdapterAcceptance must not report outcome_unknown on disconnect');
+    const protocolEvents = telemetryBodies
+      .flatMap(body => Array.isArray(body.events) ? body.events : [])
+      .filter((event: any) => event.kind === 'protocol.error');
+    assert.ok(protocolEvents.length >= 1, 'protocol.error diagnostic event must be surfaced');
+    assert.equal(protocolEvents[0].status, 'rejected');
+    assert.match(protocolEvents[0].message, /conflict-action-1/);
   } finally {
     controller.abort();
     await running;

@@ -1,7 +1,21 @@
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const DISPLAY_STATUS_ONLY_KEYS = new Set([
+  'display_ready',
+  'face',
+  'face_style',
+  'face_hue',
+  'face_tint_all',
+  'face_style_saved',
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function projectSelectorRobotStatus(status: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(status).filter(([key]) => !DISPLAY_STATUS_ONLY_KEYS.has(key)),
+  );
 }
 
 export function projectSelectorState(value: unknown): unknown {
@@ -41,7 +55,7 @@ export function projectSelectorState(value: unknown): unknown {
         activeWalk: robot.active_walk,
         posture: robot.posture ?? null,
         lastTerminal: robot.last_terminal,
-        ...(isRecord(robot.status) ? { status: robot.status } : {}),
+        ...(isRecord(robot.status) ? { status: projectSelectorRobotStatus(robot.status) } : {}),
         motorOutput: isRecord(robot.status) ? {
           output_ready: robot.status.output_ready ?? null,
           servoPwmOutputEnabled: robot.status.output_armed ?? null,

@@ -33,6 +33,7 @@ export interface BridgeActionDispatcher {
   sendAction: (action: Record<string, unknown>) => Promise<void>;
   cancelActiveContinuousMovesOnShutdown: () => Promise<void>;
   handleActionUpdateResult: (message: Record<string, unknown>) => Promise<void>;
+  handleProtocolError: (message: Record<string, unknown>) => Promise<void>;
   markFeedbackReceived: (feedback: EnvironmentFeedback) => void;
   drainOnDisconnect: () => Promise<void>;
 }
@@ -323,6 +324,37 @@ export function createBridgeActionDispatcher(params: BridgeActionDispatcherParam
     }
   };
 
+  const handleProtocolError = async (message: Record<string, unknown>) => {
+    const actionId = typeof message.actionId === 'string' ? message.actionId.trim() : '';
+    const errorMessage = typeof message.message === 'string' && message.message.trim()
+      ? message.message.trim()
+      : 'Environment adapter reported a protocol error';
+    const timestamp = typeof message.timestamp === 'string' && message.timestamp.trim()
+      ? message.timestamp.trim()
+      : new Date().toISOString();
+    params.recordEvent({
+      timestamp,
+      kind: 'protocol.error',
+      status: 'rejected',
+      message: actionId ? `${actionId}: ${errorMessage}` : errorMessage,
+    });
+    if (!actionId) return;
+    awaitingAdapterAcceptance.delete(actionId);
+    activeContinuousMoves.delete(actionId);
+    await postJson(params.config, '/api/environment-bridge/action-result', {
+      id: `protocol-error:${actionId}:${Date.now()}`,
+      timestamp,
+      type: 'rejected',
+      message: errorMessage,
+      actionId,
+      data: {
+        producer: 'environment-bridge',
+        protocolError: true,
+        ...(typeof message.version === 'number' ? { version: message.version } : {}),
+      },
+    }, params.localAbortSignal);
+  };
+
   const markFeedbackReceived = (receivedFeedback: EnvironmentFeedback) => {
     if (receivedFeedback.actionId) {
       if (environmentActionHasEnded(receivedFeedback)) {
@@ -354,6 +386,7 @@ export function createBridgeActionDispatcher(params: BridgeActionDispatcherParam
     sendAction,
     cancelActiveContinuousMovesOnShutdown,
     handleActionUpdateResult,
+    handleProtocolError,
     markFeedbackReceived,
     drainOnDisconnect,
   };

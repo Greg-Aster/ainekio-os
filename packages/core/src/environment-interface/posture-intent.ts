@@ -23,7 +23,10 @@ export interface EnvironmentMotionIntent {
   yaw_deg?: number;
   pitch_deg?: number;
   roll_deg?: number;
+  dx_mm?: number;
+  dy_mm?: number;
   dz_mm?: number;
+  stance_width_deg?: number;
   side?: 'left' | 'right';
   cycles?: number;
   hold_s?: number;
@@ -37,7 +40,10 @@ const INTENT_KEYS = new Set([
   'yaw_deg',
   'pitch_deg',
   'roll_deg',
+  'dx_mm',
+  'dy_mm',
   'dz_mm',
+  'stance_width_deg',
   'side',
   'cycles',
   'hold_s',
@@ -72,7 +78,7 @@ export function normalizeMotionIntent(raw: unknown): EnvironmentMotionIntent | u
       out.preset = normalizedPreset as ParameterizedMotionPreset;
     }
   }
-  for (const key of ['yaw_deg', 'pitch_deg', 'roll_deg', 'dz_mm', 'hold_s', 'speed_pct'] as const) {
+  for (const key of ['yaw_deg', 'pitch_deg', 'roll_deg', 'dx_mm', 'dy_mm', 'dz_mm', 'stance_width_deg', 'hold_s', 'speed_pct'] as const) {
     const val = raw[key];
     if (val !== undefined && val !== null) {
       if (typeof val !== 'number' || !Number.isFinite(val)) {
@@ -110,7 +116,10 @@ export function normalizeMotionIntent(raw: unknown): EnvironmentMotionIntent | u
     || out.yaw_deg !== undefined
     || out.pitch_deg !== undefined
     || out.roll_deg !== undefined
-    || out.dz_mm !== undefined;
+    || out.dx_mm !== undefined
+    || out.dy_mm !== undefined
+    || out.dz_mm !== undefined
+    || out.stance_width_deg !== undefined;
   return hasPrimary ? out : undefined;
 }
 
@@ -120,7 +129,10 @@ export function describeMotionIntent(intent: EnvironmentMotionIntent): string {
   if (intent.yaw_deg !== undefined) parts.push(`yaw=${intent.yaw_deg.toFixed(1)}`);
   if (intent.pitch_deg !== undefined) parts.push(`pitch=${intent.pitch_deg.toFixed(1)}`);
   if (intent.roll_deg !== undefined) parts.push(`roll=${intent.roll_deg.toFixed(1)}`);
+  if (intent.dx_mm !== undefined) parts.push(`dx=${intent.dx_mm.toFixed(1)}`);
+  if (intent.dy_mm !== undefined) parts.push(`dy=${intent.dy_mm.toFixed(1)}`);
   if (intent.dz_mm !== undefined) parts.push(`dz=${intent.dz_mm.toFixed(1)}`);
+  if (intent.stance_width_deg !== undefined) parts.push(`wid=${intent.stance_width_deg.toFixed(1)}`);
   if (intent.side !== undefined) parts.push(`side=${intent.side}`);
   if (intent.cycles !== undefined) parts.push(`cycles=${intent.cycles}`);
   return parts.length > 0 ? `${preset} (${parts.join(', ')})` : preset;
@@ -156,7 +168,7 @@ export function extractToolMotionIntent(
     }
   }
 
-  const hasPrimaryStructuredTarget = (['preset', 'yaw_deg', 'pitch_deg', 'roll_deg', 'dz_mm'] as const)
+  const hasPrimaryStructuredTarget = (['preset', 'yaw_deg', 'pitch_deg', 'roll_deg', 'dx_mm', 'dy_mm', 'dz_mm', 'stance_width_deg'] as const)
     .some(key => args[key] !== undefined && args[key] !== null);
 
   if (!hasPrimaryStructuredTarget && rawDescription) {
@@ -201,7 +213,7 @@ export function extractToolMotionIntent(
 
   const rawCandidate: Record<string, unknown> = {};
   let sawStructuredField = false;
-  for (const key of ['preset', 'yaw_deg', 'pitch_deg', 'roll_deg', 'dz_mm', 'side', 'cycles'] as const) {
+  for (const key of ['preset', 'yaw_deg', 'pitch_deg', 'roll_deg', 'dx_mm', 'dy_mm', 'dz_mm', 'stance_width_deg', 'side', 'cycles', 'hold_s', 'speed_pct'] as const) {
     if (args[key] !== undefined && args[key] !== null) {
       rawCandidate[key] = args[key];
       sawStructuredField = true;
@@ -218,7 +230,7 @@ export function extractToolMotionIntent(
   try {
     const intent = normalizeMotionIntent(rawCandidate);
     if (!intent) {
-      return { error: 'Structured motion parameters require preset or yaw_deg/pitch_deg/roll_deg/dz_mm' };
+      return { error: 'Structured motion parameters require preset or yaw_deg/pitch_deg/roll_deg/dx_mm/dy_mm/dz_mm/stance_width_deg' };
     }
     return { intent };
   } catch (err) {

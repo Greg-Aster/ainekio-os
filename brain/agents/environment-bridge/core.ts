@@ -223,6 +223,8 @@ async function connectOnce(
       type: 'bridge.connect',
       version: PROTOCOL_VERSION,
       token: config.adapterToken,
+      clientId: 'environment-bridge',
+      role: 'coordinator',
     });
 
     let inboundMessages: SerialTaskQueue | undefined;
@@ -279,7 +281,9 @@ async function connectOnce(
             }
           }
           const receiptActionId = feedback?.actionId
-            ?? (message.type === 'environment.action.update.result' ? message.actionId : undefined);
+            ?? ((message.type === 'environment.action.update.result' || message.type === 'environment.protocol_error')
+              ? message.actionId
+              : undefined);
           orderingKey = typeof receiptActionId === 'string'
             ? `action:${receiptActionId}`
             : message.type === 'behavior.settings'
@@ -430,6 +434,10 @@ async function connectOnce(
           }
           if (message.type === 'environment.action.update.result') {
             await actionDispatcher.handleActionUpdateResult(message);
+            return;
+          }
+          if (message.type === 'environment.protocol_error') {
+            await actionDispatcher.handleProtocolError(message);
             return;
           }
           if (message.type === 'environment.telemetry') {

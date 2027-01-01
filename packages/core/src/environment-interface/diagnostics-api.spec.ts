@@ -138,3 +138,86 @@ test('latest bounded diagnostic WAV can be read from the owner media handler', a
   }));
   assert.equal(nonOwnerMedia.status, 403);
 });
+
+test('robot.status display fields update UI/status projections without entering LLM prompt builders', async () => {
+  const { recordEnvironmentObservation, readEnvironmentBridgeState } = await import('./store.js');
+  const { compactRobotBaseline } = await import('./tool-loop.js');
+  const { buildEnvironmentSelectorEnvelope, projectSelectorState } = await import('./task-selection.js');
+
+  const sessionId = 'robot-display-session';
+  recordEnvironmentObservation({
+    environmentId: 'ainekio',
+    adapter: 'ainekio-gateway',
+    sessionId,
+    timestamp: '2026-12-20T12:00:00.000Z',
+    capabilities: { actions: ['faceExpression'] },
+    state: {
+      adapterConnected: true,
+      body: { authenticated: true, robotId: 'ainekio-v2-sim' },
+      gateway: { robots: { 'ainekio-v2-sim': { epoch: 3, status: { state: 'idle' } } } },
+    },
+  });
+
+  const displayFields = {
+    display_ready: true,
+    face: 'happy',
+    face_style: 'cyber',
+    face_hue: 180,
+    face_tint_all: true,
+    face_style_saved: true,
+  };
+  const response = await handleEnvironmentBridgeTelemetry(request({
+    headers: { Authorization: 'Bearer diagnostic-secret' },
+    body: {
+      sessionId,
+      robotStatus: {
+        robot_id: 'ainekio-v2-sim',
+        epoch: 3,
+        vbat: 7.6,
+        ...displayFields,
+        unlisted_field: 'dropped',
+      },
+    },
+  }));
+  assert.equal(response.status, 200);
+
+  // 1. UI diagnostics projection retains all 6 display fields
+  const snapshot = getEnvironmentBridgeDiagnosticsSnapshot();
+  const diagSession = snapshot.sessions.find(s => s.sessionId === sessionId);
+  assert.ok(diagSession?.robotStatus);
+  for (const [key, value] of Object.entries(displayFields)) {
+    assert.equal(diagSession.robotStatus[key], value);
+  }
+  assert.equal('unlisted_field' in diagSession.robotStatus, false);
+
+  // 2. Stored observation status retains them for status projections
+  const storedObs = readEnvironmentBridgeState().sessions[sessionId]?.latestObservation;
+  assert.ok(storedObs);
+  const storedRobotStatus = ((storedObs.state?.gateway as any)?.robots?.['ainekio-v2-sim']?.status ?? {}) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(displayFields)) {
+    assert.equal(storedRobotStatus[key], value);
+  }
+
+  // 3. LLM prompt builders (tool-loop compactRobotBaseline AND selector projectSelectorState / envelope) MUST NOT include them
+  const baseline = compactRobotBaseline(storedObs);
+  assert.ok(baseline);
+  for (const key of Object.keys(displayFields)) {
+    assert.equal(key in baseline, false, `compactRobotBaseline must not expose ${key}`);
+  }
+
+  const projected = projectSelectorState(storedObs.state) as any;
+  const projectedStatus = projected?.gateway?.selectedRobot?.status ?? {};
+  assert.equal(projectedStatus.vbat, 7.6);
+  for (const key of Object.keys(displayFields)) {
+    assert.equal(key in projectedStatus, false, `projectSelectorState must not expose ${key}`);
+  }
+
+  const envelope = JSON.parse(buildEnvironmentSelectorEnvelope({
+    instruction: 'Status check',
+    observation: storedObs,
+  }));
+  const envStatus = envelope?.currentEnvironment?.state?.gateway?.selectedRobot?.status ?? {};
+  for (const key of Object.keys(displayFields)) {
+    assert.equal(key in envStatus, false, `buildEnvironmentSelectorEnvelope must not expose ${key}`);
+  }
+});

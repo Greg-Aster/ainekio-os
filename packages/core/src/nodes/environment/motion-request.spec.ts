@@ -948,3 +948,83 @@ test('non-terminal assistant.content promotes in literal token order ahead of tr
     unsubActions()
   }
 })
+
+test('requestMotion intent schema aligns with Ainekio REQUEST_MOTION_INTENT_FIELDS (dx_mm, dy_mm, stance_width_deg, hold_s, speed_pct)', async () => {
+  const {
+    describeMotionIntent,
+    extractToolMotionIntent,
+    normalizeMotionIntent,
+  } = await import('../../environment-interface/posture-intent.js')
+
+  const normalized = normalizeMotionIntent({
+    preset: 'orient',
+    dx_mm: 12.5,
+    dy_mm: -8,
+    dz_mm: -10,
+    stance_width_deg: 6.5,
+    hold_s: 1.5,
+    speed_pct: 75,
+    face: 'curious',
+  })
+  assert.deepEqual(normalized, {
+    preset: 'orient',
+    dx_mm: 12.5,
+    dy_mm: -8,
+    dz_mm: -10,
+    stance_width_deg: 6.5,
+    hold_s: 1.5,
+    speed_pct: 75,
+    face: 'curious',
+  })
+  assert.equal(
+    describeMotionIntent(normalized!),
+    'orient (dx=12.5, dy=-8.0, dz=-10.0, wid=6.5)',
+  )
+
+  // dx_mm, dy_mm, stance_width_deg each qualify as primary structured targets without a preset
+  assert.deepEqual(normalizeMotionIntent({ dx_mm: 15 }), { dx_mm: 15 })
+  assert.deepEqual(normalizeMotionIntent({ dy_mm: -10 }), { dy_mm: -10 })
+  assert.deepEqual(normalizeMotionIntent({ stance_width_deg: 8 }), { stance_width_deg: 8 })
+
+  // extractToolMotionIntent forwards dx_mm, dy_mm, stance_width_deg, hold_s, speed_pct
+  const extracted = extractToolMotionIntent({
+    dx_mm: 10,
+    dy_mm: 5,
+    stance_width_deg: 4,
+    hold_s: 2,
+    speed_pct: 60,
+    expression: 'happy',
+  })
+  assert.equal(extracted.error, undefined)
+  assert.deepEqual(extracted.intent, {
+    dx_mm: 10,
+    dy_mm: 5,
+    stance_width_deg: 4,
+    hold_s: 2,
+    speed_pct: 60,
+    face: 'happy',
+  })
+
+  // prepareEnvironmentCommand admits the full aligned intent payload
+  const work = prepareEnvironmentCommand(
+    {
+      type: 'requestMotion',
+      intent: { dx_mm: 10, dy_mm: -5, stance_width_deg: 4, hold_s: 0.5, speed_pct: 50 },
+    },
+    { sessionId: 'p4' },
+  )
+  assert.deepEqual(work.input.intent, {
+    dx_mm: 10,
+    dy_mm: -5,
+    stance_width_deg: 4,
+    hold_s: 0.5,
+    speed_pct: 50,
+  })
+  assert.equal(work.input.description, 'orient (dx=10.0, dy=-5.0, wid=4.0)')
+
+  // Bounds enforcement matches Ainekio translation.py
+  assert.throws(() => normalizeMotionIntent({ preset: 'stand', hold_s: -0.1 }), /hold_s must be between 0 and 10/)
+  assert.throws(() => normalizeMotionIntent({ preset: 'stand', hold_s: 10.5 }), /hold_s must be between 0 and 10/)
+  assert.throws(() => normalizeMotionIntent({ preset: 'stand', speed_pct: 5 }), /speed_pct must be between 10 and 100/)
+  assert.throws(() => normalizeMotionIntent({ preset: 'stand', speed_pct: 105 }), /speed_pct must be between 10 and 100/)
+})
