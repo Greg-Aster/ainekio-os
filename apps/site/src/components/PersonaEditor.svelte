@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { readable, type Readable } from 'svelte/store';
   import { apiFetch } from '../lib/client/api-config';
+  import { formatDate } from '../lib/client/format-utils';
   import { policyStore } from '../stores/security-policy';
   import { currentUserStore } from '../stores/navigation';
 
@@ -542,17 +543,6 @@
       if (insightsRead === current) insightsRead = undefined;
       if (mounted && seq === insightsReadSeq) loadingInsights = false;
     }
-  }
-
-  function formatDate(timestamp: string): string {
-    const date = new Date(timestamp);
-    return date.toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
   }
 
   async function loadArchives() {
@@ -1255,7 +1245,7 @@
                     </div>
                   {/if}
                   <div class="flex items-center gap-4 text-xs text-gray-500 dark:text-gray-400">
-                    <span>{formatDate(entry.timestamp)}</span>
+                    <span>{formatDate(entry.timestamp, 'short-us')}</span>
                     <span>{entry.memoriesAnalyzed} memories · {Math.round(entry.confidence * 100)}% confidence
                       {#if entry.sessionId}
                         · Session: {entry.sessionId.slice(-8)}
@@ -1268,7 +1258,7 @@
           </div>
           {#if insights.lastUpdated}
             <div class="mt-6 pt-4 border-t border-gray-200 dark:border-gray-700 text-xs text-gray-500 dark:text-gray-400 text-center">
-              Last updated: {formatDate(insights.lastUpdated)}
+              Last updated: {formatDate(insights.lastUpdated, 'short-us')}
             </div>
           {/if}
         {/if}
@@ -1301,7 +1291,7 @@
                 <div class="flex justify-between items-start mb-3">
                   <div>
                     <h4 class="m-0 mb-1 text-lg font-semibold">{archive.identity?.name ?? archive.filename}</h4>
-                    <span class="text-sm text-gray-500 dark:text-gray-400 font-mono">{formatDate(archive.createdAt)}</span>
+                    <span class="text-sm text-gray-500 dark:text-gray-400 font-mono">{formatDate(archive.createdAt, 'short-us')}</span>
                   </div>
                   <div class="flex gap-2">
                     <button class="btn-secondary btn-sm" on:click={() => viewArchive(archive.filename)} disabled={loadingArchiveView}>View</button>

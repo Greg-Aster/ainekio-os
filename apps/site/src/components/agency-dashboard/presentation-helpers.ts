@@ -1,14 +1,9 @@
 import type { AgencyConfig, Desire, DesireGoalType, DesireMetrics } from '@metahuman/core/agency/types';
 import type { RiskPolicyList } from './types';
+export { clampPercent } from '../../lib/client/format-utils';
 
 const RECURRING_CYCLE_THRESHOLD = 2;
 const RECURRING_COMPLETION_THRESHOLD = 2;
-
-export function clampPercent(value: unknown): number {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return 0;
-  return Math.max(0, Math.min(100, numeric));
-}
 
 export function stripLegacyDecayFields<T>(config: T): T {
   if (!config || typeof config !== 'object') return config;

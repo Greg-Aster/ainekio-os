@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { apiFetch, readJsonSafe } from '../lib/client/api-config';
+  import { clampPercent } from '../lib/client/format-utils';
 
   interface GPUMemory {
     total: number;
@@ -41,10 +42,6 @@
 
   onMount(() => { void loadGPUStatus(); });
   onDestroy(() => { mounted = false; statusRead?.abort(); });
-
-  function clampPercent(value: unknown): number {
-    return Math.min(100, Math.max(0, Number(value) || 0));
-  }
 
   async function loadGPUStatus() {
     if (!mounted) return;

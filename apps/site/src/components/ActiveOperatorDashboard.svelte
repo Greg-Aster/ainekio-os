@@ -3,6 +3,7 @@
   import ActiveOperatorSettings from './ActiveOperatorSettings.svelte';
   import LoraReadinessPanel from './LoraReadinessPanel.svelte';
   import { isOwner } from '../stores/security-policy';
+  import { clampPercent } from '../lib/client/format-utils';
   import { coordinatorSnapshot, coordinatorConnection, coordinatorError, useWorkCoordinator } from '../lib/stores/work-coordinator';
 
   $: status = $coordinatorSnapshot?.activeOperator;
@@ -12,12 +13,6 @@
   const childLabels: Record<string, string> = {
     'robot-autonomy-controller': 'Autonomy Controller',
   };
-
-  function clampPercent(value: unknown): number {
-    const numeric = Number(value);
-    if (!Number.isFinite(numeric)) return 0;
-    return Math.max(0, Math.min(100, numeric));
-  }
 
   function localTime(value?: string): string {
     if (!value) return '—';

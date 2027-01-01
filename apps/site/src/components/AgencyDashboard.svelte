@@ -11,7 +11,7 @@
   import NewDesireFormPanel from './agency-dashboard/NewDesireFormPanel.svelte';
   import { fetchAgencyOverviewBatch, fetchExecutionDataRequest, fetchPlanVersionRequest, fetchPlanVersionsRequest, fetchScratchpadEntriesRequest, fetchScratchpadFileRequest, runAbortableRead, saveAgencyConfigRequest } from './agency-dashboard/agency-data-loaders';
   import { executeCheckinMutation, executeCreateDesireMutation, executeReviseMutation, interpretExecutionStreamEvent, interpretPlanStreamEvent, postDesireMutation, runExecuteDesireStream, runGeneratePlanStream, runOutcomeReviewStream, validateClarifyingAnswers } from './agency-dashboard/desire-mutations';
-  import { applyRiskPolicyListChange, applySourceConfigChange, buildInitialQuestionAnswers, clampPercent as computeClampedPercent, stripLegacyDecayFields } from './agency-dashboard/presentation-helpers';
+  import { applyRiskPolicyListChange, applySourceConfigChange, buildInitialQuestionAnswers, clampPercent, stripLegacyDecayFields } from './agency-dashboard/presentation-helpers';
   import { createEmptyDesireDraft, STATUS_FILTERS, type AgencySummary, type AgentOperation, type NewDesireDraft, type RiskPolicyList } from './agency-dashboard/types';
 
   let desires: Desire[] = [], metrics: AgencyMetrics | null = null, summary: AgencySummary | null = null;
@@ -46,7 +46,6 @@
   function hasOwnerAccess(): boolean { return typeof $isOwner === 'undefined' ? true : Boolean($isOwner); }
   function isDisposed(): boolean { return streamObservation.signal.aborted; }
   function canMutate(): boolean { return hasOwnerAccess() && processingId === null && !isDisposed(); }
-  function clampPercent(value: unknown): number { return computeClampedPercent(value); }
 
   function beginOperation(id: string, operation: AgentOperation, message: string): AbortController {
     finishOperation();

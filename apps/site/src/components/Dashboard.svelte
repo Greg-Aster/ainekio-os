@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { apiFetch } from '../lib/client/api-config';
+  import { formatBytes } from '../lib/client/format-utils';
   import { statusStore, statusRefreshTrigger, currentUserStore, openAgentCatalogDashboard } from '../stores/navigation';
   import TriggerManagerOverviewCard from './TriggerManagerOverviewCard.svelte';
 
@@ -44,14 +45,6 @@
     activity: true,
     models: true,
   };
-
-  function formatBytes(bytes: number): string {
-    if (bytes === 0) return '0 B';
-    const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + ' ' + sizes[i];
-  }
 
   function formatTimestamp(ts: string | null): string {
     if (!ts) return 'Never';

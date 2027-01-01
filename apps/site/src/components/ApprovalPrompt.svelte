@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { derived, get } from 'svelte/store';
   import { apiFetch, readJsonSafe } from '../lib/client/api-config';
+  import { formatDate } from '../lib/client/format-utils';
   import { isOwner } from '../stores/security-policy';
   import { currentUserStore } from '../stores/navigation';
   import { coordinatorSnapshot, coordinatorConnection, coordinatorError, useWorkCoordinator } from '../lib/stores/work-coordinator';
@@ -50,15 +51,6 @@
     const numeric = Number(strength);
     const pct = Number.isFinite(numeric) ? Math.max(0, Math.min(100, Math.round(numeric * 100))) : 0;
     return `${pct}%`;
-  }
-
-  function formatDate(iso: string): string {
-    const date = new Date(iso);
-    const diffMins = Math.floor((Date.now() - date.getTime()) / 60000);
-    if (diffMins < 1) return 'just now';
-    if (diffMins < 60) return `${diffMins}m ago`;
-    const diffHours = Math.floor(diffMins / 60);
-    return diffHours < 24 ? `${diffHours}h ago` : date.toLocaleDateString();
   }
 
   function toggleDesireExpand(id: string) {
@@ -266,7 +258,7 @@
                   </div>
                   <div class="flex flex-col gap-0.5">
                     <span class="text-[10px] text-slate-500">Created</span>
-                    <span class="text-[13px] font-semibold text-slate-200">{formatDate(desire.createdAt)}</span>
+                    <span class="text-[13px] font-semibold text-slate-200">{formatDate(desire.createdAt, 'relative')}</span>
                   </div>
                   <div class="flex flex-col gap-0.5">
                     <span class="text-[10px] text-slate-500">Reinforced</span>

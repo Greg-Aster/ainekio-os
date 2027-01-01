@@ -1,5 +1,6 @@
 <script lang="ts">
   import { apiUrl } from '../lib/client/api-config';
+  import { clampPercent, formatBytes } from '../lib/client/format-utils';
   import type {
     EnvironmentBridgeDiagnosticsSession,
     EnvironmentBridgeDiagnosticsSnapshot,
@@ -40,6 +41,7 @@
         typeof session.microphoneLevel === 'number' && Number.isFinite(session.microphoneLevel)
           ? session.microphoneLevel * 100
           : 0,
+        { round: true },
       )
     : 0;
   $: audioDuration = formatDurationSeconds(session?.latestAudio?.durationMs);
@@ -57,27 +59,15 @@
     ? Math.min(movementFrameCount, movementActiveFrame)
     : movementActiveFrame;
   $: movementProgressPercent = movementFrameCount > 0
-    ? clampPercent((movementActiveFrame / movementFrameCount) * 100)
+    ? clampPercent((movementActiveFrame / movementFrameCount) * 100, { round: true })
     : 0;
 
   function safeFiniteNonNegative(value: unknown, fallback = 0): number {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
   }
 
-  function clampPercent(value: unknown): number {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
-    return Math.max(0, Math.min(100, Math.round(value)));
-  }
-
-  function formatBytes(value: unknown): string {
-    const safe = safeFiniteNonNegative(value);
-    if (safe < 1024) return `${Math.round(safe)} B`;
-    if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(1)} KiB`;
-    return `${(safe / (1024 * 1024)).toFixed(2)} MiB`;
-  }
-
   function formatRate(value: unknown): string {
-    return `${formatBytes(value)}/s`;
+    return `${formatBytes(value, 'iec')}/s`;
   }
 
   function formatDurationSeconds(durationMs: unknown): string | null {
@@ -164,22 +154,22 @@
       <div class="rounded bg-white p-2 dark:bg-gray-950">
         <div class="text-[0.62rem] uppercase text-gray-500">Inbound</div>
         <div class="mt-0.5 font-mono font-semibold">{formatRate(session.transport.inboundBytesPerSecond)}</div>
-        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.transport.inboundBytes)} / {Math.round(safeFiniteNonNegative(session.transport.inboundMessages))} messages</div>
+        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.transport.inboundBytes, 'iec')} / {Math.round(safeFiniteNonNegative(session.transport.inboundMessages))} messages</div>
       </div>
       <div class="rounded bg-white p-2 dark:bg-gray-950">
         <div class="text-[0.62rem] uppercase text-gray-500">Outbound</div>
         <div class="mt-0.5 font-mono font-semibold">{formatRate(session.transport.outboundBytesPerSecond)}</div>
-        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.transport.outboundBytes)} / {Math.round(safeFiniteNonNegative(session.transport.outboundMessages))} messages</div>
+        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.transport.outboundBytes, 'iec')} / {Math.round(safeFiniteNonNegative(session.transport.outboundMessages))} messages</div>
       </div>
       <div class="rounded bg-white p-2 dark:bg-gray-950">
         <div class="text-[0.62rem] uppercase text-gray-500">Camera</div>
         <div class="mt-0.5 font-mono font-semibold">{Math.round(safeFiniteNonNegative(session.media.imageFrames))} frames</div>
-        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.media.imageBytes)}</div>
+        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.media.imageBytes, 'iec')}</div>
       </div>
       <div class="rounded bg-white p-2 dark:bg-gray-950">
         <div class="text-[0.62rem] uppercase text-gray-500">Microphone</div>
         <div class="mt-0.5 font-mono font-semibold">{Math.round(safeFiniteNonNegative(session.media.audioUtterances))} utterances</div>
-        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.media.audioBytes)} / queue {Math.round(safeFiniteNonNegative(session.pendingAudioUtterances))}</div>
+        <div class="mt-0.5 text-[0.62rem] text-gray-500">{formatBytes(session.media.audioBytes, 'iec')} / queue {Math.round(safeFiniteNonNegative(session.pendingAudioUtterances))}</div>
       </div>
     </div>
 
@@ -272,7 +262,7 @@
     <section class="space-y-2">
       <div class="flex items-center justify-between text-[0.68rem] font-semibold uppercase text-gray-500">
         <span>Camera / frame feed</span>
-        <span>{session.latestImage ? formatBytes(session.latestImage.bytes) : 'No frame'}</span>
+        <span>{session.latestImage ? formatBytes(session.latestImage.bytes, 'iec') : 'No frame'}</span>
       </div>
       {#if session.latestImage?.available}
         {#if imageError}
@@ -334,7 +324,7 @@
             <div class="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-2 border-b border-gray-200 py-1.5 text-[0.65rem] last:border-0 dark:border-gray-800">
               <span class="text-gray-500">{formatTimestamp(event.timestamp)}</span>
               <span class="min-w-0 truncate"><span class="font-mono">{event.kind}</span>{event.status ? ` · ${event.status}` : ''}{event.message ? ` · ${event.message}` : ''}</span>
-              <span class="text-gray-500">{typeof event.bytes === 'number' && Number.isFinite(event.bytes) && event.bytes > 0 ? formatBytes(event.bytes) : ''}</span>
+              <span class="text-gray-500">{typeof event.bytes === 'number' && Number.isFinite(event.bytes) && event.bytes > 0 ? formatBytes(event.bytes, 'iec') : ''}</span>
             </div>
           {/each}
         </div>

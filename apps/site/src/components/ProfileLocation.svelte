@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { apiFetch } from '../lib/client/api-config';
+  import { formatBytes } from '../lib/client/format-utils';
   import { readServerEvents } from '../lib/client/sse';
   import { currentUserStore } from '../stores/navigation';
 
@@ -537,17 +538,6 @@
     }
   }
 
-  function formatBytes(bytes: number): string {
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    let value = bytes;
-    let unitIndex = 0;
-    while (value >= 1024 && unitIndex < units.length - 1) {
-      value /= 1024;
-      unitIndex++;
-    }
-    return `${value.toFixed(1)} ${units[unitIndex]}`;
-  }
-
   function getStorageTypeIcon(type: string): string {
     switch (type) {
       case 'usb': return '🔌';
@@ -663,11 +653,11 @@
                 </div>
                 <div class="flex flex-col">
                   <span class="text-xs text-gray-500 dark:text-gray-400">Free Space</span>
-                  <span class="text-sm font-medium text-gray-900 dark:text-gray-100">{formatBytes(profileConfig.storageInfo.freeSpace)}</span>
+                  <span class="text-sm font-medium text-gray-900 dark:text-gray-100">{formatBytes(profileConfig.storageInfo.freeSpace, 'fixed')}</span>
                 </div>
                 <div class="flex flex-col">
                   <span class="text-xs text-gray-500 dark:text-gray-400">Total Space</span>
-                  <span class="text-sm font-medium text-gray-900 dark:text-gray-100">{formatBytes(profileConfig.storageInfo.totalSpace)}</span>
+                  <span class="text-sm font-medium text-gray-900 dark:text-gray-100">{formatBytes(profileConfig.storageInfo.totalSpace, 'fixed')}</span>
                 </div>
                 <div class="flex flex-col">
                   <span class="text-xs text-gray-500 dark:text-gray-400">Writable</span>
