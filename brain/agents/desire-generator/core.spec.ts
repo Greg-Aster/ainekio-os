@@ -22,6 +22,13 @@ import {
 
 const ROOT = path.resolve(import.meta.dirname, '../../..')
 
+function readDesireGeneratorSources(): string {
+  const files = ['core.ts', 'inputs.ts', 'inputs-freshness.ts', 'graph-runner.ts', 'nurture.ts', 'types.ts']
+  return files
+    .map(file => fs.readFileSync(path.join(ROOT, 'brain/agents/desire-generator', file), 'utf8'))
+    .join('\n')
+}
+
 test('generator model contracts fail closed while accepting an intentional empty result', () => {
   assert.deepEqual(parseDesireCandidates('[]'), [])
   const candidates = parseDesireCandidates(JSON.stringify([{
@@ -126,7 +133,7 @@ test('generator rejects model candidates whose claimed source was not present', 
 })
 
 test('generator scans episodic memories once via encryption-aware owner with explicit username (H1/C2)', () => {
-  const source = fs.readFileSync(path.join(ROOT, 'brain/agents/desire-generator/core.ts'), 'utf8')
+  const source = readDesireGeneratorSources()
   const indexSource = fs.readFileSync(path.join(ROOT, 'brain/agents/desire-generator/index.ts'), 'utf8')
   assert.match(source, /scanEpisodicMemoryRecords\(username\)/)
   assert.equal(source.match(/function loadEpisodicDocuments\(username: string\)/g)?.length, 1)
@@ -274,7 +281,7 @@ test('Agency Review narrative stays compact while operational detail remains in 
 })
 
 test('filterFreshGeneratorInputs prunes already-analyzed historical executions while retaining live and fresh-evidence executions', () => {
-  const source = fs.readFileSync(path.join(ROOT, 'brain/agents/desire-generator/core.ts'), 'utf8')
+  const source = readDesireGeneratorSources()
   assert.match(source, /const retainedExecutionIds = new Set<string>\(\[/)
   assert.match(source, /executions: inputs\.operationalContext\.executions\.filter\(/)
 })

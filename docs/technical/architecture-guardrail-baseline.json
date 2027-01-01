@@ -321,36 +321,6 @@
       "message": "file exceeds 600 lines"
     },
     {
-      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
-      "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
-      "message": "file exceeds 1200 lines"
-    },
-    {
-      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 1400 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
-      "message": "file exceeds 1400 lines"
-    },
-    {
-      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:apps/site/src/lib/client/composables/useMicrophone.ts:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "apps/site/src/lib/client/composables/useMicrophone.ts",
-      "message": "file exceeds 800 lines"
-    },
-    {
       "id": "max-file-lines:apps/site/src/lib/client/composables/useTTS.ts:file exceeds 1000 lines",
       "rule": "max-file-lines",
       "file": "apps/site/src/lib/client/composables/useTTS.ts",
@@ -366,48 +336,6 @@
       "id": "max-file-lines:apps/site/src/lib/client/composables/useTTS.ts:file exceeds 800 lines",
       "rule": "max-file-lines",
       "file": "apps/site/src/lib/client/composables/useTTS.ts",
-      "message": "file exceeds 800 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/desire-generator/core.ts",
-      "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/desire-generator/core.ts",
-      "message": "file exceeds 1200 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1400 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/desire-generator/core.ts",
-      "message": "file exceeds 1400 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1600 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/desire-generator/core.ts",
-      "message": "file exceeds 1600 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 1800 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/desire-generator/core.ts",
-      "message": "file exceeds 1800 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/desire-generator/core.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:brain/agents/desire-generator/core.ts:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "brain/agents/desire-generator/core.ts",
       "message": "file exceeds 800 lines"
     },
     {
@@ -867,42 +795,6 @@
       "message": "file exceeds 800 lines"
     },
     {
-      "id": "max-file-lines:packages/core/src/graph/graph-executor.ts:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/graph/graph-executor.ts",
-      "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/graph/graph-executor.ts:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/graph/graph-executor.ts",
-      "message": "file exceeds 1200 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/graph/graph-executor.ts:file exceeds 1400 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/graph/graph-executor.ts",
-      "message": "file exceeds 1400 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/graph/graph-executor.ts:file exceeds 1600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/graph/graph-executor.ts",
-      "message": "file exceeds 1600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/graph/graph-executor.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/graph/graph-executor.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/graph/graph-executor.ts:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/graph/graph-executor.ts",
-      "message": "file exceeds 800 lines"
-    },
-    {
       "id": "max-file-lines:packages/core/src/help-tickets/code-review.ts:file exceeds 600 lines",
       "rule": "max-file-lines",
       "file": "packages/core/src/help-tickets/code-review.ts",
@@ -1083,48 +975,6 @@
       "message": "file exceeds 800 lines"
     },
     {
-      "id": "max-file-lines:packages/core/src/profiles/profile-migration.ts:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile-migration.ts",
-      "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile-migration.ts:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile-migration.ts",
-      "message": "file exceeds 1200 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile-migration.ts:file exceeds 1400 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile-migration.ts",
-      "message": "file exceeds 1400 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile-migration.ts:file exceeds 1600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile-migration.ts",
-      "message": "file exceeds 1600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile-migration.ts:file exceeds 1800 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile-migration.ts",
-      "message": "file exceeds 1800 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile-migration.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile-migration.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile-migration.ts:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile-migration.ts",
-      "message": "file exceeds 800 lines"
-    },
-    {
       "id": "max-file-lines:packages/core/src/profiles/profile-sync.ts:file exceeds 600 lines",
       "rule": "max-file-lines",
       "file": "packages/core/src/profiles/profile-sync.ts",
@@ -1134,48 +984,6 @@
       "id": "max-file-lines:packages/core/src/profiles/profile-sync.ts:file exceeds 800 lines",
       "rule": "max-file-lines",
       "file": "packages/core/src/profiles/profile-sync.ts",
-      "message": "file exceeds 800 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile.ts:file exceeds 1000 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile.ts",
-      "message": "file exceeds 1000 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile.ts:file exceeds 1200 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile.ts",
-      "message": "file exceeds 1200 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile.ts:file exceeds 1400 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile.ts",
-      "message": "file exceeds 1400 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile.ts:file exceeds 1600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile.ts",
-      "message": "file exceeds 1600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile.ts:file exceeds 1800 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile.ts",
-      "message": "file exceeds 1800 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile.ts:file exceeds 600 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile.ts",
-      "message": "file exceeds 600 lines"
-    },
-    {
-      "id": "max-file-lines:packages/core/src/profiles/profile.ts:file exceeds 800 lines",
-      "rule": "max-file-lines",
-      "file": "packages/core/src/profiles/profile.ts",
       "message": "file exceeds 800 lines"
     },
     {
