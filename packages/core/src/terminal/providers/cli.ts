@@ -632,7 +632,7 @@ function providerCommand(provider: TerminalProvider): string {
   if (backend?.command !== undefined) return backend.command
   if (provider === 'claude-code') return 'claude'
   if (provider === 'gemini') return 'agy'
-  if (provider === 'qwen-code') return '/home/greggles/.local/bin/qwen'
+  if (provider === 'qwen-code') return 'qwen'
   return 'codex'
 }
 
@@ -647,6 +647,21 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
+function resolveExecutableCommandPath(command: string): string | null {
+  if (command.includes(path.sep) || command.includes('/')) {
+    return isExecutableFile(command) ? command : null
+  }
+  const searchPath = process.env.PATH || ''
+  for (const dir of searchPath.split(path.delimiter)) {
+    if (!dir) continue
+    const candidate = path.join(dir, command)
+    if (isExecutableFile(candidate)) return command
+  }
+  const userLocalCandidate = path.join(os.homedir(), '.local', 'bin', command)
+  if (isExecutableFile(userLocalCandidate)) return userLocalCandidate
+  return null
+}
+
 export function isTerminalBigBrotherProviderInstalled(provider: TerminalProvider): boolean {
   let command: string
   try {
@@ -654,17 +669,7 @@ export function isTerminalBigBrotherProviderInstalled(provider: TerminalProvider
   } catch {
     return false
   }
-
-  if (command.includes(path.sep) || command.includes('/')) {
-    return isExecutableFile(command)
-  }
-
-  const searchPath = process.env.PATH || ''
-  for (const dir of searchPath.split(path.delimiter)) {
-    if (!dir) continue
-    if (isExecutableFile(path.join(dir, command))) return true
-  }
-  return false
+  return resolveExecutableCommandPath(command) !== null
 }
 
 function ensureArg(args: string[], arg: string, value?: string): void {
@@ -801,7 +806,8 @@ export function buildBigBrotherCLIInvocation(
     throw new Error(`${providerLabel(provider)} arguments must be an array of strings`)
   }
 
-  const command = validateCliToken(backend.command, `${providerLabel(provider)} command`)
+  const rawCommand = validateCliToken(backend.command, `${providerLabel(provider)} command`)
+  const command = resolveExecutableCommandPath(rawCommand) ?? rawCommand
 
   if (provider === 'claude-code' && options.images && options.images.length > 0) {
     throw new Error('Claude Code Big Brother does not support image attachments')

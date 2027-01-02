@@ -1,7 +1,7 @@
 [
   {
     "id": "mh-01-llamacpp-payload-guards",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "providers/llama-cpp",
     "difficulty": "medium",
     "seed_mutations": [
@@ -24,7 +24,7 @@
   },
   {
     "id": "mh-02-runpod-empty-token-fallback",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "providers/runpod-output",
     "difficulty": "easy",
     "seed_mutations": [
@@ -42,7 +42,7 @@
   },
   {
     "id": "mh-03-failure-notice-replay-and-ack",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "queue/failure-notices",
     "difficulty": "medium",
     "seed_mutations": [
@@ -60,7 +60,7 @@
   },
   {
     "id": "mh-04-desire-submission-attribution",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "queue/work-submission",
     "difficulty": "easy",
     "seed_mutations": [
@@ -78,7 +78,7 @@
   },
   {
     "id": "mh-05-loop-guard-stalled-and-offbyone",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "durable-execution/loop-detection",
     "difficulty": "hard",
     "seed_mutations": [
@@ -101,7 +101,7 @@
   },
   {
     "id": "mh-06-outbox-priority-precedence",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "durable-execution/coordinator-outbox",
     "difficulty": "easy",
     "seed_mutations": [
@@ -119,7 +119,7 @@
   },
   {
     "id": "mh-07-observation-timing-fallback",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "environment-interface/timing",
     "difficulty": "medium",
     "seed_mutations": [
@@ -142,7 +142,7 @@
   },
   {
     "id": "mh-08-vlm-depth-grid-projection",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "environment-interface/vlm-image",
     "difficulty": "hard",
     "seed_mutations": [
@@ -165,7 +165,7 @@
   },
   {
     "id": "mh-09-tts-speech-chunk-whitespace",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "tts/speech-chunks",
     "difficulty": "medium",
     "seed_mutations": [
@@ -188,7 +188,7 @@
   },
   {
     "id": "mh-10-agency-desire-awareness-leak",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "agency/lifecycle-policy",
     "difficulty": "easy",
     "seed_mutations": [
@@ -211,7 +211,7 @@
   },
   {
     "id": "mh-11-training-preset-and-gpu-restore",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "brain/training/serve-promotion",
     "difficulty": "medium",
     "seed_mutations": [
@@ -234,7 +234,7 @@
   },
   {
     "id": "mh-12-slim-triage-memory-omission",
-    "repo": "/home/greggles/metahuman",
+    "repo": "~/metahuman",
     "subsystem": "brain/training/triage-contract",
     "difficulty": "medium",
     "seed_mutations": [
@@ -257,7 +257,7 @@
   },
   {
     "id": "ak-13-body-events-unarmed-and-tip",
-    "repo": "/home/greggles/Ainekio",
+    "repo": "~/Ainekio",
     "subsystem": "gateway/body-events",
     "difficulty": "hard",
     "seed_mutations": [
@@ -280,7 +280,7 @@
   },
   {
     "id": "ak-14-spatial-curiosity-hfov-activity",
-    "repo": "/home/greggles/Ainekio",
+    "repo": "~/Ainekio",
     "subsystem": "gateway/spatial-curiosity",
     "difficulty": "medium",
     "seed_mutations": [
@@ -303,7 +303,7 @@
   },
   {
     "id": "ak-15-hotspot-rollback-and-cache",
-    "repo": "/home/greggles/Ainekio",
+    "repo": "~/Ainekio",
     "subsystem": "gateway/hotspot",
     "difficulty": "medium",
     "seed_mutations": [
@@ -326,7 +326,7 @@
   },
   {
     "id": "ak-16-token-store-staging-revoke",
-    "repo": "/home/greggles/Ainekio",
+    "repo": "~/Ainekio",
     "subsystem": "gateway/security",
     "difficulty": "easy",
     "seed_mutations": [
@@ -349,7 +349,7 @@
   },
   {
     "id": "ak-17-protocol-motion-speed-validation",
-    "repo": "/home/greggles/Ainekio",
+    "repo": "~/Ainekio",
     "subsystem": "slave/protocol",
     "difficulty": "easy",
     "seed_mutations": [
@@ -367,7 +367,7 @@
   },
   {
     "id": "ak-18-firmware-feedback-v2-decode",
-    "repo": "/home/greggles/Ainekio",
+    "repo": "~/Ainekio",
     "subsystem": "slave/firmware-c",
     "difficulty": "hard",
     "seed_mutations": [
@@ -390,7 +390,7 @@
   },
   {
     "id": "ak-19-freestyle-recovery-remainder",
-    "repo": "/home/greggles/Ainekio",
+    "repo": "~/Ainekio",
     "subsystem": "freestyle/compact-wire",
     "difficulty": "medium",
     "seed_mutations": [
@@ -413,7 +413,7 @@
   },
   {
     "id": "ak-20-freestyle-kinematics-body-stance",
-    "repo": "/home/greggles/Ainekio",
+    "repo": "~/Ainekio",
     "subsystem": "freestyle/kinematics",
     "difficulty": "easy",
     "seed_mutations": [

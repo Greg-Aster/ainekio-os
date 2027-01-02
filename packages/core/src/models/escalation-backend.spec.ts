@@ -591,17 +591,15 @@ test('tool-loop specialist LoRAs zero scale on non-tool calls, and resolveBigBro
       });
       assert.deepEqual(requests.at(-1)?.lora, [{ id: 0, scale: 0 }]);
 
-      // 2. Embodied tool-loop call on role='autonomy' WITH native tools -> scale=1
+      // 2. Embodied tool-loop call on role='autonomy' WITH full 6-tool embodied contract -> scale=1
+      const { EMBODIED_NATIVE_TOOLS } = await import('../environment-interface/tool-loop.js');
       await callLLM({
         role: 'autonomy',
         cognitiveMode: 'environment',
         userId: 'local-owner',
         messages: [{ role: 'user', content: 'Turn 45 deg' }],
         options: {
-          tools: [{
-            type: 'function',
-            function: { name: 'move_body', description: 'Move', parameters: { type: 'object', properties: {} } },
-          }],
+          tools: [...EMBODIED_NATIVE_TOOLS],
         },
       });
       assert.deepEqual(requests.at(-1)?.lora, [{ id: 0, scale: 1 }]);

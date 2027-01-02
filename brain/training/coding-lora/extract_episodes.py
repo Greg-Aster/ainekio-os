@@ -92,7 +92,7 @@ GEMINI_TRUNCATION_NOTICE_RE = re.compile(
 )
 ASYNC_ACTION_FOOTER_RE = re.compile(r"\n*YOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS:[\s\S]*$")
 EXIT_CODE_RE = re.compile(r"Command exited with code (-?\d+)")
-PATH_IN_TEXT_RE = re.compile(r"/home/greggles/([A-Za-z0-9._-]+)(?:/([A-Za-z0-9._-]+))?")
+PATH_IN_TEXT_RE = re.compile(rf"{re.escape(HOME)}/([A-Za-z0-9._-]+)(?:/([A-Za-z0-9._-]+))?")
 SHELL_UNSAFE_META_RE = re.compile(r"[;><`$()\n]")
 LEADING_CD_RE = re.compile(r"^\s*cd\s+([^\s&;]+)\s*&&\s*(.+)$")
 TRAILING_OR_TRUE_RE = re.compile(r"\s*\|\|\s*(?:true|:)\s*$")
@@ -705,7 +705,7 @@ def convert_episode(
                 if cmd_failed:
                     turn_has_failed_tool = True
 
-                for m_f in re.finditer(r"(/home/greggles/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)", cmd_line):
+                for m_f in re.finditer(rf"({re.escape(HOME)}/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)", cmd_line):
                     files_read_so_far.add(m_f.group(1))
 
                 rewritten = maybe_rewrite_simple_search_cmd(cmd_line)

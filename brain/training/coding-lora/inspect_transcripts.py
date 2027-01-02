@@ -41,7 +41,7 @@ SECRET_PATTERNS = [
 ]
 
 EXIT_CODE_RE = re.compile(r"Command exited with code (\d+)")
-PATH_IN_CMD_RE = re.compile(r"/home/greggles/([A-Za-z0-9._-]+)(?:/([A-Za-z0-9._-]+))?")
+PATH_IN_CMD_RE = re.compile(rf"{re.escape(HOME)}/([A-Za-z0-9._-]+)(?:/([A-Za-z0-9._-]+))?")
 
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 CORRECTION_RE = re.compile(
@@ -51,7 +51,7 @@ CORRECTION_RE = re.compile(
 
 
 def classify_repo_and_subsystem(path_str: str) -> tuple[str | None, str | None]:
-    """Return (repo_name, subsystem) for paths under /home/greggles."""
+    """Return (repo_name, subsystem) for paths under HOME."""
     if not path_str or not isinstance(path_str, str):
         return None, None
     norm = path_str.replace("file://", "").strip()

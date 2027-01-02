@@ -3,7 +3,7 @@
 Executable Git-Worktree Coding Benchmark Runner for Ainekio & Metahuman (Step 0.3 / Phase 5.2).
 
 Safety & Isolation Invariants:
-1. NEVER modifies or dirties `/home/greggles/metahuman` or `/home/greggles/Ainekio` (nor commits/adds objects).
+1. NEVER modifies or dirties `~/metahuman` or `~/Ainekio` (nor commits/adds objects).
 2. Executes every verification and agent run strictly inside disposable detached-HEAD `git worktree`
    directories under `/tmp/ainekio-coding-eval/...` and removes + prunes them in a `finally:` block.
 3. Restores `locked_test_files` via `git checkout HEAD -- ...` prior to grading so an agent cannot pass
@@ -34,10 +34,10 @@ from typing import Any
 
 EVAL_SCRATCH_ROOT = Path("/tmp/ainekio-coding-eval")
 DEFAULT_TASKS_FILE = Path(__file__).resolve().with_name("eval_tasks.json")
-DEFAULT_QWEN_BIN = "/home/greggles/.local/bin/qwen"
+DEFAULT_QWEN_BIN = str(Path.home() / ".local" / "bin" / "qwen")
 DEFAULT_MODEL = "qwen4-35b-a3b"
 DEFAULT_PROXY_STATUS_URL = "http://127.0.0.1:48416/proxy-status"
-COMFY_VENV = Path("/home/greggles/ComfyUI/venv")
+COMFY_VENV = Path.home() / "ComfyUI" / "venv"
 
 # Exact repo commit SHAs from baseline_eval_results.json (2026-12-15T03:39:07Z) so all candidate
 # evaluations are 100% deterministic and unaffected by subsequent repo refactors on main.
@@ -107,7 +107,7 @@ class DisposableWorktree:
     """Context manager creating a clean detached-HEAD git worktree under /tmp/ainekio-coding-eval."""
 
     def __init__(self, repo: Path, prefix: str, base_commit: str | None = None) -> None:
-        self.repo = repo.resolve()
+        self.repo = repo.expanduser().resolve()
         self.base_commit = base_commit or BASE_COMMIT_BY_REPO.get(self.repo.name, "HEAD")
         ts = int(time.time() * 1000)
         safe_prefix = re.sub(r"[^a-zA-Z0-9_.-]+", "-", prefix)

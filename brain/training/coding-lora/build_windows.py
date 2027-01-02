@@ -6,7 +6,7 @@ tokenizer, mask intermediate failed/duplicate assistant turns (`_supervise = Fal
 enforce conversation-level 90/10 train/eval split, validate BPE prefix & EOS parity,
 and emit coding-loop-{development,evaluation}.jsonl + coding-loop.manifest.json.
 
-Run with `/home/greggles/metahuman/venv/bin/python`:
+Run with `./venv/bin/python`:
     ./venv/bin/python brain/training/coding-lora/build_windows.py
 """
 

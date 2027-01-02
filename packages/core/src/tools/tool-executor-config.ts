@@ -79,7 +79,7 @@ const defaultConfig: ToolExecutorConfig = {
     'qwen-code': {
       description: 'Local Qwen Code CLI (Qwen4-35B-A3B + Coding LoRA)',
       enabled: true,
-      command: '/home/greggles/.local/bin/qwen',
+      command: 'qwen',
       modelId: 'qwen4-35b-a3b',
       args: ['--output-format', 'stream-json'],
       timeout: 0,
