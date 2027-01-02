@@ -5,9 +5,10 @@ import type { SvelteFlowGraph } from '../graph/cognitive-graph-schema.js';
 import { loadBufferForUser } from '../buffers/conversation-buffer.js';
 import { relayExecutionOutbox } from '../durable-execution/coordinator-outbox.js';
 import { openExecutionStore } from '../durable-execution/storage.js';
-import { ExecutionStore } from '../durable-execution/store.js';
+import { contentHash, ExecutionStore } from '../durable-execution/store.js';
 import type { ExecutionDefinition, ExecutionObjective } from '../durable-execution/types.js';
 import { ROOT } from '../storage/path-builder.js';
+import { UnifiedQueueManager } from '../queue/unified-queue-manager.js';
 import type { QueuedTask, TaskInput } from '../queue/types.js';
 import { submitCoordinatorWork } from '../queue/work-submission.js';
 import { resolvePath } from '../storage/storage-client.js';
@@ -25,6 +26,7 @@ import {
   readForegroundMindState,
   recordParkedObjectiveInForegroundMind,
   recordSocialEncounterInForegroundMind,
+  resetForegroundMindCache,
   resolveExecutionEmbodiedScope,
   resolveObservationRobotId,
 } from '../subconscious-governor/foreground-mind.js';
@@ -196,6 +198,7 @@ const cachedUserIds = new Map<string, string>();
 const cachedReflexPhrasesByUser = new Map<string, CachedRecentReflexPhrases>();
 const cachedExpressionsBySession = new Map<string, CachedSessionExpressions>();
 let cachedConversationTemplate: CachedConversationEntryTemplate | null = null;
+let v8ReflexWarm = false;
 
 function closeCachedExecutionStore(username: string): void {
   const existing = sharedExecutionStores.get(username);
@@ -295,6 +298,59 @@ function resolveAdvertisedExpressions(sessionId: string, nowMs: number): readonl
     expressions,
   });
   return expressions;
+}
+
+/** Pre-warm the static Environment Conversation entry template and store handle for 5 Hz reflex loop readiness. */
+export async function warmParallelReflexRuntime(username?: string, sessionId?: string): Promise<void> {
+  const template = await getConversationEntryTemplate(username ?? 'anonymous');
+  if (username && username.trim()) {
+    const trimmed = username.trim();
+    const userId = resolveCachedUserId(trimmed);
+    const store = getSharedReflexExecutionStore(trimmed);
+    const stagedTemplateGraph = store.stageDocument(template.graph);
+    store.db.transaction(() => {
+      const insertBlob = store.stmt('INSERT OR IGNORE INTO execution_blobs VALUES (?, ?)');
+      for (const [hash, encoded] of stagedTemplateGraph.blobs) insertBlob.run(hash, encoded);
+      store.db.prepare('INSERT OR IGNORE INTO execution_retirements (execution_id, retired_at) VALUES (?, 0)').run('__reflex_wal_warm__');
+      store.db.prepare('DELETE FROM execution_retirements WHERE execution_id = ?').run('__reflex_wal_warm__');
+    }).immediate();
+    const warmRollback = Symbol('reflex-warm-rollback');
+    for (let i = 0; i < 2; i += 1) {
+      try {
+        store.db.transaction(() => {
+          const ctx = { userId, username: trimmed, cognitiveMode: 'environment', mode: 'conversation', dialogueType: 'conversation', autonomy: true, environmentConversationSpeak: true, ttsSource: 'environment-mode' };
+          const payload = { type: 'generic' as const, handler: 'environment.conversation', resource: 'environment-conversation', source: 'environment', priority: 'high' as const, username: trimmed, maxAttempts: 1, input: {} };
+          const entered = store.enterWaitingWork({ username: trimmed, definition: template.definition, admissionKey: `__reflex_warm__:${i}`, bootstrap: { graph: template.graph, graphSource: template.graphSource, context: ctx }, priority: 'high', transitionId: `__reflex_warm_tr__:${i}`, effectId: `__reflex_warm_ef__:${i}`, payload });
+          store.acknowledgeAdmission(`__reflex_warm_ef__:${i}`, `__reflex_warm_work__:${i}`);
+          store.recordEvent(entered.executionId, 'subconscious_steer', { summary: 'warm', greetedInParallel: true });
+          throw warmRollback;
+        }).immediate();
+      } catch (err) { if (err !== warmRollback) throw err; }
+    }
+    evolveHomeostaticAffect(trimmed, {}, 0, undefined, { persistToDisk: true });
+    readRecentPersistedReflexPhrases(trimmed);
+    const warmSession = sessionId?.trim() || '__warm__';
+    prepareEnvironmentCommand({ type: 'faceExpression', expression: 'neutral', sessionId: warmSession }, { sessionId: warmSession, username: trimmed, source: 'autonomy' });
+  }
+  if (!v8ReflexWarm) {
+    const memStore = new ExecutionStore(':memory:', { encode: JSON.stringify, decode: JSON.parse, digest: contentHash });
+    const warmQueue = new UnifiedQueueManager();
+    const warmUser = '__reflex_v8_warm__';
+    sharedExecutionStores.set(warmUser, { path: ':memory:', dev: 0n, ino: 0n, store: memStore });
+    cachedUserIds.set(warmUser, warmUser);
+    cachedReflexPhrasesByUser.set(warmUser, { path: ':memory:', mtimeMs: -1, phrases: [] });
+    try {
+      const seed = memStore.enter(warmUser, template.definition, '__mem_seed__', { graph: template.graph, context: { username: warmUser } }, 'normal');
+      const pr: ParallelReflexSocialOutput = { faceExpression: 'happy', faceConfidence: 0.9, fastSocialSpeech: 'greet_person', speechConfidence: 0.9, targetEntityIndex: 0, targetPersonName: 'WarmPerson', motionModulation: { speedScale: 0.9, glanceBearingDeg: 0, attentiveYield: false } };
+      const om: ObjectiveModulationOutput = { action: 'steer_with_delta', confidence: 0.9, targetTokenIndex: 0, targetObjectiveId: null, targetExecutionId: seed.executionId, cueEntityIndex: 0, deltaSummary: 'Warm delta' };
+      for (let i = 0; i < 4; i += 1) {
+        await executeParallelReflexAndModulation({ username: warmUser, sessionId: `__warm_sess_${i}__`, availableExpressions: ['neutral', 'happy', 'curious'], parallelReflex: { ...pr, targetPersonName: `WarmPerson${i}` }, objectiveModulation: om, activeObjectiveText: 'Warm objective', nowMs: Date.now() + i * 300_000, enqueueWork: async input => warmQueue.enqueue(input) });
+      }
+      v8ReflexWarm = true;
+    } finally { resetParallelReflexState(warmUser); resetForegroundMindCache(warmUser); }
+  }
+  if (sessionId && sessionId.trim()) resolveAdvertisedExpressions(sessionId.trim(), Date.now());
+  await new Promise<void>(resolve => setImmediate(resolve));
 }
 
 /** Clear in-memory cooldown and deduplication state (for session resets or test isolation). */

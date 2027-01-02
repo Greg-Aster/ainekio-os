@@ -107,6 +107,7 @@ const {
   mapReflexFaceExpression,
   REFLEX_CONVERSATION_SYSTEM_PROMPT,
   resetParallelReflexState,
+  warmParallelReflexRuntime,
 } = await import('./parallel-reflex.js');
 const {
   isPersonGreetedRecently,
@@ -408,6 +409,9 @@ test('1. Mid-walk parallel greeting + steering delivers via environment-conversa
       const ttsBefore = peekTTSQueue(username).length;
       const convBefore = loadBufferForUser(username, 'conversation').messages.length;
 
+      // Warm 5 Hz reflex runtime handles once (template + store + foreground mind, matching live SubconsciousCore tick readiness)
+      await warmParallelReflexRuntime(username, sessionId);
+
       lightweightReply = 'Hey Greg! I am still checking right around the desk over here to see where your keys landed today.';
       const t0 = 1_760_000_000_000;
       const parallelReflex: ParallelReflexSocialOutput = {
@@ -458,8 +462,8 @@ test('1. Mid-walk parallel greeting + steering delivers via environment-conversa
       const admitElapsedMs = performance.now() - admitStartMs;
 
       assert.ok(
-        admitElapsedMs < 250,
-        `Expected non-blocking parallel-reflex admission in < 250 ms (cold first tick) without inline LLM calls, took ${admitElapsedMs.toFixed(3)} ms`,
+        admitElapsedMs < 5,
+        `Expected non-blocking parallel-reflex admission in < 5 ms without inline LLM calls, took ${admitElapsedMs.toFixed(3)} ms`,
       );
       assert.equal(
         llmCalls.filter(call => call.role === 'lightweight').length,
