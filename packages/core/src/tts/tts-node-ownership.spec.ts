@@ -9,6 +9,7 @@ const chat = read('apps/site/src/components/ChatInterface.svelte');
 const centerContent = read('apps/site/src/components/CenterContent.svelte');
 const queueConsumer = read('apps/site/src/components/TTSQueueConsumer.svelte');
 const ttsComposable = read('apps/site/src/lib/client/composables/useTTS.ts');
+const ttsPlaybackHelpers = read('apps/site/src/lib/client/composables/tts-playback-helpers.ts');
 const speechPreference = read('apps/site/src/lib/client/assistant-speech-preference.ts');
 const queueHandler = read('packages/core/src/api/handlers/tts-queue-stream.ts');
 const synthesisStreamHandler = read('packages/core/src/api/handlers/tts-stream.ts');
@@ -147,8 +148,13 @@ assert.match(
   'the queue consumer must establish audio readiness before opening its claim stream',
 );
 assert.match(
+  ttsPlaybackHelpers,
+  /export async function resumeAudioContextWithTimeout[\s\S]*?Promise\.race/,
+  'browser audio unlock helper must race context.resume against a bounded timeout',
+);
+assert.match(
   ttsComposable,
-  /resumeAudioContextWithTimeout[\s\S]*?Promise\.race[\s\S]*?ensureAudioUnlocked\(\): Promise<boolean>/,
+  /resumeAudioContextWithTimeout[\s\S]*?ensureAudioUnlocked\(\): Promise<boolean>/,
   'browser audio unlock must have an explicit bounded readiness result',
 );
 assert.match(

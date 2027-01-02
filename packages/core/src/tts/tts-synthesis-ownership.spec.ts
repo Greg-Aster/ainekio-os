@@ -81,7 +81,7 @@ function walkTsFiles(dir: string): string[] {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) results.push(...walkTsFiles(full));
-    else if (entry.isFile() && entry.name.endsWith('.ts')) results.push(full);
+    else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.spec.ts')) results.push(full);
   }
   return results;
 }

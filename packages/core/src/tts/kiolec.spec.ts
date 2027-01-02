@@ -298,7 +298,7 @@ test('KiolecService synthesizeRobotFrames and synthesize resolve native C source
     const eventBusUrl = pathToFileURL(path.join(repoRoot, 'packages/core/src/infrastructure/event-bus/index.ts')).href;
 
     const coalescerSrc = fs.readFileSync(path.join(THIS_DIR, 'kiolec-coalescer.ts'), 'utf8')
-      .replace("'../path-builder.js'", JSON.stringify(pathBuilderUrl))
+      .replace("'../storage/path-builder.js'", JSON.stringify(pathBuilderUrl))
       .replace("'./kiolec-codec.js'", JSON.stringify(toUrl('kiolec-codec.ts')));
     fs.writeFileSync(path.join(chunkDir, 'kiolec-coalescer.ts'), coalescerSrc, 'utf8');
 
@@ -308,7 +308,7 @@ test('KiolecService synthesizeRobotFrames and synthesize resolve native C source
     fs.writeFileSync(path.join(chunkDir, 'kiolec-synth.ts'), synthSrc, 'utf8');
 
     const serviceSrc = fs.readFileSync(path.join(THIS_DIR, 'providers/kiolec-service.ts'), 'utf8')
-      .replace("'../../audit.js'", JSON.stringify(auditUrl))
+      .replace("'../../system/audit.js'", JSON.stringify(auditUrl))
       .replace("'../../infrastructure/event-bus/index.js'", JSON.stringify(eventBusUrl))
       .replace("'../interface.js'", JSON.stringify(toUrl('interface.ts')))
       .replace("'../kiolec-codec.js'", JSON.stringify(toUrl('kiolec-codec.ts')))
