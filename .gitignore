@@ -229,6 +229,7 @@ AGENTS.md
 CLAUDE.md
 GEMINI.md
 QWEN.md
+/.agents/
 .ai-config/
 .Claude/
 .Gemini/

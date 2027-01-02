@@ -10,6 +10,7 @@ import {
   MAINTAINED_SURFACE_DOCUMENT,
   type MaintainedSourcePolicy,
 } from './maintained-source-policy.js';
+import { checkCorePublicSurface } from './core-public-surface.js';
 
 export type Violation = {
   id: string;
@@ -972,6 +973,7 @@ export function collectViolations(
     ...checkCognitiveGraphInventoryDrift(ROOT),
     ...checkCompanionTtsAndInnerContract(ROOT),
     ...checkSelectiveThinkingContract(ROOT),
+    ...checkCorePublicSurface(ROOT),
   ]) {
     add(violations, seen, violation.rule, violation.file, violation.message);
   }
