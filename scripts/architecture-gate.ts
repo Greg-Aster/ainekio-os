@@ -294,6 +294,7 @@ function runDeterministicVerify(
 function copyLocalAgentGovernanceToWorktree(srcRoot: string, dstWorktree: string): void {
   const localPaths = [
     'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'QWEN.md', '.agents',
+    'etc/voice.json', 'etc/logging.json',
     'packages/core/src/durable-execution/AGENTS.md', 'packages/core/src/queue/AGENTS.md',
     'packages/core/src/environment-interface/AGENTS.md', 'packages/core/src/subconscious-governor/AGENTS.md',
     'packages/core/src/agency/AGENTS.md', 'packages/core/src/tts/AGENTS.md',
@@ -304,6 +305,9 @@ function copyLocalAgentGovernanceToWorktree(srcRoot: string, dstWorktree: string
     const to = path.join(dstWorktree, rel);
     mkdirSync(path.dirname(to), { recursive: true });
     cpSync(from, to, { recursive: true });
+  }
+  for (const dirRel of ['apps/site/build/releases', 'apps/site/dist', 'packages/core/build/kiolec']) {
+    mkdirSync(path.join(dstWorktree, dirRel), { recursive: true });
   }
 }
 

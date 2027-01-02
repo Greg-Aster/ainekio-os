@@ -90,14 +90,8 @@ test('buffer-locks uses per-(username, mode) OS lock files without Atomics.wait 
   const lockA = bufferLocks.acquireBufferLock('lock-user', 'conversation', 'op-a', 'win-1');
   assert.ok(lockA);
   assert.equal(fs.existsSync(path.join(systemPaths.run, 'buffer-locks.json')), false);
-  assert.equal(
-    bufferLocks.listActiveLocks().find(l => l.username === 'lock-user' && l.mode === 'conversation')?.lockId,
-    lockA.lockId,
-  );
-  assert.equal(
-    bufferLocks.listActiveLocks().find(l => l.username === 'lock-user' && l.mode === 'inner'),
-    undefined,
-  );
+  assert.equal(bufferLocks.isBufferLocked('lock-user', 'conversation')?.lockId, lockA.lockId);
+  assert.equal(bufferLocks.isBufferLocked('lock-user', 'inner'), null);
 
   // Release after 30ms while waitForBufferLock retries asynchronously without blocking the event loop
   let timerTickedWhileWaiting = false;
@@ -138,10 +132,7 @@ test('buffer-locks uses per-(username, mode) OS lock files without Atomics.wait 
     }),
     /primary-callback-failure/,
   );
-  assert.equal(
-    bufferLocks.listActiveLocks().find(l => l.username === 'safe-finally' && l.mode === 'robot'),
-    undefined,
-  );
+  assert.equal(bufferLocks.isBufferLocked('safe-finally', 'robot'), null);
 });
 
 // ============================================================================

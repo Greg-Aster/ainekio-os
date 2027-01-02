@@ -18,7 +18,9 @@ import type {
   TicketStatus,
   TicketCategory,
   TicketPriority,
+  TicketSummary,
   TicketHistoryEntry,
+  HelpTicketTriggerResult,
   SystemErrorEvidence,
 } from './types.js';
 import { getProfileLockReason } from '../api/profile-lock.js';
@@ -453,6 +455,51 @@ export function getPendingTickets(username: string): HelpTicket[] {
   });
 }
 
+/** Get summary statistics for tickets. */
+export function getTicketSummary(username: string): TicketSummary {
+  const tickets = listTickets(username);
+  const byStatus: Record<TicketStatus, number> = {
+    new: 0, reviewing: 0, needs_fix: 0, needs_training: 0,
+    investigating: 0, resolved: 0, wont_fix: 0, duplicate: 0,
+  };
+  const byCategory: Record<TicketCategory, number> = {
+    response_quality: 0, memory_issue: 0, personality_drift: 0,
+    task_failure: 0, system_error: 0, performance: 0, other: 0,
+  };
+  const byPriority: Record<TicketPriority, number> = { low: 0, medium: 0, high: 0, critical: 0 };
+
+  for (const ticket of tickets) {
+    byStatus[ticket.status]++;
+    byPriority[ticket.priority]++;
+    if (ticket.category) byCategory[ticket.category]++;
+  }
+
+  return {
+    total: tickets.length,
+    byStatus,
+    byCategory,
+    byPriority,
+    newCount: byStatus.new,
+    needsAttention: byStatus.new + byStatus.reviewing + byStatus.needs_fix + byStatus.investigating,
+  };
+}
+
+/** Check if help ticket review should run. */
+export function shouldReviewTickets(username: string): HelpTicketTriggerResult {
+  const pending = getPendingTickets(username);
+  const newTickets = pending.filter(t => t.status === 'new');
+  const urgentTickets = pending.filter(t => t.priority === 'critical' || t.priority === 'high');
+  const oldTickets = newTickets.filter(t => (Date.now() - new Date(t.createdAt).getTime()) > 24 * 60 * 60 * 1000);
+  const shouldRun = urgentTickets.length > 0 || newTickets.length > 3 || oldTickets.length > 0;
+
+  let reason = 'No urgent tickets';
+  if (urgentTickets.length > 0) reason = `${urgentTickets.length} urgent ticket(s) need attention`;
+  else if (newTickets.length > 3) reason = `${newTickets.length} new tickets accumulated`;
+  else if (oldTickets.length > 0) reason = `${oldTickets.length} ticket(s) older than 24 hours`;
+
+  return { shouldRun, reason, ticketCount: pending.length, urgentCount: urgentTickets.length };
+}
+
 /**
  * Mark a ticket as being reviewed
  */
@@ -463,5 +510,51 @@ export function startTicketReview(username: string, ticketId: string): HelpTicke
     { status: 'reviewing' },
     'system',
     'started review'
+  );
+}
+
+/** Save LLM analysis results to a ticket. */
+export function saveTicketAnalysis(
+  username: string,
+  ticketId: string,
+  analysis: HelpTicket['llmAnalysis'],
+): HelpTicket | null {
+  const updates: Partial<HelpTicket> = {
+    llmAnalysis: analysis,
+    category: analysis?.suggestedCategory,
+    priority: analysis?.suggestedPriority || 'medium',
+    status: analysis?.requiresCodeChange
+      ? 'needs_fix'
+      : analysis?.requiresTrainingChange
+        ? 'needs_training'
+        : 'investigating',
+  };
+  return updateTicket(username, validateTicketId(ticketId), updates, 'system', 'completed analysis');
+}
+
+/** Resolve a ticket. */
+export function resolveTicket(
+  username: string,
+  ticketId: string,
+  resolution: HelpTicket['resolution'],
+): HelpTicket | null {
+  return updateTicket(username, validateTicketId(ticketId), { status: 'resolved', resolution }, 'system', 'resolved');
+}
+
+/** Mark a ticket as won't fix. */
+export function wontFixTicket(
+  username: string,
+  ticketId: string,
+  reason: string,
+): HelpTicket | null {
+  return updateTicket(
+    username,
+    validateTicketId(ticketId),
+    {
+      status: 'wont_fix',
+      resolution: { resolvedAt: new Date().toISOString(), resolvedBy: 'wont_fix', summary: reason },
+    },
+    'system',
+    `marked as won't fix: ${reason}`,
   );
 }

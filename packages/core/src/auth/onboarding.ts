@@ -152,6 +152,23 @@ export function skipOnboarding(
   return success;
 }
 
+/** Increment data collected counter. */
+export function incrementDataCounter(
+  userId: string,
+  counter: keyof OnboardingState['dataCollected'],
+  amount: number = 1,
+  actor: string = 'system'
+): boolean {
+  const state = getOnboardingState(userId);
+  if (!state) return false;
+  const currentCount = state.dataCollected?.[counter] ?? 0;
+  return updateOnboardingState(
+    userId,
+    { dataCollected: { ...state.dataCollected, [counter]: currentCount + amount } },
+    actor,
+  );
+}
+
 /**
  * Check if user needs onboarding
  */
@@ -161,4 +178,22 @@ export function needsOnboarding(userId: string): boolean {
     return true; // New user, needs onboarding
   }
   return !state.completed && !state.skipped;
+}
+
+/** Reset onboarding state (for testing or re-onboarding). */
+export function resetOnboarding(userId: string, actor: string = 'system'): boolean {
+  const success = updateOnboardingState(
+    userId,
+    {
+      ...cloneDefaultOnboardingState(),
+      startedAt: new Date().toISOString(),
+      completedAt: undefined,
+      skipReason: undefined,
+    },
+    actor,
+  );
+  if (success) {
+    audit({ level: 'info', category: 'action', event: 'onboarding_reset', details: { userId }, actor });
+  }
+  return success;
 }
