@@ -29,6 +29,61 @@ function connectedSensor(robot: Record<string, any>, connection: string | undefi
   return connection === 'connected' && robot.connection_state === 'online' && imu.available === true
 }
 
+function extractLiveRobotWarnings(robot: Record<string, any>, connected: boolean) {
+  if (!connected) return undefined
+  const summary = record(robot.obd2_summary)
+  const status = record(robot.status)
+  const lamps = Array.isArray(summary.lamps)
+    ? summary.lamps
+        .filter((item: unknown) => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+        .slice(0, 5)
+        .map((item: Record<string, any>) => ({
+          ...(typeof item.key === 'string' ? { key: item.key.slice(0, 32) } : {}),
+          ...(typeof item.label === 'string' ? { label: item.label.slice(0, 48) } : {}),
+          level: item.level === 'red' ? 'red' : 'amber',
+        }))
+    : []
+  const codes = Array.isArray(summary.codes)
+    ? summary.codes
+        .filter((item: unknown) => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+        .slice(0, 8)
+        .map((item: Record<string, any>) => ({
+          ...(typeof item.code === 'string' ? { code: item.code.slice(0, 16) } : {}),
+          ...(typeof item.lamp === 'string' ? { lamp: item.lamp.slice(0, 32) } : {}),
+          severity: item.severity === 'red' ? 'red' : 'amber',
+          ...(typeof item.title === 'string' ? { title: item.title.slice(0, 160) } : {}),
+          ...(typeof item.joint_id === 'number' && Number.isInteger(item.joint_id) ? { jointId: item.joint_id } : {}),
+        }))
+    : []
+  const hasGatewayObdKey = Object.hasOwn(robot, 'obd2_summary')
+  const outputFault = status.output_fault === true
+  const thermalMask = typeof status.thermal_cutoff_mask === 'number' && Number.isFinite(status.thermal_cutoff_mask) && status.thermal_cutoff_mask > 0
+    ? status.thermal_cutoff_mask
+    : 0
+  const stalledJoints = Array.isArray(status.stalled_joints)
+    ? status.stalled_joints.filter((j: unknown): j is number => typeof j === 'number' && Number.isInteger(j)).slice(0, 12)
+    : []
+  if (!lamps.length && !codes.length && !outputFault && thermalMask === 0 && (hasGatewayObdKey || stalledJoints.length === 0)) {
+    return undefined
+  }
+  const fallbackLamps = [...lamps]
+  const pushFallbackLamp = (key: string, label: string, level: 'amber' | 'red') => {
+    if (!fallbackLamps.some(l => l.key === key || l.label === label) && fallbackLamps.length < 5) {
+      fallbackLamps.push({ key, label, level })
+    }
+  }
+  if (outputFault) pushFallbackLamp('botgine', 'Check Bot-gine', 'red')
+  if (thermalMask > 0) pushFallbackLamp('paw_trac', 'Paw-Trac', 'red')
+  else if (!hasGatewayObdKey && stalledJoints.length > 0) pushFallbackLamp('paw_trac', 'Paw-Trac', 'amber')
+  const mil = summary.mil === 'red' || outputFault || thermalMask > 0 ? 'red' : 'amber'
+  return {
+    mil,
+    activeCount: typeof summary.active_count === 'number' ? summary.active_count : codes.length,
+    ...(fallbackLamps.length ? { lamps: fallbackLamps } : {}),
+    ...(codes.length ? { codes } : {}),
+  }
+}
+
 function readStepActiveBehavior(
   store: ReturnType<typeof openExecutionStore>,
   executionId: string,
@@ -186,11 +241,13 @@ export async function readRobotStatusLive(username: string, requestedSessionId?:
           lease: item.bodyLease, currentCoordinatorOwner: manager.hasCurrentBodyLease(item.id) })),
       })
     }
+    const warnings = extractLiveRobotWarnings(robot, connected)
     return {
       readAt: new Date(now).toISOString(), sessionId: session?.sessionId ?? requestedSessionId ?? null,
       robotId: body.robotId ?? null, gatewayInstance, epoch: robot.epoch ?? null,
       activeFace: connected && body.authenticated && typeof body.activeFace === 'string' ? body.activeFace : null,
       connection: session?.status ?? 'unavailable', sourceObservationAt: observation?.timestamp ?? null,
+      ...(warnings ? { warnings } : {}),
       camera: { enabled: null, ready: typeof body.cameraReady === 'boolean' ? body.cameraReady : null,
         receivingFrames: connected && receivingAgeMs !== null && receivingWindowMs !== null
           ? receivingAgeMs < receivingWindowMs : null, lastFrameAgeMs: receivingAgeMs, receivedFrames: number(cameraFrames.received),

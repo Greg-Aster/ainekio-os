@@ -513,6 +513,44 @@ function roundTenthsDeg(value: unknown): number | undefined {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
+function compactActiveRobotWarnings(
+  selectedRobot: Record<string, unknown> | null,
+  robotStatus: Record<string, unknown> | null,
+  topRobotStatus: Record<string, unknown> | null,
+): Record<string, unknown> | undefined {
+  const summary = isRecord(selectedRobot?.obd2_summary) ? selectedRobot.obd2_summary : null;
+  const lamps: string[] = [];
+  const codes: string[] = [];
+  let mil: 'amber' | 'red' | null = summary?.mil === 'red' ? 'red' : (summary?.mil === 'amber' ? 'amber' : null);
+  const addLamp = (label: string, level: 'amber' | 'red' = 'amber') => {
+    const t = label.trim().slice(0, 48);
+    if (t && !lamps.includes(t) && lamps.length < 5) lamps.push(t);
+    if (level === 'red') mil = 'red';
+    else if (!mil) mil = 'amber';
+  };
+  for (const entry of Array.isArray(summary?.lamps) ? summary.lamps : []) {
+    if (!isRecord(entry)) continue;
+    const label = typeof entry.label === 'string' && entry.label.trim() ? entry.label : (typeof entry.key === 'string' ? entry.key : '');
+    if (label) addLamp(label, entry.level === 'red' ? 'red' : 'amber');
+  }
+  for (const entry of Array.isArray(summary?.codes) ? summary.codes : []) {
+    const code = typeof entry === 'string' ? entry.trim() : (isRecord(entry) && typeof entry.code === 'string' ? entry.code.trim() : '');
+    if (code && !codes.includes(code) && codes.length < 8) codes.push(code.slice(0, 16));
+    if (isRecord(entry) && entry.severity === 'red') mil = 'red';
+    else if (code && !mil) mil = 'amber';
+  }
+  const status = robotStatus ?? topRobotStatus;
+  if (!selectedRobot || !Object.hasOwn(selectedRobot, 'obd2_summary') || status?.output_fault === true) {
+    if (status?.output_fault === true) addLamp('Check Bot-gine', 'red');
+    const thermal = typeof status?.thermal_cutoff_mask === 'number' && Number.isFinite(status.thermal_cutoff_mask) ? status.thermal_cutoff_mask : 0;
+    const stalled = Array.isArray(status?.stalled_joints) && status.stalled_joints.some(j => typeof j === 'number' && Number.isInteger(j));
+    if (thermal > 0) addLamp('Paw-Trac', 'red');
+    else if (!summary && stalled) addLamp('Paw-Trac', 'amber');
+    if (!summary && status?.camera_ready === false) addLamp('Snout-Beam Out', 'amber');
+  }
+  return lamps.length || codes.length ? { mil: mil ?? 'amber', ...(lamps.length ? { lamps } : {}), ...(codes.length ? { codes } : {}) } : undefined;
+}
+
 export function compactRobotBaseline(
   observation?: EnvironmentObservation | null,
   batteryVoltage?: number | null,
@@ -587,6 +625,7 @@ export function compactRobotBaseline(
   }
   const projectedPerception = compactLivePerception(livePerception)
     ?? (body.cameraReady === false ? { available: false, reason: 'camera_offline' } : undefined);
+  const warnings = compactActiveRobotWarnings(selectedRobot, robotStatus, topRobotStatus);
   return {
     session_id: observation.sessionId,
     ...(robotId ? { robot_id: robotId } : {}),
@@ -598,6 +637,7 @@ export function compactRobotBaseline(
     ...(outputsReleased ? { outputs_released: true } : {}),
     ...(typeof body.cameraReady === 'boolean' ? { camera_ready: body.cameraReady } : {}),
     ...(typeof body.motionAvailable === 'boolean' ? { motion_available: body.motionAvailable } : {}),
+    ...(warnings ? { warnings } : {}),
     capabilities: {
       actions: observation.capabilities.actions.filter(action => action !== 'sendText'),
       ...(observation.capabilities.locomotion ? {

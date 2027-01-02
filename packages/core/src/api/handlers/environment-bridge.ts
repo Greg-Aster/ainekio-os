@@ -101,6 +101,7 @@ const ROBOT_STATUS_KEYS = new Set([
   'wake_model', 'wake_ready', 'imu', 'balance', 'servo_feedback', 'timestamp',
   'output_ready', 'output_armed', 'output_fault', 'power_monitor_ready', 'status_received_at',
   'display_ready', 'face', 'face_style', 'face_hue', 'face_tint_all', 'face_style_saved',
+  'stalled_joints', 'thermal_cutoff_mask', 'servo_fault_code', 'servo_fault_joint_id',
 ]);
 
 function bridgeSuccess(data: unknown, status = 200): UnifiedResponse {

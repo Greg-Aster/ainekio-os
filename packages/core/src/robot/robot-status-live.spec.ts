@@ -805,3 +805,49 @@ test('M8 + H6: readRobotStatusLive ignores missing executions, bad steering JSON
     store.close()
   }
 })
+
+test('OBD-II warning lamps and DTC codes omit warnings when healthy or cleared and project compact warnings when active', async () => {
+  const healthy = reset()
+  const healthyLive = await readRobotStatusLive('obd-status-user', healthy.sessionId)
+  assert.equal('warnings' in healthyLive, false, 'Healthy robot must emit zero warning tokens')
+
+  const faulted = observation()
+  ;(faulted.state.gateway.robots.p4 as any).obd2_summary = {
+    mil: 'amber',
+    active_count: 1,
+    lamps: [{ key: 'service_soon', label: 'Paw-lignment', level: 'amber' }],
+    codes: [{
+      code: 'S0404',
+      lamp: 'service_soon',
+      severity: 'amber',
+      title: 'Rear right carrier [J4 / PCA4 / C8] Saved NVS Calibration Out of Study-A Spec',
+      joint_id: 4,
+    }],
+  }
+  reset(faulted)
+  const faultedLive = await readRobotStatusLive('obd-status-user', faulted.sessionId)
+  assert.deepEqual(faultedLive.warnings, {
+    mil: 'amber',
+    activeCount: 1,
+    lamps: [{ key: 'service_soon', label: 'Paw-lignment', level: 'amber' }],
+    codes: [{
+      code: 'S0404',
+      lamp: 'service_soon',
+      severity: 'amber',
+      title: 'Rear right carrier [J4 / PCA4 / C8] Saved NVS Calibration Out of Study-A Spec',
+      jointId: 4,
+    }],
+  })
+
+  const statusOut = await robotStatusNode.execute({}, {
+    username: 'obd-status-user',
+    environmentObservation: faulted,
+  } as any, {})
+  assert.deepEqual((statusOut.context as any)?.live?.warnings?.codes?.[0]?.code, 'S0404')
+
+  const cleared = observation()
+  ;(cleared.state.gateway.robots.p4 as any).obd2_summary = null
+  reset(cleared)
+  const clearedLive = await readRobotStatusLive('obd-status-user', cleared.sessionId)
+  assert.equal('warnings' in clearedLive, false, 'Mode $04 cleared state must omit warnings until re-triggered')
+})

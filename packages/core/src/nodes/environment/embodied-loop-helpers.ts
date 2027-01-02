@@ -485,3 +485,88 @@ export function resolveStepContinuationEnableThinking(params: {
     || (params.subconsciousSteerCount ?? 0) > 0
     || params.hasActiveMultiStepObjective === true;
 }
+
+const FORBIDDEN_DIAG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Extracts active OBD-II warning lamps, DTC details, and live servo fault facts
+ * for on-demand `sense_environment` inspection. Returns `undefined` when healthy
+ * so zero extra tokens are emitted on healthy robots.
+ */
+export function extractDetailedRobotDiagnostics(
+  observation: EnvironmentObservation | null | undefined,
+): Record<string, unknown> | undefined {
+  if (!observation || !isRecord(observation.state)) return undefined;
+  const state = observation.state;
+  const body = isRecord(state.body) ? state.body : null;
+  const robotId = typeof body?.robotId === 'string' ? body.robotId.trim() : '';
+  const gateway = isRecord(state.gateway) ? state.gateway : null;
+  const robots = isRecord(gateway?.robots) ? gateway.robots : null;
+  const selectedRobot = robotId && !FORBIDDEN_DIAG_KEYS.has(robotId) && robots && Object.hasOwn(robots, robotId) && isRecord(robots[robotId])
+    ? robots[robotId]
+    : null;
+  const summary = isRecord(selectedRobot?.obd2_summary) ? selectedRobot.obd2_summary : null;
+  const status = isRecord(selectedRobot?.status)
+    ? selectedRobot.status
+    : (isRecord(state.robotStatus) ? state.robotStatus : null);
+
+  const lamps = Array.isArray(summary?.lamps)
+    ? summary.lamps
+        .filter(isRecord)
+        .slice(0, 5)
+        .map(entry => ({
+          ...(typeof entry.key === 'string' ? { key: entry.key.slice(0, 32) } : {}),
+          ...(typeof entry.label === 'string' ? { label: entry.label.slice(0, 48) } : {}),
+          level: entry.level === 'red' ? 'red' : 'amber',
+        }))
+    : [];
+  const codes = Array.isArray(summary?.codes)
+    ? summary.codes
+        .filter(isRecord)
+        .slice(0, 12)
+        .map(entry => ({
+          ...(typeof entry.code === 'string' ? { code: entry.code.slice(0, 16) } : {}),
+          ...(typeof entry.lamp === 'string' ? { lamp: entry.lamp.slice(0, 32) } : {}),
+          severity: entry.severity === 'red' ? 'red' : 'amber',
+          ...(typeof entry.title === 'string' ? { title: entry.title.slice(0, 160) } : {}),
+          ...(typeof entry.joint_id === 'number' && Number.isInteger(entry.joint_id) ? { joint_id: entry.joint_id } : {}),
+        }))
+    : [];
+
+  const stalledJoints = Array.isArray(status?.stalled_joints)
+    ? status.stalled_joints.filter((j): j is number => typeof j === 'number' && Number.isInteger(j)).slice(0, 12)
+    : [];
+  const thermalMask = typeof status?.thermal_cutoff_mask === 'number' && Number.isFinite(status.thermal_cutoff_mask) && status.thermal_cutoff_mask > 0
+    ? status.thermal_cutoff_mask
+    : 0;
+  const outputFault = status?.output_fault === true;
+  const servoFaultCode = typeof status?.servo_fault_code === 'number' && Number.isInteger(status.servo_fault_code) && status.servo_fault_code > 0
+    ? status.servo_fault_code
+    : 0;
+  const servoFaultJointId = typeof status?.servo_fault_joint_id === 'number' && Number.isInteger(status.servo_fault_joint_id)
+    ? status.servo_fault_joint_id
+    : undefined;
+
+  const hasGatewayObdKey = Boolean(selectedRobot && Object.hasOwn(selectedRobot, 'obd2_summary'));
+  const hasRawHardwareFault = outputFault || thermalMask > 0 || servoFaultCode > 0 || (!hasGatewayObdKey && stalledJoints.length > 0);
+  if (!lamps.length && !codes.length && !hasRawHardwareFault) {
+    return undefined;
+  }
+
+  const mil = summary?.mil === 'red' || outputFault || thermalMask > 0
+    ? 'red'
+    : 'amber';
+  return {
+    mil,
+    active_count: typeof summary?.active_count === 'number' ? summary.active_count : codes.length,
+    ...(lamps.length ? { lamps } : {}),
+    ...(codes.length ? { codes } : {}),
+    ...(outputFault ? { output_fault: true } : {}),
+    ...(stalledJoints.length && (codes.length > 0 || !hasGatewayObdKey) ? { stalled_joints: stalledJoints } : {}),
+    ...(thermalMask > 0 ? { thermal_cutoff_mask: thermalMask } : {}),
+    ...(servoFaultCode > 0 ? {
+      servo_fault_code: servoFaultCode,
+      ...(servoFaultJointId !== undefined ? { servo_fault_joint_id: servoFaultJointId } : {}),
+    } : {}),
+  };
+}

@@ -21,6 +21,7 @@ import { summarizeDepthSpatialClearance } from '../../environment-interface/acti
 import type { EnvironmentCapabilities, EnvironmentObservation } from '../../environment-interface/types.js';
 import type { NodeExecutionContext } from '../types.js';
 import {
+  extractDetailedRobotDiagnostics,
   projectSpatialCuriosityWithLoopState,
   type EmbodiedLoopStateWithObstructions,
 } from './embodied-loop-helpers.js';
@@ -73,6 +74,7 @@ export function buildImmediateSenseSnapshot(
   const projectedPoints = pointQueries && pointQueries.length > 0
     ? projectPointsFromDepthSpatial(pointQueries, latestObs)
     : undefined;
+  const diagnostics = extractDetailedRobotDiagnostics(latestObs);
   return {
     status: 'ok',
     frame_id: frameId,
@@ -84,6 +86,7 @@ export function buildImmediateSenseSnapshot(
     ...(includeCuriosity && curiosity ? { curiosity } : {}),
     ...(depthClearanceM !== undefined ? { depth_clearance_m: depthClearanceM } : {}),
     ...(projectedPoints ? { projected_points: projectedPoints } : {}),
+    ...(diagnostics ? { diagnostics } : {}),
   };
 }
 

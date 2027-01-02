@@ -801,3 +801,71 @@ test('Inner Dialogue Buffer strictly caps role:reasoning at <= 25.0% of retained
   assert.equal(reasoningCount, 15);
   assert.equal(buffer.messages.length, 61);
 });
+
+test('OBD-II diagnostics stay zero-token when healthy, project compact warning lamps/codes in baseline, and return full details via sense_environment', async () => {
+  const { compactRobotBaseline } = await import('../../environment-interface/tool-loop.js');
+  const { buildImmediateSenseSnapshot } = await import('./embodied-dispatch-sense.js');
+
+  const baseObs: any = {
+    environmentId: 'robot',
+    adapter: 'ainekio-gateway',
+    sessionId: 'obd-sense-01',
+    timestamp: '2027-01-02T02:00:00.000Z',
+    capabilities: { actions: ['move', 'stop'], movement: true, visual: true },
+    state: {
+      body: { authenticated: true, robotId: 'ainekio-p4-e6ebe5', cameraReady: true },
+      gateway: {
+        robots: {
+          'ainekio-p4-e6ebe5': {
+            epoch: 1,
+            connection_state: 'online',
+            status: { state: 'ready', vbat: 8.1, power_monitor_ready: true },
+          },
+        },
+      },
+    },
+  };
+
+  const healthyBaseline = compactRobotBaseline(baseObs);
+  assert.ok(healthyBaseline);
+  assert.equal('warnings' in healthyBaseline, false, 'Healthy baseline must omit warnings for zero token overhead');
+  const healthySense = buildImmediateSenseSnapshot('', baseObs);
+  assert.equal('diagnostics' in healthySense, false, 'Healthy sense_environment snapshot must omit diagnostics');
+
+  const faultedObs = structuredClone(baseObs);
+  faultedObs.state.gateway.robots['ainekio-p4-e6ebe5'].obd2_summary = {
+    mil: 'amber',
+    active_count: 1,
+    lamps: [{ key: 'service_soon', label: 'Paw-lignment', level: 'amber' }],
+    codes: [{
+      code: 'S0404',
+      lamp: 'service_soon',
+      severity: 'amber',
+      title: 'Rear right carrier [J4 / PCA4 / C8] Saved NVS Calibration Out of Study-A Spec',
+      joint_id: 4,
+    }],
+  };
+  faultedObs.state.gateway.robots['ainekio-p4-e6ebe5'].status.stalled_joints = [4];
+
+  const faultedBaseline = compactRobotBaseline(faultedObs);
+  assert.deepEqual(faultedBaseline?.warnings, {
+    mil: 'amber',
+    lamps: ['Paw-lignment'],
+    codes: ['S0404'],
+  });
+
+  const faultedSense = buildImmediateSenseSnapshot('', faultedObs);
+  assert.deepEqual(faultedSense.diagnostics, {
+    mil: 'amber',
+    active_count: 1,
+    lamps: [{ key: 'service_soon', label: 'Paw-lignment', level: 'amber' }],
+    codes: [{
+      code: 'S0404',
+      lamp: 'service_soon',
+      severity: 'amber',
+      title: 'Rear right carrier [J4 / PCA4 / C8] Saved NVS Calibration Out of Study-A Spec',
+      joint_id: 4,
+    }],
+    stalled_joints: [4],
+  });
+});

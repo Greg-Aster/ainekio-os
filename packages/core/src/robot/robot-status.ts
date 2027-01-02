@@ -641,6 +641,33 @@ export function compactLiveRobotStatusForModel(value: unknown): unknown {
 }
 
 /** Shared model projection: keep recorded interpretation separate from live observations. */
+function extractSavedBodyWarnings(body: Record<string, unknown> | null): Record<string, unknown> | undefined {
+  if (!body) return undefined
+  const state = isRecord(body.state) ? body.state : null
+  const robotId = extractBodyRobotId({ state: state ?? {} }) || extractTelemetryRobotId({ telemetry: isRecord(body.telemetry) ? body.telemetry : {} })
+  const robot = extractGatewayRobot({ state: state ?? {} }, robotId)
+  const summary = isRecord(robot?.obd2_summary) ? robot.obd2_summary : null
+  const lamps = Array.isArray(summary?.lamps)
+    ? summary.lamps
+        .filter(isRecord)
+        .slice(0, 5)
+        .map(item => cleanText(item.label ?? item.key, 48))
+        .filter(Boolean)
+    : []
+  const codes = Array.isArray(summary?.codes)
+    ? summary.codes
+        .map(item => typeof item === 'string' ? cleanText(item, 16) : (isRecord(item) ? cleanText(item.code, 16) : ''))
+        .filter(Boolean)
+        .slice(0, 8)
+    : []
+  if (!lamps.length && !codes.length) return undefined
+  return {
+    mil: summary?.mil === 'red' ? 'red' : 'amber',
+    ...(lamps.length ? { lamps } : {}),
+    ...(codes.length ? { codes } : {}),
+  }
+}
+
 export function projectRobotStatusContext(value: unknown, includeAgencyPurpose = true): Record<string, unknown> | null {
   if (!isRecord(value)) return null
   const body = isRecord(value.body) ? value.body : null
@@ -648,6 +675,8 @@ export function projectRobotStatusContext(value: unknown, includeAgencyPurpose =
   const situation = isRecord(value.situation) ? value.situation : null
   const agency = isRecord(value.agency) ? value.agency : null
   const task = isRecord(value.task) ? value.task : null
+  const hasLiveContext = isRecord(value.live)
+  const savedBodyWarnings = !hasLiveContext ? extractSavedBodyWarnings(body) : undefined
   return {
     ...(value.live ? { live: compactLiveRobotStatusForModel(value.live) } : {}),
     version: value.version,
@@ -668,6 +697,7 @@ export function projectRobotStatusContext(value: unknown, includeAgencyPurpose =
           telemetryAt: body.telemetryAt,
           battery: body.battery,
           motion: body.motion,
+          ...(savedBodyWarnings ? { warnings: savedBodyWarnings } : {}),
         }
       : null,
     lastAction: lastAction

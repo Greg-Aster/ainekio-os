@@ -29,6 +29,7 @@ import {
 import { summarizeDepthSpatialClearance } from '../../environment-interface/active-task.js';
 import type { NodeExecutionContext } from '../types.js';
 import {
+  extractDetailedRobotDiagnostics,
   projectSpatialCuriosityWithLoopState,
   type EmbodiedDispatchStateWithObstructions,
 } from './embodied-loop-helpers.js';
@@ -300,6 +301,7 @@ export function summarizeSenseDelta(
   const status = options?.missingCapturedFrame
     ? 'missing_frame'
     : (failed && feedback ? feedback.type : (frameStale ? 'stale_frame' : 'ok'));
+  const diagnostics = extractDetailedRobotDiagnostics(latestObs);
   const delta: Record<string, unknown> = {
     status,
     frame_id: frameStale ? null : frameId,
@@ -319,6 +321,7 @@ export function summarizeSenseDelta(
     ...(options?.includeCuriosity && curiosity ? { curiosity } : {}),
     ...(depthClearanceM !== undefined ? { depth_clearance_m: depthClearanceM } : {}),
     ...(projectedPoints && projectedPoints.length > 0 ? { projected_points: projectedPoints } : {}),
+    ...(diagnostics ? { diagnostics } : {}),
     ...(options?.missingCapturedFrame
       ? { error: 'Correlated camera observation arrived without a valid JPEG frame.' }
       : (failed && feedback?.message
