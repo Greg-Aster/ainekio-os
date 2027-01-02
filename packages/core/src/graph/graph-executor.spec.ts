@@ -1677,7 +1677,7 @@ test('zero-wait leaf workflow_call (deliver-reply -> environment-conversation) e
           username,
           userId: username,
           cognitiveMode: 'environment',
-          allowMemoryWrites: false,
+          allowMemoryWrites: true,
           recordPersonaMemory: false,
           environmentConversationResponse: `Grounded reply ${i}`,
           environmentConversationSpeak: false,

@@ -339,7 +339,8 @@ export function createBridgeActionDispatcher(params: BridgeActionDispatcherParam
       message: actionId ? `${actionId}: ${errorMessage}` : errorMessage,
     });
     if (!actionId) return;
-    awaitingAdapterAcceptance.delete(actionId);
+    const wasAwaitingAcceptance = awaitingAdapterAcceptance.delete(actionId);
+    if (!wasAwaitingAcceptance) return;
     activeContinuousMoves.delete(actionId);
     await postJson(params.config, '/api/environment-bridge/action-result', {
       id: `protocol-error:${actionId}:${Date.now()}`,

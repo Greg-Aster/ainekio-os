@@ -101,7 +101,7 @@ class FakeWebSocket extends EventEmitter {
     } else if (message.type === 'environment.action') {
       sent++;
       if (scenario === 'send') throw new Error('Fixture action socket send failed');
-      if (scenario === 'shutdown-continuous-walk') {
+      if (scenario === 'shutdown-continuous-walk' || scenario === 'protocol-error-post-acceptance') {
         queueMicrotask(() => this.emit('message', JSON.stringify({ type: 'environment.feedback', feedback: {
           id: `accepted-${message.action.id}`, actionId: message.action.id, type: 'accepted',
           timestamp: '2026-11-28T10:00:00.000Z', message: 'Adapter saved acceptance',
@@ -121,7 +121,11 @@ class FakeWebSocket extends EventEmitter {
       } else queueMicrotask(() => this.close());
     } else if (message.type === 'environment.feedback.ack') {
       acknowledgements.push(message);
-      if (scenario !== 'perception' && scenario !== 'shutdown-continuous-walk') queueMicrotask(finishFixture);
+      if (
+        scenario !== 'perception'
+        && scenario !== 'shutdown-continuous-walk'
+        && scenario !== 'protocol-error-post-acceptance'
+      ) queueMicrotask(finishFixture);
     }
   }
   close() { if (this.readyState !== 3) { this.readyState = 3; this.emit('close'); } }
@@ -1361,6 +1365,235 @@ test('bridge.connect identifies the coordinator role and environment.protocol_er
     assert.ok(protocolEvents.length >= 1, 'protocol.error diagnostic event must be surfaced');
     assert.equal(protocolEvents[0].status, 'rejected');
     assert.match(protocolEvents[0].message, /conflict-action-1/);
+  } finally {
+    controller.abort();
+    await running;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('environment.protocol_error after accepted records diagnostic event without rejecting in-flight actions or clearing activeContinuousMoves', async () => {
+  scenario = 'protocol-error-post-acceptance';
+  wireCancellations = [];
+  acknowledgements = [];
+  const controller = new AbortController();
+  const originalFetch = globalThis.fetch;
+  const actionResults: Record<string, any>[] = [];
+  const telemetryBodies: Record<string, any>[] = [];
+  const finishingWalk = {
+    id: 'inflight-walk-finishing',
+    type: 'move',
+    direction: 'forward',
+    continuous: true,
+    durationMs: 0,
+    sessionId: 'robot-session',
+    bodyLease: { bodyId: 'robot-session', executionId: 'exec-inflight-1', generation: 5 },
+    locomotionGoal: { kind: 'distance', direction: 'forward', metres: 1.5 },
+  };
+  const activeWalk = {
+    id: 'inflight-walk-active',
+    type: 'move',
+    direction: 'left',
+    continuous: true,
+    durationMs: 0,
+    sessionId: 'robot-session',
+    bodyLease: { bodyId: 'robot-session', executionId: 'exec-inflight-2', generation: 6 },
+    locomotionGoal: { kind: 'relativeTurn', degrees: 30 },
+  };
+  const until = async (condition: () => boolean) => {
+    const deadline = Date.now() + 2000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, 'Post-acceptance protocol_error fixture did not settle');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+  globalThis.fetch = async (url, options) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === '/api/environment-bridge/stream') {
+      return new Response(new ReadableStream<Uint8Array>({ start(stream) {
+        stream.enqueue(new TextEncoder().encode(
+          `event: actions\ndata: ${JSON.stringify({ actions: [finishingWalk, activeWalk] })}\n\n`,
+        ));
+        options?.signal?.addEventListener('abort', () => stream.close(), { once: true });
+      } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    const body = JSON.parse(String(options?.body));
+    if (pathname === '/api/environment-bridge/action-result') {
+      actionResults.push(body);
+      return Response.json({ success: true, action: { id: body.actionId }, admitted: true });
+    }
+    if (pathname === '/api/environment-bridge/telemetry') {
+      telemetryBodies.push(body);
+    }
+    return Response.json({ success: true });
+  };
+  const running = runEnvironmentBridgeAgent(controller.signal, config);
+  try {
+    await until(() => acknowledgements.length >= 2);
+
+    // Failed environment.cancel on already-accepted in-flight actions emits environment.protocol_error
+    for (const actionId of [finishingWalk.id, activeWalk.id]) {
+      fixtureSocket.emit('message', JSON.stringify({
+        type: 'environment.protocol_error',
+        version: 1,
+        actionId,
+        message: 'stale body lease cannot cancel current owner',
+      }), false);
+    }
+
+    // Real terminal receipt subsequently arrives for finishingWalk on the same open socket
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.feedback',
+      feedback: {
+        id: 'completed-inflight-walk-finishing',
+        actionId: finishingWalk.id,
+        type: 'completed',
+        timestamp: '2026-11-28T10:05:01.000Z',
+        message: 'Reached target distance',
+      },
+    }), false);
+    await until(() => acknowledgements.some(ack => ack.feedbackId === 'completed-inflight-walk-finishing'));
+
+    assert.equal(fixtureSocket.readyState, FakeWebSocket.OPEN, 'Bridge WebSocket must stay alive after post-acceptance protocol_error');
+    assert.deepEqual(
+      actionResults.map(result => `${result.actionId}:${result.type}`),
+      [
+        'inflight-walk-finishing:accepted',
+        'inflight-walk-active:accepted',
+        'inflight-walk-finishing:completed',
+      ],
+      'Post-acceptance protocol_error must never post a bogus rejected receipt',
+    );
+
+    // Wait for the periodic diagnostic telemetry flush while the socket remains open, then verify graceful shutdown still cancels activeWalk
+    await until(() => telemetryBodies
+      .flatMap(body => Array.isArray(body.events) ? body.events : [])
+      .filter((event: any) => event.kind === 'protocol.error').length === 2);
+
+    controller.abort();
+    await running;
+
+    assert.equal(wireCancellations.length, 1, 'activeContinuousMoves must remain intact for still-active continuous move');
+    assert.equal(wireCancellations[0].actionId, activeWalk.id);
+    assert.deepEqual(wireCancellations[0].bodyLease, activeWalk.bodyLease);
+
+    const protocolEvents = telemetryBodies
+      .flatMap(body => Array.isArray(body.events) ? body.events : [])
+      .filter((event: any) => event.kind === 'protocol.error');
+    assert.equal(protocolEvents.length, 2, 'Diagnostic protocol.error events must still be recorded');
+    assert.ok(protocolEvents.some((event: any) => event.message.includes('inflight-walk-finishing')));
+    assert.ok(protocolEvents.some((event: any) => event.message.includes('inflight-walk-active')));
+  } finally {
+    controller.abort();
+    await running;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('environment.protocol_error after completed records diagnostic event, makes zero action-result POSTs, and avoids HTTP 500 disconnect', async () => {
+  scenario = 'protocol-error-post-acceptance';
+  acknowledgements = [];
+  observationAcks = [];
+  const controller = new AbortController();
+  const originalFetch = globalThis.fetch;
+  const actionResults: Record<string, any>[] = [];
+  const telemetryBodies: Record<string, any>[] = [];
+  let completedRecorded = false;
+  let postCompletionResultCalls = 0;
+  const action = { id: 'completed-action-1', sessionId: 'robot-session', type: 'captureImage' };
+  const until = async (condition: () => boolean) => {
+    const deadline = Date.now() + 2000;
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, 'Post-completion protocol_error fixture did not settle');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+  globalThis.fetch = async (url, options) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === '/api/environment-bridge/stream') {
+      return new Response(new ReadableStream<Uint8Array>({ start(stream) {
+        stream.enqueue(new TextEncoder().encode(`event: actions\ndata: ${JSON.stringify({ actions: [action] })}\n\n`));
+        options?.signal?.addEventListener('abort', () => stream.close(), { once: true });
+      } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    const body = JSON.parse(String(options?.body));
+    if (pathname === '/api/environment-bridge/action-result') {
+      actionResults.push(body);
+      if (completedRecorded) {
+        postCompletionResultCalls += 1;
+        return new Response(
+          JSON.stringify({ error: 'ExecutionConflictError: Action is not waiting for a result' }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (body.type === 'completed') completedRecorded = true;
+      return Response.json({ success: true, action: { id: body.actionId }, admitted: true });
+    }
+    if (pathname === '/api/environment-bridge/telemetry') {
+      telemetryBodies.push(body);
+    }
+    if (pathname === '/api/environment-bridge/observation') {
+      return Response.json({ success: true, graphQueued: false, acknowledged: true, reason: 'state_only_observation' });
+    }
+    return Response.json({ success: true });
+  };
+  const running = runEnvironmentBridgeAgent(controller.signal, config);
+  try {
+    await until(() => acknowledgements.some(ack => ack.feedbackId === `accepted-${action.id}`));
+
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.feedback',
+      feedback: {
+        id: `completed-${action.id}`,
+        actionId: action.id,
+        type: 'completed',
+        timestamp: '2026-11-28T10:10:01.000Z',
+        message: 'Image captured',
+      },
+    }), false);
+    await until(() => acknowledgements.some(ack => ack.feedbackId === `completed-${action.id}`));
+
+    // Late failed environment.cancel on already-completed action emits environment.protocol_error
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.protocol_error',
+      version: 1,
+      actionId: action.id,
+      message: 'cannot cancel terminal action',
+    }), false);
+    fixtureSocket.emit('message', JSON.stringify({
+      type: 'environment.observation',
+      observation: {
+        id: 'obs-after-completed-protocol-error',
+        environmentId: 'ainekio',
+        adapter: 'ainekio-gateway',
+        sessionId: 'robot-session',
+        timestamp: '2026-11-28T10:10:02.000Z',
+        capabilities: { actions: [] },
+      },
+    }), false);
+
+    await until(() => observationAcks.some(ack => ack.observationId === 'obs-after-completed-protocol-error'));
+    assert.equal(fixtureSocket.readyState, FakeWebSocket.OPEN, 'Bridge WebSocket must remain open without HTTP 500 teardown');
+    assert.equal(postCompletionResultCalls, 0, 'Must make zero /api/environment-bridge/action-result POSTs after completed');
+    assert.deepEqual(
+      actionResults.map(result => `${result.actionId}:${result.type}`),
+      ['completed-action-1:accepted', 'completed-action-1:completed'],
+    );
+
+    fixtureSocket.close();
+    await until(() => telemetryBodies
+      .flatMap(body => Array.isArray(body.events) ? body.events : [])
+      .some((event: any) => event.kind === 'protocol.error'));
+    controller.abort();
+    await running;
+
+    assert.equal(postCompletionResultCalls, 0, 'Disconnect after post-completion protocol_error must also emit zero action-result POSTs');
+    const protocolEvents = telemetryBodies
+      .flatMap(body => Array.isArray(body.events) ? body.events : [])
+      .filter((event: any) => event.kind === 'protocol.error');
+    assert.equal(protocolEvents.length, 1, 'Diagnostic protocol.error event must be recorded even after completion');
+    assert.equal(protocolEvents[0].status, 'rejected');
+    assert.match(protocolEvents[0].message, /completed-action-1: cannot cancel terminal action/);
   } finally {
     controller.abort();
     await running;
